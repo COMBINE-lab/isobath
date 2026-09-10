@@ -1,0 +1,19 @@
+[package]
+name = "txpath-likelihood"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+txpath-graph = { path = "../txpath-graph" }
+txpath-reads = { path = "../txpath-reads" }
+sprs.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

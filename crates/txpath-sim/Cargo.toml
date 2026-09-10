@@ -1,0 +1,25 @@
+[package]
+name = "txpath-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+txpath-graph = { path = "../txpath-graph" }
+txpath-reads = { path = "../txpath-reads" }
+txpath-likelihood = { path = "../txpath-likelihood" }
+txpath-solve = { path = "../txpath-solve" }
+txpath-eval = { path = "../txpath-eval" }
+rand.workspace = true
+rand_distr.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
