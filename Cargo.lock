@@ -480,6 +480,142 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "marlin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "marlin-eval",
+ "marlin-graph",
+ "marlin-likelihood",
+ "marlin-locus",
+ "marlin-reads",
+ "marlin-sim",
+ "marlin-solve",
+ "noodles",
+ "rand",
+ "rayon",
+ "rustc-hash",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "marlin-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "marlin-graph",
+ "marlin-likelihood",
+ "marlin-reads",
+ "marlin-solve",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-graph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "petgraph",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-likelihood"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "marlin-graph",
+ "marlin-reads",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "sprs",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-locus"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "marlin-graph",
+ "marlin-reads",
+ "proptest",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-reads"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "flate2",
+ "marlin-graph",
+ "noodles",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "marlin-eval",
+ "marlin-graph",
+ "marlin-likelihood",
+ "marlin-reads",
+ "marlin-solve",
+ "proptest",
+ "rand",
+ "rand_distr",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "marlin-solve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "marlin-graph",
+ "marlin-likelihood",
+ "marlin-reads",
+ "ndarray",
+ "proptest",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sprs",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "matrixmultiply"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1175,142 +1311,6 @@ dependencies = [
  "thread_local",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "txpath"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "noodles",
- "rand",
- "rayon",
- "rustc-hash",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "txpath-eval",
- "txpath-graph",
- "txpath-likelihood",
- "txpath-locus",
- "txpath-reads",
- "txpath-sim",
- "txpath-solve",
-]
-
-[[package]]
-name = "txpath-eval"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
- "txpath-graph",
- "txpath-likelihood",
- "txpath-reads",
- "txpath-solve",
-]
-
-[[package]]
-name = "txpath-graph"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "petgraph",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "txpath-likelihood"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "proptest",
- "rustc-hash",
- "serde",
- "sprs",
- "thiserror",
- "tracing",
- "txpath-graph",
- "txpath-reads",
-]
-
-[[package]]
-name = "txpath-locus"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "proptest",
- "rayon",
- "rustc-hash",
- "serde",
- "tracing",
- "txpath-graph",
- "txpath-reads",
-]
-
-[[package]]
-name = "txpath-reads"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bstr",
- "flate2",
- "noodles",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
- "txpath-graph",
-]
-
-[[package]]
-name = "txpath-sim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "proptest",
- "rand",
- "rand_distr",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
- "txpath-eval",
- "txpath-graph",
- "txpath-likelihood",
- "txpath-reads",
- "txpath-solve",
-]
-
-[[package]]
-name = "txpath-solve"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ndarray",
- "proptest",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "sprs",
- "thiserror",
- "tracing",
- "txpath-graph",
- "txpath-likelihood",
- "txpath-reads",
 ]
 
 [[package]]

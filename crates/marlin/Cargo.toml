@@ -1,0 +1,28 @@
+[package]
+name = "marlin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "marlin"
+path = "src/main.rs"
+
+[dependencies]
+marlin-graph = { path = "../marlin-graph" }
+marlin-reads = { path = "../marlin-reads" }
+marlin-likelihood = { path = "../marlin-likelihood" }
+marlin-solve = { path = "../marlin-solve" }
+marlin-sim = { path = "../marlin-sim" }
+marlin-locus = { path = "../marlin-locus" }
+marlin-eval = { path = "../marlin-eval" }
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rayon.workspace = true
+noodles.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+rustc-hash.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "marlin-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+marlin-graph = { path = "../marlin-graph" }
+marlin-reads = { path = "../marlin-reads" }
+marlin-likelihood = { path = "../marlin-likelihood" }
+marlin-solve = { path = "../marlin-solve" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

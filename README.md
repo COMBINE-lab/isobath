@@ -17,7 +17,7 @@ materializing them.
 ## Building
 
 ```sh
-cargo build --release        # binary at target/release/txpath
+cargo build --release        # binary at target/release/marlin
 cargo test --release
 ```
 
@@ -30,12 +30,12 @@ identical alignments. Graph construction and solving are separate steps.
 
 ```sh
 # 1. Per-locus splice graphs and read classes, from alignments plus an annotation.
-txpath build-loci --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+marlin build-loci --bam reads.bam --gtf annotation.gtf --genome genome.fa \
     --min-terminal-overlap 5 --clip-site-tol 10 \
     --out loci.jsonl --stats loci.stats.tsv
 
 # 2. Fit, select, identify, and quantify.
-txpath solve-loci --loci loci.jsonl --out result \
+marlin solve-loci --loci loci.jsonl --out result \
     --lambda 256 --noise-model span-k --solver auto --novel-min-theta 0.01
 ```
 
@@ -51,22 +51,22 @@ touching in-catalog accuracy.
 
 ## Validation commands
 
-`txpath check-pricing` compares the pricing dynamic program against exhaustive enumeration on real
-loci; `txpath check-certificate` checks the optimality bound the same way. Both are part of the test
+`marlin check-pricing` compares the pricing dynamic program against exhaustive enumeration on real
+loci; `marlin check-certificate` checks the optimality bound the same way. Both are part of the test
 strategy, not the analysis pipeline.
 
 ## Layout
 
 | crate | contents |
 |---|---|
-| `txpath-graph` | splice graphs, paths, path counting and enumeration |
-| `txpath-reads` | BAM and GTF input, alignment features, read classes |
-| `txpath-likelihood` | the truncation likelihood and the class-by-path matrix |
-| `txpath-locus` | locus construction: segments, admissible ends, read assignment |
-| `txpath-solve` | EM, support selection, pricing, column generation, identification |
-| `txpath-sim` | synthetic loci and read simulation, for tests |
-| `txpath-eval` | matching and scoring against a truth annotation |
-| `txpath` | the command-line binary |
+| `marlin-graph` | splice graphs, paths, path counting and enumeration |
+| `marlin-reads` | BAM and GTF input, alignment features, read classes |
+| `marlin-likelihood` | the truncation likelihood and the class-by-path matrix |
+| `marlin-locus` | locus construction: segments, admissible ends, read assignment |
+| `marlin-solve` | EM, support selection, pricing, column generation, identification |
+| `marlin-sim` | synthetic loci and read simulation, for tests |
+| `marlin-eval` | matching and scoring against a truth annotation |
+| `marlin` | the command-line binary |
 
 Dependency choices are recorded in `docs/crate_manifest.md`, with the policy behind them in
 `docs/crate_policy.md`.
