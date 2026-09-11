@@ -147,6 +147,12 @@ pub struct BuiltLocus {
     pub n_reads: usize,
     pub n_unassignable: usize,
     pub n_paths: f64,
+    /// Refined coordinates for read-derived transcript ends, as (position in the graph, position the
+    /// reads agree on). The graph is built on the first so that clustering stays robust; a reported
+    /// transcript ending here is emitted at the second, which is the better estimate of where the
+    /// molecule ended. Annotated ends are exact already and do not appear.
+    #[serde(default)]
+    pub end_refine: Vec<(i64, i64)>,
 }
 
 impl BuiltLocus {
@@ -188,7 +194,11 @@ impl BuiltLocus {
 
 #[derive(Default, Debug, Clone)]
 struct EndCluster {
+    /// Anchor of the best-scoring window. Segment boundaries and the graph are built on this.
     pos: i64,
+    /// Position within the cluster that the most reads share. Reported as the transcript's end,
+    /// where it is a better estimate than the window anchor without perturbing the graph.
+    mode: i64,
     n: u32,
     n_polya: u32,
     /// Local background: read ends per window within ±bg_span bp, excluding the peak window.
@@ -246,9 +256,20 @@ fn cluster_positions(xs: Vec<(i64, bool)>, window: i64, min_peak: u32, bg_span: 
         while j > 0 && positions[j - 1] >= p - half {
             j -= 1;
         }
+        // The window sum locates the cluster robustly, but the position the reads most agree on is
+        // the better estimate of where the transcript ends, so both are kept: `pos` anchors the
+        // segment boundary and the graph, `mode` is the coordinate reported for a transcript ending
+        // here. Moving the graph itself onto the mode was measured and costs discovery accuracy.
+        let mut mode = p;
+        let mut mode_n = 0u32;
         while j < positions.len() && positions[j] <= p + half {
             if alive[j] {
-                n_polya += counts[&positions[j]].1;
+                let (cn, cpa) = counts[&positions[j]];
+                n_polya += cpa;
+                if cn > mode_n {
+                    mode_n = cn;
+                    mode = positions[j];
+                }
                 alive[j] = false;
             }
             j += 1;
@@ -265,7 +286,7 @@ fn cluster_positions(xs: Vec<(i64, bool)>, window: i64, min_peak: u32, bg_span: 
             k += 1;
         }
         let n_windows = ((2 * (bg_span - excl)) as f64 / window as f64).max(1.0);
-        out.push(EndCluster { pos: p, n, n_polya, bg_per_window: bg as f64 / n_windows });
+        out.push(EndCluster { pos: p, mode, n, n_polya, bg_per_window: bg as f64 / n_windows });
     }
     out
 }
@@ -547,6 +568,14 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             (polya_ok || bulk_ok) && near(&ann_ends, c.pos, p.end_snap_tol).is_none() && (p.end_splice_tol == 0 || near(&site_list, c.pos, p.end_splice_tol).is_none())
         })
         .collect();
+    let mut end_refine: Vec<(i64, i64)> = start_clusters
+        .iter()
+        .chain(end_clusters.iter())
+        .filter(|c| c.mode != c.pos)
+        .map(|c| (c.pos, c.mode))
+        .collect();
+    end_refine.sort_unstable();
+    end_refine.dedup();
     let mut start_positions: Vec<i64> = ann_starts.clone();
     start_positions.extend(start_clusters.iter().map(|c| c.pos));
     start_positions.sort_unstable();
@@ -770,6 +799,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         n_reads: obs.len(),
         n_unassignable,
         n_paths,
+        end_refine,
     }
 }
 

@@ -466,6 +466,31 @@ fn calibrate_end_null(loci: &[BuiltLocus], min_reads: usize, em: &EndModel, eps:
 }
 
 /// Segments of a path in transcript order → merged genomic exons.
+/// Emits a transcript at the coordinates the reads agree on.
+///
+/// Segment boundaries come from a windowed clustering of read ends, which locates a cluster robustly
+/// but whose anchor can sit up to half a window from the position the reads actually share. Building
+/// the graph on the anchor and reporting the mode keeps discovery unchanged while making the reported
+/// end an estimate of the molecule's end; building the graph on the mode instead was measured and
+/// costs both novel precision and recall.
+fn refine_ends(exons: &mut [(i64, i64)], refine: &[(i64, i64)]) {
+    if exons.is_empty() || refine.is_empty() {
+        return;
+    }
+    let look = |x: i64| refine.binary_search_by_key(&x, |r| r.0).ok().map(|i| refine[i].1);
+    let n = exons.len();
+    if let Some(v) = look(exons[0].0) {
+        if v < exons[0].1 {
+            exons[0].0 = v;
+        }
+    }
+    if let Some(v) = look(exons[n - 1].1) {
+        if v > exons[n - 1].0 {
+            exons[n - 1].1 = v;
+        }
+    }
+}
+
 pub fn path_to_exons(graph: &SpliceGraph, path: &Path) -> Vec<(i64, i64)> {
     let mut iv: Vec<(i64, i64)> = path.0.iter().map(|&s| {
         let seg = graph.segments().find(|x| x.id == s).unwrap();
@@ -769,7 +794,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
             lambda,
             prior: prior.to_string(),
             path: (*p).clone(),
-            exons: path_to_exons(graph, p),
+            exons: { let mut e = path_to_exons(graph, p); refine_ends(&mut e, &l.end_refine); e },
             annotated_id: cand_ann[k].clone(),
             in_selection: selected.contains(&cand_idx[k]),
             excluded: infos[k].excluded,
