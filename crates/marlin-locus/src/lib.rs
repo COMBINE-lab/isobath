@@ -45,6 +45,12 @@ pub struct LocusParams {
     /// Read 5'/3' ends within this distance of an admissible transcript end are snapped to it, so
     /// that a read ending a few bases short of a TES counts as ending at the TES.
     pub end_snap_tol: i64,
+    /// Distance at which a read-end cluster is treated as the same site as an annotated transcript
+    /// end, and so discarded in favour of the annotated coordinate. Kept separate from
+    /// `end_snap_tol`, which absorbs alignment jitter when attaching a read to an admissible end:
+    /// that wants to be generous, while this wants to be strict, because a novel isoform whose end
+    /// lies a little way from an annotated one is exactly the case worth keeping.
+    pub end_cluster_tol: i64,
     /// Whether `ts:+` means "transcript on the same strand as the read".
     pub ts_relative_to_read: bool,
     /// A read junction (d, a) is treated as ambiguous with any annotated junction (d+δ, a+δ),
@@ -79,7 +85,7 @@ pub struct LocusParams {
 
 impl Default for LocusParams {
     fn default() -> Self {
-        Self { min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, ts_relative_to_read: true, ambig_shift: 3, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0 }
+        Self { min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 3, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0 }
     }
 }
 
@@ -557,7 +563,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         .into_iter()
         .filter(|c| {
             let ok = if use_enrichment { enriched(c) } else { (c.n as f64) >= p.min_start_frac * max_start };
-            c.n >= p.min_start_reads && ok && near(&ann_starts, c.pos, p.end_snap_tol).is_none() && (p.end_splice_tol == 0 || near(&site_list, c.pos, p.end_splice_tol).is_none())
+            c.n >= p.min_start_reads && ok && near(&ann_starts, c.pos, p.end_cluster_tol).is_none() && (p.end_splice_tol == 0 || near(&site_list, c.pos, p.end_splice_tol).is_none())
         })
         .collect();
     let end_clusters: Vec<EndCluster> = all_ends
@@ -565,7 +571,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         .filter(|c| {
             let polya_ok = c.n_polya >= p.min_polya_reads && (use_enrichment || (c.n_polya as f64) >= p.min_polya_frac * max_polya);
             let bulk_ok = c.n >= p.min_end_reads && (if use_enrichment { enriched(c) } else { (c.n as f64) >= p.min_end_frac * max_end });
-            (polya_ok || bulk_ok) && near(&ann_ends, c.pos, p.end_snap_tol).is_none() && (p.end_splice_tol == 0 || near(&site_list, c.pos, p.end_splice_tol).is_none())
+            (polya_ok || bulk_ok) && near(&ann_ends, c.pos, p.end_cluster_tol).is_none() && (p.end_splice_tol == 0 || near(&site_list, c.pos, p.end_splice_tol).is_none())
         })
         .collect();
     let mut end_refine: Vec<(i64, i64)> = start_clusters
@@ -587,10 +593,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     // Snap read ends to admissible ends within `end_snap_tol` (terminal blocks must stay non-empty)
     // and record whether each read's 5' / 3' end coincides with an admissible transcript end.
     let mut end_flags: Vec<(bool, bool)> = vec![(false, false); snapped.len()];
-    for ((b, flags), &(c5, c3)) in snapped.iter_mut().zip(end_flags.iter_mut()).zip(&clipped) {
+    // Where each read actually ended, before snapping moves it onto an admissible end. Snapping is
+    // right for the graph, which needs a shared set of ends, but it erases the evidence a reported
+    // transcript's own ends should be estimated from.
+    let mut raw_span: Vec<(i64, i64)> = vec![(0, 0); snapped.len()];
+    for (((b, flags), &(c5, c3)), raw) in snapped.iter_mut().zip(end_flags.iter_mut()).zip(&clipped).zip(raw_span.iter_mut()) {
         let Some(b) = b else { continue };
         let n_b = b.len();
         let (gs, ge) = (b[0].0, b[n_b - 1].1);
+        *raw = (gs, ge);
         let (s_set, e_set) = if forward { (&start_positions, &end_positions) } else { (&end_positions, &start_positions) };
         let mut left_hit = false;
         let mut right_hit = false;
@@ -717,7 +728,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         out
     };
     let mut obs: Vec<ReadObs> = Vec::new();
-    for ((r, b), &(at_start, at_end)) in reads.iter().zip(&snapped).zip(&end_flags) {
+    for (((r, b), &(at_start, at_end)), &(raw_s, raw_e)) in reads.iter().zip(&snapped).zip(&end_flags).zip(&raw_span) {
         let Some(b) = b else { continue };
         let Some(ids) = chain_of_read(b) else {
             n_unassignable += 1;
@@ -778,7 +789,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         let last_gi = gi_of(*ids.last().unwrap());
         let start_off = if forward { gs - cand[first_gi].0 } else { cand[first_gi].1 - ge };
         let end_off = if forward { cand[last_gi].1 - ge } else { gs - cand[last_gi].0 };
-        obs.push(ReadObs { chain: ids, polya, weight: 1.0, truth: None, alts, err_alts, junction_error: p.junction_error, at_start, at_end, start_off: start_off.max(0) as u32, end_off: end_off.max(0) as u32 });
+        obs.push(ReadObs { chain: ids, polya, weight: 1.0, truth: None, alts, err_alts, junction_error: p.junction_error, gstart: raw_s, gend: raw_e, at_start, at_end, start_off: start_off.max(0) as u32, end_off: end_off.max(0) as u32 });
     }
     for c in &start_clusters {
         if let Some(gi) = seg_at(if forward { c.pos } else { c.pos - 1 }) {

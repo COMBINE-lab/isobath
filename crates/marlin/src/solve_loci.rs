@@ -473,6 +473,59 @@ fn calibrate_end_null(loci: &[BuiltLocus], min_reads: usize, em: &EndModel, eps:
 /// the graph on the anchor and reporting the mode keeps discovery unchanged while making the reported
 /// end an estimate of the molecule's end; building the graph on the mode instead was measured and
 /// costs both novel precision and recall.
+/// Re-estimates a reported transcript's ends from the reads assigned to it.
+///
+/// An admissible end is shared across a locus, which is what keeps the path space finite, but it
+/// cannot separate two transcripts whose true ends differ by less than the end-clustering window:
+/// both are offered the same coordinate. Once a path is selected, the reads compatible with it are
+/// known, and their own span is a better estimate of where that transcript ended. This uses the read
+/// class anchored at the end in question that carries the most reads, and its order statistics.
+/// Nothing here touches the graph or the fit, so discovery is unaffected.
+fn refine_from_reads(exons: &mut [(i64, i64)], path: &Path, l: &BuiltLocus, forward: bool) {
+    if exons.is_empty() {
+        return;
+    }
+    let on_path = |chain: &[SegId]| -> bool {
+        if chain.is_empty() || chain.len() > path.0.len() {
+            return false;
+        }
+        path.0.windows(chain.len()).any(|w| w == chain)
+    };
+    let first = *path.0.first().unwrap();
+    let last = *path.0.last().unwrap();
+    // Anchoring is in transcript orientation; the genomic-lower end is the transcript's 5' end on
+    // the forward strand and its 3' end on the reverse.
+    let (lo_anchor_start, hi_anchor_start) = if forward { (true, false) } else { (false, true) };
+    let mut best_lo: Option<(u32, i64)> = None;
+    let mut best_hi: Option<(u32, i64)> = None;
+    for c in &l.classes {
+        if !on_path(&c.chain) {
+            continue;
+        }
+        let terminal = *c.chain.first().unwrap();
+        let terminal_end = *c.chain.last().unwrap();
+        let anchored_lo = if lo_anchor_start { c.at_start && terminal == first } else { c.at_end && terminal_end == last };
+        let anchored_hi = if hi_anchor_start { c.at_start && terminal == first } else { c.at_end && terminal_end == last };
+        if anchored_lo && c.gstart_q != 0 && best_lo.map_or(true, |(n, _)| c.n_reads > n) {
+            best_lo = Some((c.n_reads, c.gstart_q));
+        }
+        if anchored_hi && c.gend_q != 0 && best_hi.map_or(true, |(n, _)| c.n_reads > n) {
+            best_hi = Some((c.n_reads, c.gend_q));
+        }
+    }
+    let n = exons.len();
+    if let Some((_, v)) = best_lo {
+        if v < exons[0].1 {
+            exons[0].0 = v;
+        }
+    }
+    if let Some((_, v)) = best_hi {
+        if v > exons[n - 1].0 {
+            exons[n - 1].1 = v;
+        }
+    }
+}
+
 fn refine_ends(exons: &mut [(i64, i64)], refine: &[(i64, i64)]) {
     if exons.is_empty() || refine.is_empty() {
         return;
@@ -794,7 +847,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
             lambda,
             prior: prior.to_string(),
             path: (*p).clone(),
-            exons: { let mut e = path_to_exons(graph, p); refine_ends(&mut e, &l.end_refine); e },
+            exons: { let mut e = path_to_exons(graph, p); refine_ends(&mut e, &l.end_refine); if !std::env::var("MARLIN_NO_READ_ENDS").is_ok() { refine_from_reads(&mut e, p, l, l.spec.strand != '-'); } e },
             annotated_id: cand_ann[k].clone(),
             in_selection: selected.contains(&cand_idx[k]),
             excluded: infos[k].excluded,

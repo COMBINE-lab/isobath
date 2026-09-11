@@ -61,6 +61,11 @@ pub struct Args {
     /// Snap read ends to admissible transcript ends within this distance.
     #[arg(long, default_value_t = 50)]
     pub end_snap_tol: i64,
+    /// Distance at which a read-end cluster counts as an annotated end and is dropped for it.
+    /// Tightening this improves end accuracy against a simulator and costs it on real data, so it
+    /// defaults to the same value as `end_snap_tol`; see docs/decision_log.md.
+    #[arg(long, default_value_t = 50)]
+    pub end_cluster_tol: i64,
     /// Interpret minimap2 `ts:+` as "transcript on the read's strand".
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub ts_relative_to_read: bool,
@@ -121,6 +126,7 @@ pub fn run(a: Args) -> anyhow::Result<()> {
         snap_tol: a.snap_tol,
         end_window: a.end_window,
         end_snap_tol: a.end_snap_tol,
+        end_cluster_tol: a.end_cluster_tol,
         ts_relative_to_read: a.ts_relative_to_read,
         ambig_shift: a.ambig_shift,
         min_clip_continues: a.min_clip_continues,

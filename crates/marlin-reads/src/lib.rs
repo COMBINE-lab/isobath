@@ -32,6 +32,12 @@ pub struct ReadObs {
     /// error component).
     #[serde(default)]
     pub junction_error: f64,
+    /// Genomic coordinates of the read's aligned span, before it is snapped to an admissible end.
+    /// Kept so that a reported transcript's ends can be re-estimated from the reads assigned to it.
+    #[serde(default)]
+    pub gstart: i64,
+    #[serde(default)]
+    pub gend: i64,
     /// The read's 5' end coincides (after snapping) with an admissible transcript start.
     #[serde(default = "default_true")]
     pub at_start: bool,
@@ -52,7 +58,7 @@ fn default_true() -> bool {
 
 impl ReadObs {
     pub fn new(chain: Vec<SegId>, polya: bool) -> Self {
-        Self { chain, polya, weight: 1.0, truth: None, alts: Vec::new(), err_alts: Vec::new(), junction_error: 0.0, at_start: true, at_end: true, start_off: 0, end_off: 0 }
+        Self { chain, polya, weight: 1.0, truth: None, alts: Vec::new(), err_alts: Vec::new(), junction_error: 0.0, gstart: 0, gend: 0, at_start: true, at_end: true, start_off: 0, end_off: 0 }
     }
 }
 
@@ -65,6 +71,15 @@ pub struct ReadClass {
     pub chain: Vec<SegId>,
     pub polya: bool,
     pub count: f64,
+    /// Order statistics of the genomic span of the reads in this class: the 20th percentile of their
+    /// starts and the 80th percentile of their ends, before any snapping. A transcript's admissible
+    /// end is shared across its locus and so cannot separate two transcripts whose ends differ by
+    /// less than the clustering window; these let a reported transcript's ends be re-estimated from
+    /// the reads actually assigned to it. Zero when unavailable.
+    #[serde(default)]
+    pub gstart_q: i64,
+    #[serde(default)]
+    pub gend_q: i64,
     /// Number of raw reads collapsed into this class.
     pub n_reads: u32,
     /// Alternative chains (see `ReadObs::alts`).
@@ -119,25 +134,48 @@ struct Key {
 /// Collapses reads into classes; class order is deterministic (sorted by chain, then poly(A)).
 pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
     let mut map: FxHashMap<Key, (f64, u32)> = FxHashMap::default();
+    let mut spans: FxHashMap<Key, (Vec<i64>, Vec<i64>)> = FxHashMap::default();
     for r in reads {
         if r.chain.is_empty() {
             continue;
         }
         let mut alts = r.alts.clone();
         alts.sort();
+        let alts2 = alts.clone();
         let start_bin = if r.at_start { 0 } else { r.start_off / OFFSET_BIN };
         let end_bin = if r.at_end { 0 } else { r.end_off / OFFSET_BIN };
         let mut err_alts = r.err_alts.clone();
         err_alts.sort();
+        let err_alts2 = err_alts.clone();
         let e = map.entry(Key { chain: r.chain.clone(), polya: r.polya, alts, err_alts, at_start: r.at_start, at_end: r.at_end, start_bin, end_bin }).or_insert((0.0, 0));
         e.0 += r.weight;
         e.1 += 1;
+        if r.gstart != 0 || r.gend != 0 {
+            let k2 = Key { chain: r.chain.clone(), polya: r.polya, alts: alts2, err_alts: err_alts2, at_start: r.at_start, at_end: r.at_end, start_bin, end_bin };
+            let v = spans.entry(k2).or_insert((Vec::new(), Vec::new()));
+            v.0.push(r.gstart);
+            v.1.push(r.gend);
+        }
     }
+    // The same order statistics Bambu uses for a read class: robust to a minority of alignments that
+    // over-reach at either end, while tracking where the bulk of the reads actually stop.
+    let quantile = |v: &mut Vec<i64>, num: usize, den: usize| -> i64 {
+        v.sort_unstable();
+        let i = ((v.len() * num).div_ceil(den)).clamp(1, v.len()) - 1;
+        v[i]
+    };
     let mut out: Vec<ReadClass> = map
         .into_iter()
-        .map(|(k, (count, n_reads))| ReadClass {
-            chain: k.chain,
+        .map(|(k, (count, n_reads))| {
+            let (gstart_q, gend_q) = match spans.get_mut(&k) {
+                Some((a, b)) if !a.is_empty() => (quantile(a, 1, 5), quantile(b, 4, 5)),
+                _ => (0, 0),
+            };
+            ReadClass {
+            chain: k.chain.clone(),
             polya: k.polya,
+            gstart_q,
+            gend_q,
             count,
             n_reads,
             alts: k.alts,
@@ -147,7 +185,7 @@ pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
             at_end: k.at_end,
             start_off: k.start_bin * OFFSET_BIN + OFFSET_BIN / 2,
             end_off: k.end_bin * OFFSET_BIN + OFFSET_BIN / 2,
-        })
+        }})
         .collect();
     out.sort_by(|a, b| {
         a.chain
@@ -226,8 +264,8 @@ mod tests {
         ];
         let cls = collapse(&reads);
         assert_eq!(cls.len(), 3);
-        assert_eq!(cls[0], ReadClass { chain: vec![0, 1, 2], polya: false, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
-        assert_eq!(cls[1], ReadClass { chain: vec![0, 1, 2], polya: true, count: 2.0, n_reads: 2, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
+        assert_eq!(cls[0], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: false, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
+        assert_eq!(cls[1], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: true, count: 2.0, n_reads: 2, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
         let js = junction_support(&reads);
         assert_eq!(js[&(0, 1)], 3);
         assert_eq!(js[&(1, 2)], 4);

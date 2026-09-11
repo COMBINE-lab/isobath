@@ -295,7 +295,7 @@ mod tests {
     use marlin_graph::{EdgeKind, Segment};
 
     fn class(chain: Vec<u32>, count: f64, at_start: bool, at_end: bool) -> ReadClass {
-        ReadClass { chain, polya: false, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: 10, end_off: 10 }
+        ReadClass { chain, gstart_q: 0, gend_q: 0, polya: false, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: 10, end_off: 10 }
     }
 
     /// A locus whose exhaustive path set is small enough to compare against.

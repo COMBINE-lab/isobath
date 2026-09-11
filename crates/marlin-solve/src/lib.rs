@@ -941,7 +941,7 @@ mod tests {
     use marlin_reads::ReadClass;
 
     fn cls(chain: Vec<u32>, polya: bool, count: f64) -> ReadClass {
-        ReadClass { chain, polya, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 0, end_off: 0 }
+        ReadClass { chain, gstart_q: 0, gend_q: 0, polya, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 0, end_off: 0 }
     }
 
     #[test]

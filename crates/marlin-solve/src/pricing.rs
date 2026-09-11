@@ -466,7 +466,7 @@ mod tests {
     use marlin_graph::{EdgeKind, Segment, SpliceGraph};
 
     fn class(chain: Vec<SegId>, polya: bool, at_start: bool, at_end: bool, s: u32, e: u32) -> ReadClass {
-        ReadClass { chain, polya, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: s, end_off: e }
+        ReadClass { chain, gstart_q: 0, gend_q: 0, polya, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: s, end_off: e }
     }
 
     /// Brute force: value of the best enumerated path under the exact likelihood.

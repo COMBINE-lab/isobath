@@ -172,7 +172,7 @@ pub fn simulate<R: Rng>(cfg: &SimConfig, rng: &mut R) -> SimLocus {
             chain.remove(k);
             truth_idx = None;
         }
-        reads.push(ReadObs { chain, polya, weight: 1.0, truth: truth_idx, alts: Vec::new(), err_alts: Vec::new(), junction_error: 0.0, at_start, at_end, start_off, end_off });
+        reads.push(ReadObs { chain, polya, weight: 1.0, truth: truth_idx, alts: Vec::new(), err_alts: Vec::new(), junction_error: 0.0, gstart: 0, gend: 0, at_start, at_end, start_off, end_off });
     }
     if cfg.drop_full_length {
         let full: FxHashSet<&Vec<SegId>> = truth.iter().map(|t| &t.path.0).collect();

@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn matrix_marks_supported_paths() {
         let paths = vec![Path(vec![0, 1, 2]), Path(vec![0, 2]), Path(vec![1, 2])];
-        let classes = vec![ReadClass { chain: vec![0, 1], polya: false, count: 3.0, n_reads: 3, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 0, end_off: 0 }];
+        let classes = vec![ReadClass { chain: vec![0, 1], gstart_q: 0, gend_q: 0, polya: false, count: 3.0, n_reads: 3, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 0, end_off: 0 }];
         let lm = LikMatrix::build(&LikelihoodModel::L0, &classes, &paths, &|_| 100.0);
         assert_eq!(lm.supported_paths(), vec![0]);
         assert!(lm.orphan_classes().is_empty());
