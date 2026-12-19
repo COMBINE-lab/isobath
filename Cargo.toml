@@ -15,7 +15,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 noodles = { version = "0.116", features = ["bam", "sam", "gtf", "gff", "bgzf", "core", "csi", "fasta"] }

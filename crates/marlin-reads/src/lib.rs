@@ -99,6 +99,15 @@ pub struct ReadClass {
     pub start_off: u32,
     #[serde(default)]
     pub end_off: u32,
+    /// R3 phase-5 (ONT end model): the RAW genomic termini of every read collapsed into this class,
+    /// as (gstart, gend) pairs in read order, before any snapping or quantile summarisation. The
+    /// quantized `gstart_q`/`gend_q` order statistics drop the rare outermost full-length reads an
+    /// ONT end rule needs (ledger "R3 ONT end model: step 0" Q3, ~0.2 recall); this field keeps every
+    /// terminus so the ONT end re-decision can place ends from raw reads. Emitted only when the
+    /// builder is asked to (under `--end-anchor ont-anchored`); empty and OMITTED otherwise, so legacy
+    /// and read-anchored `loci.jsonl` stay byte-identical and older readers are unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub termini: Vec<(i64, i64)>,
 }
 
 impl ReadClass {
@@ -133,6 +142,24 @@ struct Key {
 
 /// Collapses reads into classes; class order is deterministic (sorted by chain, then poly(A)).
 pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
+    collapse_impl(reads, false, false)
+}
+
+/// Collapse physical endpoint cells for observation version 2. Snapping flags partition rows for
+/// ancillary end diagnostics; the likelihood ignores them and offsets never depend on them.
+pub fn collapse_cells(reads: &[ReadObs]) -> Vec<ReadClass> {
+    collapse_impl(reads, true, false)
+}
+
+/// Like `collapse_cells`, but when `emit_termini` is set each class additionally carries the RAW
+/// genomic (gstart, gend) termini of the reads collapsed into it (R3 phase-5 ONT end model). The
+/// class partition, ordering, counts and quantiles are IDENTICAL to `collapse_cells` regardless of
+/// `emit_termini`, so with `emit_termini = false` this is byte-for-byte the same as `collapse_cells`.
+pub fn collapse_cells_ext(reads: &[ReadObs], emit_termini: bool) -> Vec<ReadClass> {
+    collapse_impl(reads, true, emit_termini)
+}
+
+fn collapse_impl(reads: &[ReadObs], physical_cells: bool, emit_termini: bool) -> Vec<ReadClass> {
     let mut map: FxHashMap<Key, (f64, u32)> = FxHashMap::default();
     let mut spans: FxHashMap<Key, (Vec<i64>, Vec<i64>)> = FxHashMap::default();
     for r in reads {
@@ -142,16 +169,18 @@ pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
         let mut alts = r.alts.clone();
         alts.sort();
         let alts2 = alts.clone();
-        let start_bin = if r.at_start { 0 } else { r.start_off / OFFSET_BIN };
-        let end_bin = if r.at_end { 0 } else { r.end_off / OFFSET_BIN };
+        let start_bin = if r.at_start && !physical_cells { 0 } else { r.start_off / OFFSET_BIN };
+        let end_bin = if r.at_end && !physical_cells { 0 } else { r.end_off / OFFSET_BIN };
+        let at_start = r.at_start;
+        let at_end = r.at_end;
         let mut err_alts = r.err_alts.clone();
         err_alts.sort();
         let err_alts2 = err_alts.clone();
-        let e = map.entry(Key { chain: r.chain.clone(), polya: r.polya, alts, err_alts, at_start: r.at_start, at_end: r.at_end, start_bin, end_bin }).or_insert((0.0, 0));
+        let e = map.entry(Key { chain: r.chain.clone(), polya: r.polya, alts, err_alts, at_start, at_end, start_bin, end_bin }).or_insert((0.0, 0));
         e.0 += r.weight;
         e.1 += 1;
         if r.gstart != 0 || r.gend != 0 {
-            let k2 = Key { chain: r.chain.clone(), polya: r.polya, alts: alts2, err_alts: err_alts2, at_start: r.at_start, at_end: r.at_end, start_bin, end_bin };
+            let k2 = Key { chain: r.chain.clone(), polya: r.polya, alts: alts2, err_alts: err_alts2, at_start, at_end, start_bin, end_bin };
             let v = spans.entry(k2).or_insert((Vec::new(), Vec::new()));
             v.0.push(r.gstart);
             v.1.push(r.gend);
@@ -167,9 +196,19 @@ pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
     let mut out: Vec<ReadClass> = map
         .into_iter()
         .map(|(k, (count, n_reads))| {
-            let (gstart_q, gend_q) = match spans.get_mut(&k) {
-                Some((a, b)) if !a.is_empty() => (quantile(a, 1, 5), quantile(b, 4, 5)),
-                _ => (0, 0),
+            // Build the raw termini (paired gstart,gend per read) BEFORE `quantile` sorts the two
+            // vectors independently and destroys the pairing. Populated only when requested, so the
+            // default path is unchanged.
+            let (gstart_q, gend_q, termini) = match spans.get_mut(&k) {
+                Some((a, b)) if !a.is_empty() => {
+                    let term: Vec<(i64, i64)> = if emit_termini {
+                        a.iter().zip(b.iter()).map(|(&s, &e)| (s, e)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (quantile(a, 1, 5), quantile(b, 4, 5), term)
+                }
+                _ => (0, 0, Vec::new()),
             };
             ReadClass {
             chain: k.chain.clone(),
@@ -185,6 +224,7 @@ pub fn collapse(reads: &[ReadObs]) -> Vec<ReadClass> {
             at_end: k.at_end,
             start_off: k.start_bin * OFFSET_BIN + OFFSET_BIN / 2,
             end_off: k.end_bin * OFFSET_BIN + OFFSET_BIN / 2,
+            termini,
         }})
         .collect();
     out.sort_by(|a, b| {
@@ -264,13 +304,45 @@ mod tests {
         ];
         let cls = collapse(&reads);
         assert_eq!(cls.len(), 3);
-        assert_eq!(cls[0], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: false, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
-        assert_eq!(cls[1], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: true, count: 2.0, n_reads: 2, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10 });
+        assert_eq!(cls[0], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: false, count: 1.0, n_reads: 1, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10, termini: vec![] });
+        assert_eq!(cls[1], ReadClass { chain: vec![0, 1, 2], gstart_q: 0, gend_q: 0, polya: true, count: 2.0, n_reads: 2, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true, start_off: 10, end_off: 10, termini: vec![] });
         let js = junction_support(&reads);
         assert_eq!(js[&(0, 1)], 3);
         assert_eq!(js[&(1, 2)], 4);
         let es = end_support(&reads);
         assert_eq!(es.polya_ends[&2], 2);
         assert_eq!(es.starts[&1], 1);
+    }
+
+    // R3 phase-5 (N5): the builder emits RAW assigned read termini per observation class ONLY when
+    // asked to. `collapse_cells_ext(_, false)` is byte-identical to `collapse_cells` (termini empty);
+    // `collapse_cells_ext(_, true)` carries every read's paired (gstart, gend) in read order, while
+    // the class partition, counts and quantiles are unchanged.
+    #[test]
+    fn collapse_cells_ext_emits_raw_termini_only_when_requested() {
+        let mk = |gs: i64, ge: i64, pa: bool| {
+            let mut r = ReadObs::new(vec![0, 1, 2], pa);
+            r.gstart = gs; r.gend = ge; r.at_start = false; r.at_end = false;
+            r.start_off = 5; r.end_off = 5;
+            r
+        };
+        // Three reads in one class (same chain/polya/bins) with distinct outer termini.
+        let reads = vec![mk(100, 900, false), mk(150, 880, false), mk(80, 950, false)];
+        let off = collapse_cells_ext(&reads, false);
+        let on = collapse_cells_ext(&reads, true);
+        // Same partition/counts/quantiles regardless of emit_termini.
+        assert_eq!(off.len(), on.len());
+        assert_eq!(off[0].n_reads, 3);
+        assert_eq!((off[0].gstart_q, off[0].gend_q), (on[0].gstart_q, on[0].gend_q));
+        assert_eq!(collapse_cells(&reads)[0].termini, Vec::<(i64, i64)>::new());
+        assert!(off[0].termini.is_empty(), "emit_termini=false leaves termini empty (byte-identical loci.jsonl)");
+        // With emit_termini, every raw paired terminus is kept, including the outermost read (80,950)
+        // that the p20/p80 quantiles drop.
+        let mut got = on[0].termini.clone(); got.sort();
+        assert_eq!(got, vec![(80, 950), (100, 900), (150, 880)],
+            "raw termini keep every read's paired (gstart, gend), including the outermost (80,950)");
+        // The outermost read (80,950) is present in termini but need not be an order statistic:
+        // gstart_q/gend_q are the p20/p80 summaries the ONT rule cannot rely on.
+        assert!(on[0].termini.iter().any(|&(s, e)| s == 80 && e == 950));
     }
 }

@@ -21,33 +21,60 @@ cargo build --release        # binary at target/release/marlin
 cargo test --release
 ```
 
-Rust 1.85 or later; the toolchain is pinned in `rust-toolchain.toml`.
+Rust 1.89 or later; the toolchain is pinned in `rust-toolchain.toml`.
 
 ## Usage
 
-Marlin consumes an existing coordinate-sorted BAM, so it can be compared against other methods on
-identical alignments. Graph construction and solving are separate steps.
+Marlin consumes an existing coordinate-sorted BAM and reference genome FASTA, so it can be compared
+against other methods on identical alignments.
+
+### Single-sample assembly (reference-guided or annotation-free)
 
 ```sh
-# 1. Per-locus splice graphs and read classes, from alignments plus an annotation.
-marlin build-loci --bam reads.bam --gtf annotation.gtf --genome genome.fa \
-    --min-terminal-overlap 5 --clip-site-tol 10 \
-    --out loci.jsonl --stats loci.stats.tsv
+# Reference-guided discovery, boundary placement, and quantification:
+marlin assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+    --out-dir out --threads 16
 
-# 2. Fit, select, identify, and quantify.
-marlin solve-loci --loci loci.jsonl --out result \
-    --lambda 256 --noise-model span-k --solver auto --novel-min-theta 0.01
+# Pure annotation-free (de novo) discovery (omit --gtf):
+marlin assemble --bam reads.bam --genome genome.fa \
+    --out-dir out_denovo --threads 16
+
+# Sample-adaptive in-sample self-withholding prior (pure Rust, zero human training data):
+marlin assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+    --novel-prior self --out-dir out_self --threads 16
 ```
 
-`solve-loci` writes three call sets, in increasing order of permissiveness: transcripts the evidence
-identifies individually (`-id`), those plus one representative per indistinguishable family (`-rep`),
-and every family member (`-fam`). Each call carries an abundance and a profile-likelihood interval.
-Per-transcript detail is in `result.identify.tsv`.
+`marlin assemble` automatically runs locus construction (`build-loci`) and path-space solving
+(`solve-loci`), calibrating read-end completeness and background noise from the input library
+without manual platform flags. Pass `--intervals true` to compute certified conditional 95%
+profile-likelihood intervals (`theta_lo`, `theta_hi`) for every reported transcript and ambiguity
+family.
 
-Two flags are worth knowing. `--solver` chooses between exhaustive enumeration and column generation
-(`auto` picks per locus by path count). `--novel-min-theta` is a relative-abundance floor applied only
-to transcripts absent from the annotation, which trades discovery precision against recall without
-touching in-catalog accuracy.
+### Multi-sample / cross-platform cohort inference
+
+```sh
+# Build per-sample loci once, then solve jointly across replicates or platforms:
+marlin build-loci --bam s1.bam --gtf annotation.gtf --genome genome.fa --out s1.loci.jsonl.gz
+marlin build-loci --bam s2.bam --gtf annotation.gtf --genome genome.fa --out s2.loci.jsonl.gz
+marlin solve-cohort --loci s1.loci.jsonl.gz,s2.loci.jsonl.gz --names s1,s2 --out cohort
+```
+
+### Standalone prior training
+
+```sh
+# Train a reusable dataset- or species-specific structural prior via 20% in-sample withholding:
+marlin train-prior --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+    --out custom_prior.json --threads 16
+```
+
+### Outputs
+
+`assemble` / `solve-loci` writes transcript calls and abundances (`assembly.lambda64.g0.gtf`,
+`assembly.lambda64.g0.counts.tsv`, `assembly.abundance.tsv`), plus three nested call sets in
+increasing order of permissiveness: individually identified transcripts (`-id`), identified
+transcripts plus one representative per ambiguity family (`-rep`), and all family members (`-fam`).
+Per-transcript identification and interval detail is written to `assembly.identify.tsv` and
+`assembly.families.tsv`.
 
 ## Validation commands
 

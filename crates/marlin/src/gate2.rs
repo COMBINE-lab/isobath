@@ -1,6 +1,6 @@
-//! Gate -2 driver: for each synthetic locus and condition, enumerate all paths, build the
-//! likelihood matrices, run the joint-model heuristic solver and the caricature baselines over
-//! parameter grids, and write per-transcript / per-false-positive / per-locus tables.
+//! Archived Gate -2 model-mismatch stress driver. Its sequential-clipping generator is
+//! not normalized joint L1, and its oracle end flags and read-removal regimes add further
+//! mismatch. These outputs are not calibration evidence under the fitted probability model.
 
 use anyhow::Context;
 use clap::Args as ClapArgs;
@@ -17,7 +17,7 @@ use marlin_sim::baselines;
 use marlin_sim::{annotated_paths, inference_graph, simulate, EndMode, SimConfig};
 use marlin_solve::{em_fit, select, EmConfig, LikMatrixExport, PenaltyConfig, Problem, SelectConfig};
 
-#[derive(ClapArgs, Debug, Clone)]
+#[derive(ClapArgs, Debug, Clone, serde::Serialize)]
 pub struct Args {
     /// Output directory (tx.tsv, fp.tsv, locus.tsv, problems/).
     #[arg(long)]
@@ -67,6 +67,16 @@ pub struct Args {
     pub regimes: String,
 }
 
+impl Args {
+    pub fn validate(&self)->anyhow::Result<()> {
+        anyhow::ensure!(self.n_loci>0 && self.n_segments>=2 && self.n_segments<=u32::MAX as usize && self.n_annot>0 && self.depth>0 && self.path_cap>0,"legacy gate2 requires positive loci, annotation count, depth and path cap, and 2..u32::MAX segments");
+        crate::validation::choice("noise-model",&self.noise_model,&["const","empirical","uniform"])?;
+        for (name,value) in [("artifact-rate",self.artifact_rate),("noise-eps",self.noise_eps),("noise-q",self.noise_q),("noise-max",self.noise_max)] {crate::validation::number(name,value,0.0,1.0)?;}
+        for (name,value) in [("lambda-junction",self.lambda_junction),("lambda-end",self.lambda_end)] {crate::validation::number(name,value,0.0,f64::MAX)?;}
+        regimes(&self.regimes)?;Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Regime {
     name: &'static str,
@@ -74,7 +84,7 @@ struct Regime {
     drop_full_length: bool,
 }
 
-fn regimes(spec: &str) -> Vec<Regime> {
+fn regimes(spec: &str) -> anyhow::Result<Vec<Regime>> {
     // name -> (t5, t3, polya_sens, scale5, scale3); "-nofl" additionally removes full-length reads.
     let table: &[(&str, f64, f64, f64, f64, f64)] = &[
         ("pb", 0.20, 0.05, 0.98, 150.0, 150.0),
@@ -90,9 +100,9 @@ fn regimes(spec: &str) -> Vec<Regime> {
                 Some(b) => (b, true),
                 None => (s, false),
             };
-            let (name, t5, t3, pa, s5, s3) = table.iter().find(|r| r.0 == base).unwrap_or_else(|| panic!("unknown regime {s}"));
+            let (name, t5, t3, pa, s5, s3) = table.iter().find(|r| r.0 == base).ok_or_else(||anyhow::anyhow!("unknown legacy regime {s}"))?;
             let leaked: &'static str = Box::leak(if nofl { format!("{name}-nofl") } else { name.to_string() }.into_boxed_str());
-            Regime { name: leaked, end_model: EndModel { t5: *t5, t3: *t3, polya_sens: *pa, polya_fp: 0.02, scale5: *s5, scale3: *s3, k5: None, k3: None }, drop_full_length: nofl }
+            Ok(Regime { name: leaked, end_model: EndModel { t5: *t5, t3: *t3, polya_sens: *pa, polya_fp: 0.02, scale5: *s5, scale3: *s3, case_weights:None,mixture5: None, k5: None, k3: None }, drop_full_length: nofl })
         })
         .collect()
 }
@@ -120,8 +130,11 @@ struct LocusRow {
 }
 
 pub fn run(a: Args) -> anyhow::Result<()> {
+    a.validate()?;
     std::fs::create_dir_all(&a.out)?;
-    let regs = regimes(&a.regimes);
+    let regs = regimes(&a.regimes)?;
+    tracing::warn!("Gate2 is a legacy sequential-clipping model-mismatch stress study, not normalized joint-L1 calibration");
+    std::fs::write(a.out.join("study.json"),serde_json::to_vec_pretty(&serde_json::json!({"study_scope":"legacy_sequential_clipping_model_mismatch_stress","generator":"marlin_sim::simulate","normalized_joint_model_sample":false,"completion_marker":false,"options":a}))?)?;
     let end_modes = [EndMode::Restricted { min_start_reads: 3, min_polya_reads: 3 }, EndMode::AllReadEnds];
     let lambda_mult = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
     let greedy_support = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0];
@@ -255,6 +268,7 @@ pub fn run(a: Args) -> anyhow::Result<()> {
             writeln!(lo, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", l.locus, l.regime, l.end_mode, l.n_paths, l.n_classes, l.n_reads, l.n_truth, l.n_truth_in_graph, l.skipped, l.n_orphan_classes)?;
         }
     }
+    tx.flush()?;fp.flush()?;lo.flush()?;
     Ok(())
 }
 

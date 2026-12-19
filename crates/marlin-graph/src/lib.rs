@@ -108,7 +108,7 @@ pub struct PathNovelty {
 }
 
 impl SpliceGraph {
-    /// Segments must be supplied in genomic order with distinct ids.
+    /// Segments must be supplied in transcript order with distinct ids.
     pub fn new(segments: Vec<Segment>) -> Self {
         let mut g = DiGraph::new();
         let mut seg_to_node = FxHashMap::default();
@@ -156,6 +156,18 @@ impl SpliceGraph {
         Some(self.g[e])
     }
 
+    pub fn adjacent_prev(&self, seg: SegId) -> Option<SegId> {
+        self.g.edges_directed(self.node(seg), Direction::Incoming)
+            .find(|e| matches!(e.weight(), EdgeKind::Adjacent))
+            .map(|e| self.seg(e.source()))
+    }
+
+    pub fn adjacent_next(&self, seg: SegId) -> Option<SegId> {
+        self.g.edges_directed(self.node(seg), Direction::Outgoing)
+            .find(|e| matches!(e.weight(), EdgeKind::Adjacent))
+            .map(|e| self.seg(e.target()))
+    }
+
     pub fn add_source(&mut self, seg: SegId, annotated: bool) {
         let n = self.node(seg);
         let e = self.sources.entry(n).or_insert(EndInfo { annotated });
@@ -173,11 +185,18 @@ impl SpliceGraph {
         self.sinks.contains_key(&self.node(seg))
     }
 
-    /// Adds every consecutive pair of `path` as an edge (adjacent if ids are consecutive, else a
-    /// junction with the given annotation flag) and registers its ends.
+    /// Whether two segments touch in genomic coordinates, on either strand.
+    /// Consecutive segment IDs may flank an intron after uncovered intervals are removed.
+    pub fn contiguous(&self, from: SegId, to: SegId) -> bool {
+        let a = &self.g[self.node(from)];
+        let b = &self.g[self.node(to)];
+        a.end == b.start || b.end == a.start
+    }
+
+    /// Adds each pair as a genomic adjacency or splice junction and registers its ends.
     pub fn add_transcript(&mut self, path: &Path, annotated: bool) {
         for w in path.0.windows(2) {
-            let kind = if w[1] == w[0] + 1 { EdgeKind::Adjacent } else { EdgeKind::Junction { annotated } };
+            let kind = if self.contiguous(w[0], w[1]) { EdgeKind::Adjacent } else { EdgeKind::Junction { annotated } };
             self.add_edge(w[0], w[1], kind);
         }
         self.add_source(path.first(), annotated);
@@ -257,6 +276,123 @@ impl SpliceGraph {
         next.sort();
         for m in next {
             self.dfs(m, stack, out);
+        }
+        stack.pop();
+    }
+
+    /// Whether `path` satisfies the consecutive-junction phasing constraint `allowed`.
+    /// 0-intron and 1-intron paths have no consecutive junction pairs and are always valid.
+    pub fn is_path_phased(&self, path: &Path, allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>) -> bool {
+        let mut prev: Option<(SegId, SegId)> = None;
+        for w in path.0.windows(2) {
+            if matches!(self.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })) {
+                let cur = (w[0], w[1]);
+                if let Some(p) = prev {
+                    if !allowed.contains(&(p, cur)) {
+                        return false;
+                    }
+                }
+                prev = Some(cur);
+            }
+        }
+        true
+    }
+
+    /// Number of pairwise-phased source-to-sink paths, computed by exact DP over `(node, last_jxn)`.
+    pub fn count_paths_phased(&self, allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>) -> f64 {
+        let order = self.topo();
+        let n = self.g.node_count();
+        let mut dp: Vec<FxHashMap<Option<(SegId, SegId)>, f64>> = vec![FxHashMap::default(); n];
+        for &s in self.sources.keys() {
+            *dp[s.index()].entry(None).or_insert(0.0) += 1.0;
+        }
+        let mut total = 0.0;
+        for &v in &order {
+            let states = std::mem::take(&mut dp[v.index()]);
+            if states.is_empty() {
+                continue;
+            }
+            let u_seg = self.seg(v);
+            if self.sinks.contains_key(&v) {
+                for &c in states.values() {
+                    total += c;
+                }
+            }
+            for e in self.g.edges_directed(v, Direction::Outgoing) {
+                let to = e.target();
+                let to_seg = self.seg(to);
+                let is_jxn = matches!(e.weight(), EdgeKind::Junction { .. });
+                for (&prev, &cnt) in &states {
+                    let next_prev = if is_jxn {
+                        let cur = (u_seg, to_seg);
+                        if let Some(p) = prev {
+                            if !allowed.contains(&(p, cur)) {
+                                continue;
+                            }
+                        }
+                        Some(cur)
+                    } else {
+                        prev
+                    };
+                    *dp[to.index()].entry(next_prev).or_insert(0.0) += cnt;
+                }
+            }
+        }
+        total
+    }
+
+    /// All pairwise-phased source-to-sink paths, or `None` when more than `cap` would be produced.
+    pub fn enumerate_paths_phased(
+        &self,
+        cap: usize,
+        allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>,
+    ) -> Option<Vec<Path>> {
+        if self.count_paths_phased(allowed) > cap as f64 {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<SegId> = Vec::new();
+        let mut sources: Vec<NodeIndex> = self.sources.keys().copied().collect();
+        sources.sort();
+        for s in sources {
+            self.dfs_phased(s, None, allowed, &mut stack, &mut out);
+        }
+        out.sort();
+        Some(out)
+    }
+
+    fn dfs_phased(
+        &self,
+        n: NodeIndex,
+        prev_jxn: Option<(SegId, SegId)>,
+        allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>,
+        stack: &mut Vec<SegId>,
+        out: &mut Vec<Path>,
+    ) {
+        let u = self.seg(n);
+        stack.push(u);
+        if self.sinks.contains_key(&n) {
+            out.push(Path(stack.clone()));
+        }
+        let mut next: Vec<(NodeIndex, bool)> = self
+            .g
+            .edges_directed(n, Direction::Outgoing)
+            .map(|e| (e.target(), matches!(e.weight(), EdgeKind::Junction { .. })))
+            .collect();
+        next.sort_unstable_by_key(|&(m, _)| m);
+        for (m, is_jxn) in next {
+            let next_prev = if is_jxn {
+                let cur = (u, self.seg(m));
+                if let Some(p) = prev_jxn {
+                    if !allowed.contains(&(p, cur)) {
+                        continue;
+                    }
+                }
+                Some(cur)
+            } else {
+                prev_jxn
+            };
+            self.dfs_phased(m, next_prev, allowed, stack, out);
         }
         stack.pop();
     }
@@ -362,6 +498,20 @@ mod tests {
     }
 
     #[test]
+    fn genomic_gaps_are_junctions_even_with_consecutive_ids_on_either_strand() {
+        for coordinates in [vec![(100, 200), (300, 400), (400, 450)], vec![(400, 450), (300, 400), (100, 200)]] {
+            let segments = coordinates.iter().enumerate().map(|(i, &(start, end))| Segment { id: i as u32, start, end }).collect();
+            let mut g = SpliceGraph::new(segments);
+            g.add_transcript(&Path(vec![0, 1, 2]), false);
+            assert_eq!(g.path_novelty(&Path(vec![0, 1, 2])).novel_junctions, 1);
+            for i in 0..2 {
+                let expected = if g.contiguous(i, i + 1) { EdgeKind::Adjacent } else { EdgeKind::Junction { annotated: false } };
+                assert_eq!(g.edge_kind(i, i + 1), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn adding_read_ends_grows_path_space() {
         let mut g = abcdef();
         // Every internal segment becomes an admissible start and end: the classic "all read ends" mode.
@@ -398,5 +548,34 @@ mod tests {
         let live = g.live_segments();
         assert!(live.contains(&0) && live.contains(&1) && live.contains(&3));
         assert!(!live.contains(&2));
+    }
+
+    #[test]
+    fn phased_enumeration_eliminates_chimeric_junction_recombinations() {
+        // Two alternative 3-exon isoforms sharing middle exon 2:
+        //   Isoform A: 0 -> 2 -> 4  (junctions (0,2), (2,4))
+        //   Isoform B: 1 -> 2 -> 5  (junctions (1,2), (2,5))
+        // Unphased graph admits 4 paths (including chimeric 0->2->5 and 1->2->4).
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 100 },
+            Segment { id: 1, start: 200, end: 300 },
+            Segment { id: 2, start: 500, end: 600 },
+            Segment { id: 3, start: 600, end: 700 }, // adjacent to 2!
+            Segment { id: 4, start: 900, end: 1000 },
+            Segment { id: 5, start: 1200, end: 1300 },
+        ]);
+        g.add_transcript(&Path(vec![0, 2, 3, 4]), true);
+        g.add_transcript(&Path(vec![1, 2, 3, 5]), true);
+        assert_eq!(g.count_paths(), 4.0);
+        assert_eq!(g.enumerate_paths(100).unwrap().len(), 4);
+
+        let mut allowed = FxHashSet::default();
+        allowed.insert(((0, 2), (3, 4)));
+        allowed.insert(((1, 2), (3, 5)));
+        assert_eq!(g.count_paths_phased(&allowed), 2.0);
+        let phased = g.enumerate_paths_phased(100, &allowed).unwrap();
+        assert_eq!(phased, vec![Path(vec![0, 2, 3, 4]), Path(vec![1, 2, 3, 5])]);
+        assert!(g.is_path_phased(&Path(vec![0, 2, 3, 4]), &allowed));
+        assert!(!g.is_path_phased(&Path(vec![0, 2, 3, 5]), &allowed));
     }
 }

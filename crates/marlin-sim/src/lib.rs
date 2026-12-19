@@ -1,8 +1,9 @@
-//! Synthetic loci for Gate -2: truth transcripts, reads drawn from the L1 generative model,
-//! permissive inference-graph construction from annotation + reads, and two caricature baselines
-//! that stand in for the sequential candidate-first paradigm.
+//! Synthetic loci and archived Gate -2 stress controls. `simulate` uses legacy sequential
+//! endpoint clipping and is NOT a sample from normalized joint L1. `simulate_joint_signal`
+//! and the `joint` samplers supply explicitly conditioned signal-only physical observations.
 
 pub mod baselines;
+pub mod joint;
 
 use rand::seq::IndexedRandom;
 use rand::Rng;
@@ -80,6 +81,8 @@ fn random_path<R: Rng>(rng: &mut R, n: usize, p_include: f64, ends: Option<(SegI
     Path(v)
 }
 
+/// Archived sequential-clipping stress generator. Its independent truncated draws and
+/// subsequent 5′ clamp differ from the normalized current joint endpoint model.
 pub fn simulate<R: Rng>(cfg: &SimConfig, rng: &mut R) -> SimLocus {
     let n = cfg.n_segments;
     let mut seen: FxHashSet<Path> = FxHashSet::default();
@@ -182,6 +185,26 @@ pub fn simulate<R: Rng>(cfg: &SimConfig, rng: &mut R) -> SimLocus {
     SimLocus { segments: linear_segments(n, SEG_LEN), truth, reads }
 }
 
+/// Normalized joint-L1 signal-only simulation. No artifact or read-removal channel is implied.
+/// Physical observations should be collapsed using `marlin_reads::collapse_cells`.
+/// No oracle snapped-end flags are supplied; graph end discovery needs its own observation policy.
+pub fn simulate_joint_signal<R:Rng>(cfg:&SimConfig,rng:&mut R)->Result<SimLocus,String> {
+    if cfg.artifact_rate!=0.0 || cfg.drop_full_length {return Err("joint signal simulation requires artifact_rate=0 and drop_full_length=false; use the legacy generator for those stress controls".into());}
+    if cfg.n_segments<2 || cfg.n_segments>u32::MAX as usize || cfg.n_annot==0 {return Err("joint signal simulation requires >=2 segments and >=1 annotated transcript".into());}
+    for (name,value) in [("p_include",cfg.p_include),("p_novel_end",cfg.p_novel_end)] {if !value.is_finite() || !(0.0..=1.0).contains(&value) {return Err(format!("{name} must be in [0,1]"));}}
+    if !cfg.abundance_sigma.is_finite() || cfg.abundance_sigma<0.0 {return Err("abundance_sigma must be finite and nonnegative".into());}
+    cfg.end_model.validate_joint()?;
+    // The unchanged legacy function with depth zero provides only its deterministic truth graph.
+    let mut sim=simulate(&SimConfig{depth:0,..cfg.clone()},rng);
+    let samplers:Vec<_>=sim.truth.iter().map(|t|joint::JointReadSampler::new(&t.path,&sim.segments,true,cfg.end_model)).collect::<Result<_,_>>()?;
+    let cumulative:Vec<f64>=sim.truth.iter().scan(0.0,|s,t|{*s+=t.abundance;Some(*s)}).collect();
+    for _ in 0..cfg.depth {
+        let u=rng.random::<f64>();let ti=cumulative.partition_point(|&v|v<u).min(sim.truth.len()-1);
+        let mut read=samplers[ti].sample(rng);read.truth=Some(ti as u32);sim.reads.push(read);
+    }
+    Ok(sim)
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub enum EndMode {
     /// Annotated ends plus read-end clusters with evidence.
@@ -249,6 +272,18 @@ pub fn annotated_paths(sim: &SimLocus) -> Vec<Path> {
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[test]
+    fn joint_signal_entrypoint_preserves_truth_counts_and_rejects_legacy_stress_channels() {
+        let cfg=SimConfig{depth:300,artifact_rate:0.0,..SimConfig::default()};
+        let mut a=rand::rngs::StdRng::seed_from_u64(127);let mut b=a.clone();
+        let x=simulate_joint_signal(&cfg,&mut a).unwrap();let y=simulate_joint_signal(&cfg,&mut b).unwrap();
+        assert_eq!(x.reads,y.reads);assert_eq!(x.reads.len(),300);
+        assert!(x.reads.iter().all(|r|r.truth.is_some() && x.truth[r.truth.unwrap() as usize].path.contains_chain(&r.chain)));
+        assert_eq!(marlin_reads::collapse_cells(&x.reads).iter().map(|c|c.n_reads).sum::<u32>(),300);
+        assert!(simulate_joint_signal(&SimConfig{artifact_rate:0.01,..cfg.clone()},&mut a).is_err());
+        assert!(simulate_joint_signal(&SimConfig{drop_full_length:true,..cfg},&mut a).is_err());
+    }
 
     #[test]
     fn simulation_is_deterministic_and_graph_contains_truth_when_permissive() {

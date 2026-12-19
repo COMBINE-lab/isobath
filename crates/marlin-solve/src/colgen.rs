@@ -11,10 +11,12 @@
 //! downstream of candidate generation is identical to the enumerated solver.
 
 use marlin_graph::{Path, SpliceGraph};
-use marlin_likelihood::{path_layout, EndModel, LikMatrix, LikelihoodModel};
+use marlin_likelihood::{EndModel, LikMatrix};
+#[cfg(test)]
+use marlin_likelihood::LikelihoodModel;
 use marlin_reads::ReadClass;
 
-use crate::pricing::{price, price_k, PriceConfig, PricingCtx};
+use crate::pricing::{price, price_k_result, PriceConfig, PricingCtx};
 use crate::{em_fit, select_forced, EmConfig, SelectConfig};
 
 #[derive(Clone, Copy, Debug)]
@@ -60,10 +62,18 @@ pub struct ColgenStats {
     pub pricing_calls: usize,
     pub max_states: usize,
     pub truncated: bool,
-    /// Final first-order gap `max_p (g_p − λ_J J_p) − base`, in nats per unit of θ mass. A value
-    /// at or below the per-column penalty certifies (to first order, up to the DP's clipping
-    /// slack) that no further single column improves the penalized objective.
+    pub termination: String,
+    pub final_gap_valid: bool,
+    /// Linear pricing gap at the final restricted fit, with the configured junction adjustment.
+    /// NaN if the final oracle is incomplete. This is not a global sparse-support certificate.
     pub final_gap: f64,
+    pub master_nonconverged: usize,
+    pub master_max_gap: f64,
+    pub final_master_converged: bool,
+    pub final_master_gap: f64,
+    pub matrix_micros: u128,
+    pub master_micros: u128,
+    pub pricing_micros: u128,
     /// Largest exact gain that was rejected because it did not pay its penalty.
     pub best_rejected_gain: f64,
     /// Columns added by the repair phase (priced at the penalized solution).
@@ -93,23 +103,60 @@ pub fn generate_columns(
     penalty_of: &dyn Fn(&Path) -> f64,
     cfg: ColgenConfig,
 ) -> Columns {
-    let mut paths: Vec<Path> = seed.to_vec();
-    let mut stats = ColgenStats::default();
+    assert_eq!(ctx.em,*em,"column generation and pricing require identical endpoint models");
+    // Several annotation IDs can denote one graph path. Columns represent
+    // paths, so duplicate IDs must not create duplicate optimization variables.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut paths: Vec<Path> = seed.iter().filter(|p| graph.contains_path(p) && seen.insert((*p).clone())).cloned().collect();
+    let mut stats = ColgenStats { final_gap: f64::NAN, termination: "round_limit".into(), ..ColgenStats::default() };
     let counts: Vec<f64> = classes.iter().map(|c| c.count).collect();
-    let seg_len = |s: u32| ctx.graph.seg_len[s as usize];
-    let model = LikelihoodModel::L1(*em);
+    let mut warm_theta = vec![0.0; paths.len()];
     // Column of the likelihood matrix for one path.
-    let column = |p: &Path| -> Vec<f64> {
-        let (prefix, total) = path_layout(p, &seg_len);
-        classes
-            .iter()
-            .map(|c| {
-                c.weighted_chains()
-                    .iter()
-                    .map(|(ch, share)| share * model.prob(ch, c.polya, c.at_start, c.at_end, c.start_off as f64, c.end_off as f64, p, &prefix, total))
-                    .sum()
-            })
-            .collect()
+    let column = |p: &Path| -> Vec<f64> { ctx.likelihood_column(p,classes) };
+
+    // Incremental LikMatrix cache across colgen rounds: only newly added paths are evaluated via
+    // `make_lik`, keeping matrix values bit-identical while eliminating O(rounds * |paths|) rebuilds.
+    let mut built_cols: usize = 0;
+    let mut cached_triplets: Vec<(usize, usize, f64)> = Vec::new();
+    let mut meta_counts: Vec<f64> = Vec::new();
+    let mut meta_n_reads: Vec<u32> = Vec::new();
+    let mut meta_noise_eps: f64 = 0.0;
+    let mut meta_noise_q: Vec<f64> = Vec::new();
+    let mut meta_rows: usize = 0;
+    let mut meta_init = false;
+    let mut build_incremental_lik = |paths: &[Path]| -> LikMatrix {
+        if !meta_init {
+            let base = make_lik(paths);
+            meta_rows = base.n_classes();
+            meta_counts = base.counts.clone();
+            meta_n_reads = base.n_reads.clone();
+            meta_noise_eps = base.noise_eps;
+            meta_noise_q = base.noise_q.clone();
+            for (v, (r, c)) in base.mat.iter() {
+                cached_triplets.push((r, c, *v));
+            }
+            built_cols = paths.len();
+            meta_init = true;
+            return base;
+        }
+        if paths.len() > built_cols {
+            let delta = make_lik(&paths[built_cols..]);
+            for (v, (r, c)) in delta.mat.iter() {
+                cached_triplets.push((r, built_cols + c, *v));
+            }
+            built_cols = paths.len();
+        }
+        let mut tri = sprs::TriMat::new((meta_rows, paths.len()));
+        for &(r, c, v) in &cached_triplets {
+            tri.add_triplet(r, c, v);
+        }
+        LikMatrix {
+            mat: tri.to_csr(),
+            counts: meta_counts.clone(),
+            n_reads: meta_n_reads.clone(),
+            noise_eps: meta_noise_eps,
+            noise_q: meta_noise_q.clone(),
+        }
     };
 
     // Weights and mixture density of a fit; `theta` is indexed like `paths`.
@@ -130,10 +177,20 @@ pub fn generate_columns(
 
     for round in 0..cfg.max_rounds {
         stats.rounds = round + 1;
-        let lik = make_lik(&paths);
+        let started = std::time::Instant::now();
+        let lik = build_incremental_lik(&paths);
+        stats.matrix_micros += started.elapsed().as_micros();
         let eps = lik.noise_eps;
         let support: Vec<usize> = if paths.is_empty() { Vec::new() } else { lik.supported_paths() };
-        let theta_u = if support.is_empty() { vec![0.0; paths.len()] } else { em_fit(&lik, &support, None, cfg.em).theta };
+        warm_theta.resize(paths.len(), 0.0);
+        let started = std::time::Instant::now();
+        let fit = em_fit(&lik, &support, Some(&warm_theta), cfg.em);
+        stats.master_micros += started.elapsed().as_micros();
+        let master_converged = fit.converged;
+        stats.master_nonconverged += usize::from(!master_converged);
+        stats.master_max_gap = stats.master_max_gap.max(fit.optimality_gap);
+        let theta_u = fit.theta;
+        warm_theta.clone_from(&theta_u);
         let (w, y, base) = weights(&lik, &theta_u);
 
         // Three pricing directions per round. The Frank-Wolfe weights `n_c (1−ε)/y_c` are the
@@ -150,7 +207,12 @@ pub fn generate_columns(
             if di > 0 && round > 0 && added > 0 {
                 break; // the gradient direction is doing the work; save the extra DP calls
             }
-            let priced = price_k(ctx, wv, cfg.price, cfg.k_best);
+            let started = std::time::Instant::now();
+            let result = price_k_result(ctx, wv, cfg.price, cfg.k_best);
+            stats.pricing_micros += started.elapsed().as_micros();
+            stats.max_states = stats.max_states.max(result.states);
+            stats.truncated |= result.truncated;
+            let priced = result.candidates;
             stats.pricing_calls += 1;
             for cand in &priced {
                 stats.max_states = stats.max_states.max(cand.states);
@@ -158,11 +220,12 @@ pub fn generate_columns(
                 if di == 0 {
                     round_gap = round_gap.max(cand.value - base);
                 }
-                if paths.contains(&cand.path) || paths.len() >= cfg.max_columns {
+                if seen.contains(&cand.path) || paths.len() >= cfg.max_columns {
                     continue;
                 }
                 let gain = fw_gain(&counts, &y, &column(&cand.path), eps, &lik.noise_q);
                 if gain > cfg.min_gain {
+                    seen.insert(cand.path.clone());
                     paths.push(cand.path.clone());
                     added += 1;
                 } else {
@@ -176,6 +239,13 @@ pub fn generate_columns(
         if added > 0 {
             continue;
         }
+        // An unfinished restricted fit may keep pricing an existing column.
+        // Continue that fit within the declared round budget before concluding
+        // that no candidate pays to enter or launching expensive swap repairs.
+        if !master_converged && !support.is_empty() {
+            stats.termination = "master_iteration_limit".into();
+            continue;
+        }
 
         // Repair phase. The unpenalized active set need not contain the penalized optimum's
         // support: a path can be worth its penalty only once a *different* path is dropped. So we
@@ -183,6 +253,7 @@ pub fn generate_columns(
         // solution — the latter asks "what is the best replacement for this transcript over the
         // whole path space", which is the swap move of the local search, priced exactly.
         let pens: Vec<f64> = paths.iter().map(penalty_of).collect();
+        let started = std::time::Instant::now();
         let sel = select_forced(&lik, &pens, SelectConfig { init_support: paths.len().clamp(40, 200), ..SelectConfig::default() }, &[]);
         let mut fits: Vec<Vec<f64>> = vec![sel.theta.clone()];
         for &drop in &sel.support {
@@ -196,14 +267,20 @@ pub fn generate_columns(
                 break;
             }
         }
+        stats.master_micros += started.elapsed().as_micros();
         for (k, theta_s) in fits.iter().enumerate() {
             let (w_s, y_s, _) = weights(&lik, theta_s);
-            let priced_s = price_k(ctx, &w_s, cfg.price, cfg.k_best);
+            let started = std::time::Instant::now();
+            let result = price_k_result(ctx, &w_s, cfg.price, cfg.k_best);
+            stats.pricing_micros += started.elapsed().as_micros();
+            stats.max_states = stats.max_states.max(result.states);
+            stats.truncated |= result.truncated;
+            let priced_s = result.candidates;
             stats.pricing_calls += 1;
             for cand in &priced_s {
                 stats.max_states = stats.max_states.max(cand.states);
                 stats.truncated |= cand.truncated;
-                if paths.contains(&cand.path) || paths.len() >= cfg.max_columns {
+                if seen.contains(&cand.path) || paths.len() >= cfg.max_columns {
                     continue;
                 }
                 let gain = fw_gain(&counts, &y_s, &column(&cand.path), eps, &lik.noise_q);
@@ -211,6 +288,7 @@ pub fn generate_columns(
                 // transcript only has to be a real improvement over the reduced fit.
                 let bar = if k == 0 { cfg.repair_frac * penalty_of(&cand.path).max(0.0) } else { cfg.min_gain };
                 if gain > bar {
+                    seen.insert(cand.path.clone());
                     paths.push(cand.path.clone());
                     added += 1;
                     stats.repaired += 1;
@@ -220,12 +298,38 @@ pub fn generate_columns(
             }
         }
         if added == 0 {
+            stats.termination = "no_candidate_accepted".into();
             break;
         }
     }
-    // Keep only paths the graph actually contains (seeds are already checked by the caller) and
-    // deduplicate, preserving order so that the seeds come first.
-    paths.retain(|p| graph.contains_path(p));
+    // Seeds and generated columns have already been validated and deduplicated;
+    // preserving their indices also preserves the final warm-start coordinates.
+    // Recompute at the returned active set. The last round may have added columns after its
+    // gradient was calculated, so that earlier value is not a final-fit diagnostic.
+    let started = std::time::Instant::now();
+    let lik = build_incremental_lik(&paths);
+    stats.matrix_micros += started.elapsed().as_micros();
+    let support = lik.supported_paths();
+    warm_theta.resize(paths.len(),0.0);
+    let started = std::time::Instant::now();
+    let fit = em_fit(&lik,&support,Some(&warm_theta),cfg.em);
+    stats.master_micros += started.elapsed().as_micros();
+    stats.final_master_converged = fit.converged;
+    stats.final_master_gap = fit.optimality_gap;
+    stats.master_nonconverged += usize::from(!fit.converged);
+    stats.master_max_gap = stats.master_max_gap.max(fit.optimality_gap);
+    let theta = fit.theta;
+    let (w,_,base) = weights(&lik,&theta);
+    let started = std::time::Instant::now();
+    let result = price_k_result(ctx,&w,cfg.price,1);
+    stats.pricing_micros += started.elapsed().as_micros();
+    stats.pricing_calls += 1;
+    stats.max_states = stats.max_states.max(result.states);
+    stats.truncated |= result.truncated;
+    stats.final_gap_valid = !result.truncated && !result.candidates.is_empty();
+    stats.final_gap = if stats.final_gap_valid {result.candidates[0].value-base} else {f64::NAN};
+    if stats.truncated {stats.termination="pricing_state_limit".into();}
+    else if paths.len()>=cfg.max_columns {stats.termination="column_limit".into();}
     Columns { paths, stats }
 }
 
@@ -295,7 +399,7 @@ mod tests {
     use marlin_graph::{EdgeKind, Segment};
 
     fn class(chain: Vec<u32>, count: f64, at_start: bool, at_end: bool) -> ReadClass {
-        ReadClass { chain, gstart_q: 0, gend_q: 0, polya: false, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: 10, end_off: 10 }
+        ReadClass { chain, gstart_q: 0, gend_q: 0, polya: false, count, n_reads: count as u32, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start, at_end, start_off: 10, end_off: 10, termini: vec![] }
     }
 
     /// A locus whose exhaustive path set is small enough to compare against.
@@ -325,10 +429,45 @@ mod tests {
     }
 
     #[test]
+    fn jittered_proposal_gain_uses_the_same_outward_emission_as_pricing(){
+        use marlin_likelihood::CellJitterChannel;
+        let mut g=SpliceGraph::new(vec![Segment{id:0,start:0,end:20},Segment{id:1,start:20,end:21},Segment{id:2,start:21,end:41}]);
+        g.add_edge(0,1,EdgeKind::Adjacent);g.add_edge(1,2,EdgeKind::Adjacent);
+        g.add_source(1,true);g.add_sink(1,true);
+        let mut c=class(vec![0,1],100.,false,false);c.start_off=10;c.end_off=10;
+        let classes=vec![c];let ex=g.export();let em=EndModel::default();
+        let h=CellJitterChannel::new(&ex,&classes,0.4).unwrap();
+        let ctx=PricingCtx::new_with_channel(&ex,&classes,&em,&h);
+        let make_lik=|ps:&[Path]|LikMatrix::build_with_channel(&LikelihoodModel::L1(em),&classes,ps,&|s|if s==1{1.}else{20.},&h).with_noise(0.01,0.1);
+        let cols=generate_columns(&g,&ctx,&classes,&em,&[],&make_lik,&|_|0.01,ColgenConfig::default());
+        assert_eq!(cols.paths,vec![Path(vec![1])]);
+        // The observed chain extends outside the only transcript: an unjittered proposal column
+        // would be identically zero and incorrectly reject the path found by the H-adjoint oracle.
+        assert!(!Path(vec![1]).contains_chain(&classes[0].chain));
+        assert!(ctx.likelihood_column(&Path(vec![1]),&classes)[0]>0.);
+    }
+
+    #[test]
+    fn empty_pricing_result_keeps_the_budget_failure() {
+        let (g, classes) = locus();
+        let em = EndModel::default();
+        let ctx = PricingCtx::new(&g.export(), &classes, &em);
+        let make_lik = |ps: &[Path]| LikMatrix::build(&LikelihoodModel::L1(em), &classes, ps, &|_|400.0).with_uniform_noise(0.02);
+        let cfg = ColgenConfig { max_rounds: 1, price: PriceConfig { state_budget: 1, ..PriceConfig::default() }, ..ColgenConfig::default() };
+        let result = generate_columns(&g,&ctx,&classes,&em,&[],&make_lik,&|_|1.0,cfg);
+        assert!(result.paths.is_empty());
+        assert!(result.stats.truncated);
+        assert!(result.stats.max_states>0);
+        assert!(!result.stats.final_gap_valid);
+        assert!(result.stats.final_gap.is_nan());
+        assert_eq!(result.stats.termination,"pricing_state_limit");
+    }
+
+    #[test]
     fn columns_reproduce_the_enumerated_selection() {
         let (g, classes) = locus();
         let export = g.export();
-        let em = EndModel { t5: 0.4, t3: 0.2, polya_sens: 0.8, polya_fp: 0.05, scale5: 800.0, scale3: 1200.0, k5: None, k3: None };
+        let em = EndModel { t5: 0.4, t3: 0.2, polya_sens: 0.8, polya_fp: 0.05, scale5: 800.0, scale3: 1200.0, case_weights:None,mixture5: None, k5: None, k3: None };
         let seg_len: Vec<f64> = (0..7).map(|_| 400.0).collect();
         let make_lik = |ps: &[Path]| LikMatrix::build(&LikelihoodModel::L1(em), &classes, ps, &|s| seg_len[s as usize]).with_uniform_noise(0.02);
         let n: f64 = classes.iter().map(|c| c.count).sum();
@@ -364,6 +503,9 @@ mod tests {
         };
         assert_eq!(sel_cols, sel_full, "columns {:?}", cols.paths);
         assert!(cols.paths.len() < all.len());
+        let duplicate_seeds = vec![annotated[0].clone(), annotated[0].clone()];
+        let duplicated = generate_columns(&g, &ctx, &classes, &em, &duplicate_seeds, &make_lik, &penalty_of, ColgenConfig::default());
+        assert_eq!(duplicated.paths, cols.paths, "annotation aliases must not change generated path columns");
     }
 
     #[test]
@@ -381,16 +523,18 @@ mod tests {
     }
 }
 
-/// An upper bound on what any transcript outside the active set could contribute.
+/// A bound on a single Frank-Wolfe addition at the current mixture, with old
+/// relative weights held fixed. It does not bound a jointly refitted support.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Certificate {
     /// Upper bound on `max_p [gain(p) − λ_J J_p]` over *every* path of the graph, where `gain(p)`
-    /// is the exact increase in log-likelihood from admitting `p` at its best mixture weight.
+    /// is the increase along the best single-column mixture direction, keeping
+    /// the current relative signal weights fixed.
     pub bound: f64,
     /// The bar a new transcript must clear to be selected.
     pub lambda0: f64,
-    /// True when `bound ≤ lambda0`: no transcript outside the active set, enumerated or not, can
-    /// improve the penalized objective.
+    /// True when `bound ≤ lambda0`: no single-column mixture direction at this
+    /// fit can pay its structural penalty. Refits, swaps and joint additions are not certified.
     pub certified: bool,
     /// Tangent point that produced the bound, as a fraction of the way from the fitted mixture's
     /// per-class likelihood to the largest one attainable.
@@ -399,7 +543,7 @@ pub struct Certificate {
     pub calls: usize,
 }
 
-/// Certifies that no path outside the active set improves the penalized objective.
+/// Bounds all single-column Frank-Wolfe directions at the current fit.
 ///
 /// Admitting a path `p` at weight `γ` changes the log-likelihood by
 /// `Σ_c n_c log(1 + γ u_c)` with `u_c = (1−ε)(L_cp − S_c) / y_c`, where `S_c` is the fitted
