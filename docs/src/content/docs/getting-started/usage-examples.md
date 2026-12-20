@@ -7,21 +7,24 @@ This page collects ready-to-run commands for the most common `isobath` workflows
 
 ## 0. Fast alignment with Spearfish (optional)
 
-`isobath` accepts coordinate-sorted BAMs from any spliced long-read aligner supporting `XS:A` ([`spearfish`](https://github.com/COMBINE-lab/spearfish), STAR, HISAT2, uLTRA) or `ts:A` (`minimap2`). Using `spearfish map-spliced` in its default `--base-level blocks` mode yields virtually identical `isobath` assemblies to `minimap2` (and identical output to `--base-level affine`) while running ~15–30× faster at alignment:
+`isobath` accepts coordinate-sorted BAMs from any spliced long-read aligner supporting `XS:A` ([`spearfish`](https://combine-lab.github.io/spearfish/) `>= 0.5.0`, recommended `>= 0.5.1` for dual `XS:A` + `ts:A` tags; STAR; HISAT2; uLTRA) or `ts:A` (`minimap2`). Using `spearfish map-spliced` in its default `--base-level blocks` mode yields virtually identical `isobath` assemblies to `minimap2` (and identical output to `--base-level affine`) while running ~17–30× faster at alignment (see [Aligning with Spearfish](/isobath/guides/spearfish-alignment/) for full details):
 
 ```sh
+# Index genome once:
+spearfish index --genome genome.fa -o genome.sfg
+
 # ONT cDNA
-spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfi reads.fq.gz \
+spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfg reads.fq.gz \
   | samtools sort -@ 8 -o reads.sorted.bam -
 isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont -o out_ont -t 16
 
 # ONT direct RNA
-spearfish map-spliced -t 16 --preset ont-drna --no-unmapped --bam - genome.sfi reads.fq.gz \
+spearfish map-spliced -t 16 --preset ont-drna --no-unmapped --bam - genome.sfg reads.fq.gz \
   | samtools sort -@ 8 -o reads.sorted.bam -
 isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont-drna -o out_drna -t 16
 
 # PacBio HiFi / Kinnex (add --library-orientation forward for poly(A)-trimmed FLNC libraries)
-spearfish map-spliced -t 16 --preset hifi --no-unmapped --bam - genome.sfi reads.fq.gz \
+spearfish map-spliced -t 16 --preset hifi --no-unmapped --bam - genome.sfg reads.fq.gz \
   | samtools sort -@ 8 -o reads.sorted.bam -
 isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p pacbio -o out_pb -t 16
 ```

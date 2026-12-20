@@ -36,6 +36,7 @@ export default defineConfig({
 				{
 					label: 'Guides',
 					items: [
+						{ label: 'Aligning with Spearfish', slug: 'guides/spearfish-alignment' },
 						{ label: 'Assembly modes and presets', slug: 'guides/assembly-modes' },
 						{ label: 'Path-space model and boundaries', slug: 'guides/model-and-boundaries' },
 						{ label: 'Structural priors and self-training', slug: 'guides/structural-priors' },

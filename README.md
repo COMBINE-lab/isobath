@@ -54,10 +54,11 @@ Isobath consumes an existing coordinate-sorted BAM and indexed reference genome 
 
 ### Fast end-to-end alignment with Spearfish
 
-[`spearfish`](https://github.com/COMBINE-lab/spearfish) `map-spliced` pairs directly with `isobath` (its fastest default `--base-level blocks` mode produces identical `isobath` assemblies to base-level affine alignment while cutting mapping time by ~15–30× compared to `minimap2`):
+[`spearfish`](https://combine-lab.github.io/spearfish/) (`>= 0.5.0`; recommended `>= 0.5.1` for dual `XS:A` + `ts:A` tags) `map-spliced` pairs directly with `isobath`—its fastest default `--base-level blocks` mode produces identical `isobath` assemblies to base-level affine alignment while cutting mapping time by ~17–30× compared to `minimap2` (see the [Spearfish alignment guide](https://combine-lab.github.io/isobath/guides/spearfish-alignment/)):
 
 ```sh
-spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfi reads.fq.gz \
+spearfish index --genome genome.fa -o genome.sfg
+spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfg reads.fq.gz \
   | samtools sort -@ 8 -o reads.sorted.bam -
 isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont -o out/ -t 16
 ```
