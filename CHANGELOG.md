@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to `isobath` are documented in this file.
+
+## 0.1.0 (2026-12-20)
+
+Initial public release of `isobath` — joint catalog-free long-read transcript discovery, adaptive boundary placement, and abundance estimation in a splice-graph path mixture.
+
+### Core modeling & inference
+- **Joint path-space mixture modeling** via exact dynamic-programming column generation (pricing oracle) over the combinatorial splice-graph path space, paired with EM abundance estimation and BIC support selection (`isobath assemble`, `build-loci`, `solve-loci`).
+- **Adaptive Bayesian endpoint placement** (`--end-anchor bayes`) with directional endpoint-overhang clipping and motif-gated junction correction.
+- **Ambiguity-family reporting and profile-likelihood intervals** (`--intervals`), certifying individually identified transcripts versus indistinguishable isoform equivalence classes and reporting conditional 95% profile-likelihood intervals (`theta_lo`, `theta_hi`).
+- **Dual structural priors & in-sample self-training**: embedded 36-feature GBDT priors for reference-guided (`embedded-r4`) and pure annotation-free (`embedded-denovo`) discovery, plus pure-Rust in-sample GTF self-withholding (`--novel-prior self` / `isobath train-prior`) for non-human species or custom libraries.
+- **Multi-sample & cross-platform cohort inference** (`isobath solve-cohort` / `cohort`) with replicate-aware joint path support and per-sample abundances (`--samples <TSV>` or repeated `-l`/`-n`).
+
+### Alignment compatibility, CLI UX & reliability
+- **Broad spliced-aligner support**: ingests both `XS:A` (Spearfish, STAR, HISAT2, uLTRA) and `ts:A` (minimap2) splice-strand tags, with dedicated presets for PacBio HiFi/Kinnex/Iso-Seq (`-p pacbio`), ONT cDNA (`-p ont`), and stranded ONT direct RNA (`-p ont-drna`).
+- **Crash-safe transactional output publication** with BLAKE3 output provenance manifests (`assembly.manifest.json`), `Ctrl-C`/SIGTERM staging cleanup, automatic stale computing-lock recovery, and explicit `isobath recover`.
+- **Fast pre-flight validation & built-in self-test**: header-only BAM/FASTA/GTF sanity checks (`@HD SO:coordinate`, `.fai`, UCSC/Ensembl contig naming, strand tags) and `isobath doctor` end-to-end verification.
+- **High-throughput parallel execution**: shared Rayon + parallel BGZF decompression thread budget (`-t`), `zlib-rs` SIMD gzip I/O, and `mimalloc` global allocator.

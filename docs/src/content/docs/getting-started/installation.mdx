@@ -5,7 +5,7 @@ description: Build and install isobath from source with Cargo.
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-`isobath` is written in Rust (Rust 1.89 or later; the repository pins the toolchain in `rust-toolchain.toml`) and compiles to a single standalone binary with zero external runtime dependencies.
+`isobath` is written in Rust (Rust 1.89 or later) and compiles to a single standalone binary with zero external runtime dependencies.
 
 <Tabs syncKey="install">
 	<TabItem label="From source (GitHub)">
@@ -17,10 +17,11 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 		cargo build --release
 		```
 
-		The compiled binary is written to `target/release/isobath`. You can verify the build and run the workspace test suite with:
+		The compiled binary is written to `target/release/isobath`. You can verify the build with the built-in self-test and run the workspace test suite:
 
 		```sh
-		./target/release/isobath info
+		./target/release/isobath --version
+		./target/release/isobath doctor
 		cargo test --workspace --release
 
 		# Optional <1s smoke test on the bundled synthetic dataset:

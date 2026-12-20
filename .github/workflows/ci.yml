@@ -40,6 +40,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin isobath
 
+      - name: Built-in self-test (doctor)
+        run: ./target/release/isobath doctor
+
       - name: End-to-end smoke test (guided & de novo)
         run: |
           ./target/release/isobath assemble \

@@ -42,22 +42,16 @@ pub(crate) fn write_atomic(p:&Path,v:&impl Serialize)->Result<()> {
 /// The stable guard inode is retained. Unlinking an advisory-lock file can split
 /// ownership between old and new inodes. The kernel releases this lock on SIGKILL.
 pub(crate) struct Guard(File);
-unsafe extern "C" {fn flock(fd:i32,operation:i32)->i32;}
 impl Drop for Guard {fn drop(&mut self){
     // Explicit unlock also releases a briefly inherited descriptor in a concurrent
     // fork; close alone would retain the lock until that child reaches exec.
-    let _=unsafe{flock(self.0.as_raw_fd(),8)};
+    let _=unsafe{libc::flock(self.0.as_raw_fd(),libc::LOCK_UN)};
 }}
 pub(crate) fn guard(manifest:&Path)->Result<Guard> {
     let p=append(manifest,".guard");
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(target_os = "macos"))]
-    const O_NOFOLLOW: i32 = 0x20000;
-    let f=OpenOptions::new().read(true).write(true).create(true).custom_flags(O_NOFOLLOW).open(&p)
+    let f=OpenOptions::new().read(true).write(true).create(true).custom_flags(libc::O_NOFOLLOW).open(&p)
         .with_context(||format!("open transaction guard {} (symlinks are forbidden)",p.display()))?;
-    // LOCK_EX (2) | LOCK_NB (4) on both Linux and macOS.
-    if unsafe{flock(f.as_raw_fd(),2|4)}!=0 {return Err(std::io::Error::last_os_error()).context("another transaction or recovery owns this output guard");}
+    if unsafe{libc::flock(f.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0 {return Err(std::io::Error::last_os_error()).context("another transaction or recovery owns this output guard");}
     Ok(Guard(f))
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -89,8 +83,7 @@ impl Owner {
     pub(crate) fn status(&self)->&'static str {
         let Ok(current)=Self::current() else{return "unknown"};
         if self.host!=current.host{return "unknown"}
-        unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-        let alive = unsafe { kill(self.pid as i32, 0) } == 0;
+        let alive = unsafe { libc::kill(self.pid as libc::pid_t, 0) } == 0;
         if alive { "active" } else { "stopped" }
     }
 }
@@ -122,9 +115,11 @@ pub(crate) fn rename_durable(from:&Path,to:&Path)->Result<()> {
     ensure!(!to.exists() && !to.is_symlink(),"refuse to overwrite unexpected recovery destination {}",to.display());
     #[cfg(target_os = "linux")]
     {
+        // Linux UAPI RENAME_NOREPLACE (1 << 0, identical across all Linux architectures).
+        // Calling SYS_renameat2 directly works on both glibc and musl (musl lacks a renameat2 wrapper).
+        const RENAME_NOREPLACE: libc::c_uint = 1;
         let source=std::ffi::CString::new(from.as_os_str().as_bytes())?;let target=std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        unsafe extern "C" {fn renameat2(from_fd:i32,from:*const std::ffi::c_char,to_fd:i32,to:*const std::ffi::c_char,flags:u32)->i32;}
-        if unsafe{renameat2(-100,source.as_ptr(),-100,target.as_ptr(),1)}!=0 {
+        if unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,source.as_ptr(),libc::AT_FDCWD,target.as_ptr(),RENAME_NOREPLACE)}!=0 {
             return Err(std::io::Error::last_os_error()).with_context(||format!("rename without replacement {} to {}",from.display(),to.display()));
         }
     }

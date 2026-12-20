@@ -1,5 +1,9 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod assemble;
 mod build_loci;
 mod calibration;
@@ -7,6 +11,7 @@ mod check_certificate;
 mod check_pricing;
 mod check_truth;
 mod diagnostics;
+mod doctor;
 mod gate2;
 mod gbdt_train;
 mod novel_prior;
@@ -98,6 +103,8 @@ enum Cmd {
     SolveLoci(solve_loci::Args),
     /// Inspect or roll back an interrupted transactional output directory.
     Recover(recovery::Args),
+    /// Run a fast built-in end-to-end self-test (guided, de novo, and direct RNA).
+    Doctor,
     /// Print version and build information.
     Info,
     /// Archived sequential-clipping model-mismatch study (internal).
@@ -135,7 +142,7 @@ fn run() -> anyhow::Result<()> {
         }
     }
 
-    ui::init(cli.quiet, cli.no_color);
+    ui::init(cli.quiet || matches!(&cli.cmd, Cmd::Doctor), cli.no_color);
     transaction::install_ctrlc_handler();
 
     tracing_subscriber::fmt()
@@ -160,6 +167,7 @@ fn run() -> anyhow::Result<()> {
             a.validate()?;
             anyhow::ensure!(!cli.force, "legacy gate2 does not support --force; use a fresh output directory");
         }
+        Cmd::Doctor => anyhow::ensure!(!cli.force, "--force is not applicable to `doctor`"),
         Cmd::Info => anyhow::ensure!(!cli.force, "--force is not applicable to `info`"),
     }
 
@@ -183,6 +191,7 @@ fn run() -> anyhow::Result<()> {
     let (rayon_threads, bgzf_threads) = thread_allocation(total_threads, matches!(&cli.cmd, Cmd::BuildLoci(_)));
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
+        .stack_size(8 * 1024 * 1024)
         .use_current_thread()
         .build_global()?;
     tracing::debug!(
@@ -204,6 +213,7 @@ fn run() -> anyhow::Result<()> {
 
     match cli.cmd {
         Cmd::Assemble(a) => assemble::run(a, cli.force, cli.checksum_inputs, total_threads, context)?,
+        Cmd::Doctor => doctor::run(cli.quiet, total_threads, context)?,
         Cmd::Recover(_) | Cmd::Info => unreachable!(),
         Cmd::Gate2(a) => gate2::run(a)?,
         Cmd::BuildLoci(mut a) => {

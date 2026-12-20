@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 
 [[bin]]
 name = "isobath"
@@ -31,4 +39,6 @@ flate2.workspace = true
 blake3.workspace = true
 indicatif.workspace = true
 ctrlc.workspace = true
+libc.workspace = true
+mimalloc = { workspace = true, optional = true }
 sha2 = "0.10"

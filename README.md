@@ -27,12 +27,15 @@ Full installation guides, usage recipes, modeling walkthroughs, and CLI/output r
 ## Building & Installation
 
 ```sh
-# Build from source (Rust 1.89+; toolchain pinned in rust-toolchain.toml)
+# Build from source (Rust 1.89+)
 cargo build --release        # binary at target/release/isobath
 cargo test --workspace --release
 
 # Or install directly via Cargo
 cargo install --git https://github.com/COMBINE-lab/isobath.git isobath
+
+# Run the built-in end-to-end self-test
+isobath doctor
 ```
 
 ## Quick Start (<1 second smoke test)

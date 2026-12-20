@@ -16,6 +16,10 @@ version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version = "1.89"
+description = "Joint long-read transcript discovery, adaptive boundary placement, and quantification"
+homepage = "https://combine-lab.github.io/isobath/"
+repository = "https://github.com/COMBINE-lab/isobath"
+readme = "README.md"
 
 [workspace.dependencies]
 noodles = { version = "0.116", features = ["bam", "sam", "gtf", "gff", "bgzf", "core", "csi", "fasta"] }
@@ -29,8 +33,6 @@ rayon = "1.12"
 clap = { version = "4", features = ["derive", "color", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-arrow = "59"
-parquet = "59"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 anyhow = "1"
@@ -39,11 +41,20 @@ rustc-hash = "2"
 rand = "0.9"
 rand_distr = "0.5"
 proptest = "1"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 blake3 = { version = "1", features = ["rayon"] }
 indicatif = "0.17"
 ctrlc = "3"
+libc = "0.2"
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 debug = 1
+lto = "thin"
+
+# The profile that `dist` will build with.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
 lto = "thin"

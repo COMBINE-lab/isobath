@@ -1,0 +1,80 @@
+# Run each release binary on its own native architecture before the release workflow publishes
+# anything (dist-workspace.toml wires this workflow as a global-artifacts-job of release.yml).
+name: Verify release binaries
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  verify:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: dist
+      - name: Unpack
+        run: |
+          tar xJf dist/isobath-${{ matrix.target }}.tar.xz
+          ls -lh isobath-${{ matrix.target }}
+          echo "$PWD/isobath-${{ matrix.target }}" >> "$GITHUB_PATH"
+      - name: Linux binary is statically linked
+        if: runner.os == 'Linux'
+        run: |
+          file "$(command -v isobath)"
+          if ldd "$(command -v isobath)" 2>&1 | grep -q "=>"; then
+            echo "::error::the Linux binary is linked against shared libraries"
+            ldd "$(command -v isobath)"
+            exit 1
+          fi
+      - name: x86-64 binary targets x86-64-v3
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          n=$(objdump -d --no-show-raw-insn "$(command -v isobath)" | grep -c ymm)
+          echo "AVX (ymm) instructions: $n"
+          if [ "$n" -lt 1000 ]; then
+            echo "::error::expected x86-64-v3 AVX2 codegen, found only $n ymm instructions"
+            exit 1
+          fi
+      - name: Version and built-in self-test (doctor)
+        run: |
+          isobath --version
+          isobath doctor
+      - name: End-to-end smoke test on examples/mini (guided & de novo)
+        run: |
+          isobath assemble \
+            -b examples/mini/reads.bam \
+            -g examples/mini/annotation.gtf \
+            -r examples/mini/genome.fa \
+            -p pacbio \
+            -o /tmp/verify_guided \
+            -t 2
+          test -s /tmp/verify_guided/assembly.gtf
+          test -s /tmp/verify_guided/assembly.counts.tsv
+
+          isobath assemble \
+            -b examples/mini/reads.bam \
+            -r examples/mini/genome.fa \
+            -p ont \
+            -o /tmp/verify_denovo \
+            -t 2
+          test -s /tmp/verify_denovo/assembly.gtf
+          test -s /tmp/verify_denovo/assembly.counts.tsv
