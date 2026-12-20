@@ -178,7 +178,7 @@ pub(crate) fn correct_with_motifs(
 mod tests {
     use super::*;
     fn read(blocks:&[(i64,i64)],reverse:bool)->AlignedRead {
-        AlignedRead {chrom_id:0,is_reverse:reverse,ts:Some('+'),blocks:blocks.to_vec(),mapq:60,clip_left:0,clip_right:0,
+        AlignedRead {chrom_id:0,is_reverse:reverse,ts:Some('+'),xs:None,blocks:blocks.to_vec(),mapq:60,clip_left:0,clip_right:0,
             polya_left:false,polya_right:false,clip_left_seq:vec![],clip_right_seq:vec![]}
     }
     fn add(reads:&mut Vec<AlignedRead>,junction:Junction,count:usize,reverse:bool) {

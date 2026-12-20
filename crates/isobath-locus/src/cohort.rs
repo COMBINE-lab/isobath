@@ -415,7 +415,7 @@ mod tests {
     }
     fn mk_read(blocks: Vec<(i64, i64)>, polya_right: bool) -> AlignedRead {
         AlignedRead {
-            chrom_id: 0, blocks, ts: Some('+'), is_reverse: false, mapq: 60,
+            chrom_id: 0, blocks, ts: Some('+'), xs: None, is_reverse: false, mapq: 60,
             polya_right, polya_left: false, clip_left: 0, clip_right: 0,
             clip_left_seq: Vec::new(), clip_right_seq: Vec::new(),
         }

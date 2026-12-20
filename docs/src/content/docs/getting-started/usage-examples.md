@@ -5,6 +5,27 @@ description: Common reference-guided, annotation-free, cohort, and self-training
 
 This page collects ready-to-run commands for the most common `isobath` workflows. For full details on presets and flags, see [Assembly modes and presets](/isobath/guides/assembly-modes/) and [Command-line options](/isobath/reference/command-line/).
 
+## 0. Fast alignment with Spearfish (optional)
+
+`isobath` accepts coordinate-sorted BAMs from any spliced long-read aligner supporting `XS:A` ([`spearfish`](https://github.com/COMBINE-lab/spearfish), STAR, HISAT2, uLTRA) or `ts:A` (`minimap2`). Using `spearfish map-spliced` in its default `--base-level blocks` mode yields virtually identical `isobath` assemblies to `minimap2` (and identical output to `--base-level affine`) while running ~15–30× faster at alignment:
+
+```sh
+# ONT cDNA
+spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfi reads.fq.gz \
+  | samtools sort -@ 8 -o reads.sorted.bam -
+isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont -o out_ont -t 16
+
+# ONT direct RNA
+spearfish map-spliced -t 16 --preset ont-drna --no-unmapped --bam - genome.sfi reads.fq.gz \
+  | samtools sort -@ 8 -o reads.sorted.bam -
+isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont-drna -o out_drna -t 16
+
+# PacBio HiFi / Kinnex (add --library-orientation forward for poly(A)-trimmed FLNC libraries)
+spearfish map-spliced -t 16 --preset hifi --no-unmapped --bam - genome.sfi reads.fq.gz \
+  | samtools sort -@ 8 -o reads.sorted.bam -
+isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p pacbio -o out_pb -t 16
+```
+
 ## 1. Reference-guided assembly (single sample)
 
 `isobath assemble` runs fast pre-flight input checks, locus construction (`build-loci`), library calibration, and path-space solving (`solve-loci`) inside a single crash-safe transaction.

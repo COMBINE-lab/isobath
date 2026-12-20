@@ -1483,7 +1483,7 @@ mod tests {
         Transcript { id: id.into(), gene: "g".into(), chrom: "chr1".into(), strand, exons }
     }
     fn read(blocks: Vec<(i64, i64)>, is_reverse: bool, polya_left: bool, polya_right: bool) -> AlignedRead {
-        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![] }
+        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), xs: None, blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![] }
     }
 
     #[test]
@@ -1497,7 +1497,7 @@ mod tests {
         assert_eq!(loci.len(), 2, "opposite-strand genes form two loci");
         let chroms = vec!["chr1".to_string()];
         let mono_read = |polya_left: bool, polya_right: bool| AlignedRead {
-            chrom_id: 0, is_reverse: true, ts: None, blocks: vec![(400, 600)], mapq: 60,
+            chrom_id: 0, is_reverse: true, ts: None, xs: None, blocks: vec![(400, 600)], mapq: 60,
             clip_left: 12, clip_right: 0, polya_left, polya_right,
             clip_left_seq: if polya_left { vec![b'T'; 12] } else { vec![] }, clip_right_seq: vec![],
         };

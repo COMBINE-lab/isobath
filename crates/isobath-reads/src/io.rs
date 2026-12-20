@@ -94,8 +94,11 @@ fn read_gtf_records(input:impl std::io::BufRead,source:&str)->Result<Vec<Transcr
 pub struct AlignedRead {
     pub chrom_id: usize,
     pub is_reverse: bool,
-    /// Raw minimap2 `ts:A` tag ('+' / '-') when present.
+    /// Raw minimap2 `ts:A` tag ('+' / '-') when present (read-relative by default).
     pub ts: Option<char>,
+    /// Genomic transcript strand from `XS:A` ('+' / '-') when present (e.g., Spearfish, STAR, HISAT2, uLTRA).
+    #[serde(default)]
+    pub xs: Option<char>,
     /// 0-based half-open aligned blocks (introns = gaps between blocks).
     pub blocks: Vec<(i64, i64)>,
     pub mapq: u8,
@@ -120,15 +123,27 @@ impl AlignedRead {
     pub fn is_spliced(&self) -> bool {
         self.blocks.len() > 1
     }
-    /// Transcript strand in genomic terms from the `ts` tag alone (minimap2 sets `ts` only for
-    /// spliced alignments). `ts_is_relative_to_read`: true if `ts:+` means "transcript on the same
-    /// strand as the read". Returns `None` when the tag is absent.
+    /// Transcript strand in genomic terms from alignment strand tags (`ts:A` or `XS:A`).
+    ///
+    /// When `ts:A` is present (minimap2), `ts_is_relative_to_read` interprets `ts:+` as "transcript
+    /// on the same strand as the read". Otherwise, when `XS:A` is present (Spearfish, STAR, HISAT2,
+    /// uLTRA), its value (`'+'` / `'-'`) is already the genomic transcript strand directly.
+    /// Returns `None` when neither tag is present.
     pub fn strand(&self, ts_is_relative_to_read: bool) -> Option<char> {
-        let ts = self.ts?;
-        let same = ts == '+';
-        let read_forward = !self.is_reverse;
-        let forward = if ts_is_relative_to_read { same == read_forward } else { same };
-        Some(if forward { '+' } else { '-' })
+        if let Some(ts) = self.ts {
+            if matches!(ts, '+' | '-') {
+                let same = ts == '+';
+                let read_forward = !self.is_reverse;
+                let forward = if ts_is_relative_to_read { same == read_forward } else { same };
+                return Some(if forward { '+' } else { '-' });
+            }
+        }
+        if let Some(xs) = self.xs {
+            if matches!(xs, '+' | '-') {
+                return Some(xs);
+            }
+        }
+        None
     }
 
     /// W3 (plan M3): transcript strand for locus assignment, resolved in three steps.
@@ -270,6 +285,7 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
     let header = reader.read_header()?;
     let chroms: Vec<String> = header.reference_sequences().keys().map(|k| k.to_str_lossy().into_owned()).collect();
     let ts_tag = Tag::from(*b"ts");
+    let xs_tag = Tag::from(*b"XS");
     let mut n_skipped = 0usize;
     let mut n_zero_reference = 0usize;
     let mut previous: Option<(usize, i64)> = None;
@@ -323,13 +339,18 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
         let polya_left = polya_evidence(&clip_left_seq, b'T', &polya);
         let polya_right = polya_evidence(&clip_right_seq, b'A', &polya);
         let ts = match rec.data().get(&ts_tag) {
-            Some(Ok(Value::Character(c))) => Some(c as char),
+            Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
+            _ => None,
+        };
+        let xs = match rec.data().get(&xs_tag) {
+            Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
             _ => None,
         };
         f(AlignedRead {
             chrom_id,
             is_reverse: flags.is_reverse_complemented(),
             ts,
+            xs,
             blocks,
             mapq,
             clip_left,
@@ -482,7 +503,7 @@ mod ingestion_tests {
     fn resolved_strand_uses_ts_then_polya_then_orientation() {
         // Helper: a read with the given ts / poly(A) / orientation flags.
         let mk = |ts: Option<char>, is_reverse: bool, polya_right: bool, polya_left: bool| AlignedRead {
-            chrom_id: 0, is_reverse, ts, blocks: vec![(100, 200)], mapq: 60, clip_left: 0, clip_right: 0,
+            chrom_id: 0, is_reverse, ts, xs: None, blocks: vec![(100, 200)], mapq: 60, clip_left: 0, clip_right: 0,
             polya_right, polya_left, clip_left_seq: vec![], clip_right_seq: vec![],
         };
         // ts present wins over everything (ts relative to read; forward read, ts:+ -> '+').
@@ -500,6 +521,33 @@ mod ingestion_tests {
         assert_eq!(mk(None, false, true, true).resolved_strand(true, true), Some('+')); // both -> orientation
         // poly(A) evidence still beats orientation when it is unambiguous.
         assert_eq!(mk(None, false, false, true).resolved_strand(true, true), Some('-'));
+        // XS:A genomic strand tag (Spearfish, STAR, HISAT2, uLTRA) works directly regardless of read orientation.
+        for is_rev in [false, true] {
+            let r_plus = AlignedRead { xs: Some('+'), ..mk(None, is_rev, false, false) };
+            let r_minus = AlignedRead { xs: Some('-'), ..mk(None, is_rev, false, false) };
+            assert_eq!(r_plus.strand(true), Some('+'));
+            assert_eq!(r_plus.resolved_strand(true, false), Some('+'));
+            assert_eq!(r_minus.strand(true), Some('-'));
+            assert_eq!(r_minus.resolved_strand(true, false), Some('-'));
+        }
+    }
+
+    #[test]
+    fn xs_tag_ingested_from_bam_records() {
+        use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
+        let ops = [Op::new(Kind::Match, 50), Op::new(Kind::Skip, 200), Op::new(Kind::Match, 50)];
+        let mut rec_fwd = record(0, 101, 60, Flags::empty(), &ops, &[b'A'; 100]);
+        rec_fwd.data_mut().insert(Tag::from(*b"XS"), BufValue::Character(b'-'));
+        let mut rec_rev = record(0, 201, 60, Flags::REVERSE_COMPLEMENTED, &ops, &[b'A'; 100]);
+        rec_rev.data_mut().insert(Tag::from(*b"XS"), BufValue::Character(b'+'));
+        let reads = ingest(&[rec_fwd, rec_rev]).unwrap();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].ts, None);
+        assert_eq!(reads[0].xs, Some('-'));
+        assert_eq!(reads[0].strand(true), Some('-'));
+        assert_eq!(reads[1].ts, None);
+        assert_eq!(reads[1].xs, Some('+'));
+        assert_eq!(reads[1].strand(true), Some('+'));
     }
 
     #[test]

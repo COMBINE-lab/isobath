@@ -50,7 +50,19 @@ isobath assemble \
 
 ## Usage
 
-Isobath consumes an existing coordinate-sorted BAM and indexed reference genome FASTA (`.fai`), so it can be compared against other methods on identical alignments.
+Isobath consumes an existing coordinate-sorted BAM and indexed reference genome FASTA (`.fai`), supporting both `XS:A` (Spearfish, STAR, HISAT2, uLTRA) and `ts:A` (minimap2) splice-strand tags.
+
+### Fast end-to-end alignment with Spearfish
+
+[`spearfish`](https://github.com/COMBINE-lab/spearfish) `map-spliced` pairs directly with `isobath` (its fastest default `--base-level blocks` mode produces identical `isobath` assemblies to base-level affine alignment while cutting mapping time by ~15–30× compared to `minimap2`):
+
+```sh
+spearfish map-spliced -t 16 --preset ont-cdna --no-unmapped --bam - genome.sfi reads.fq.gz \
+  | samtools sort -@ 8 -o reads.sorted.bam -
+isobath assemble -b reads.sorted.bam -g annotation.gtf -r genome.fa -p ont -o out/ -t 16
+```
+
+*(For poly(A)-trimmed oriented PacBio FLNC/Kinnex libraries mapped with `--preset hifi`, pass `--library-orientation forward` to `isobath assemble` so unspliced mono-exon genes overlapping antisense loci retain strand orientation.)*
 
 ### Single-sample assembly (reference-guided or annotation-free)
 

@@ -37,10 +37,10 @@ When `--gtf` is omitted, `isobath` keeps the exact same path-space generative li
 
 ## Strand orientation (`--library-orientation`)
 
-Spliced reads inherit transcript strand from minimap2's `ts` tag (and poly(A) tail orientation when present). For reads lacking both `ts` and unambiguous poly(A) evidence (such as unspliced mono-exon reads):
+Spliced reads inherit transcript strand from `ts:A` (minimap2) or `XS:A` (Spearfish, STAR, HISAT2, uLTRA), and from poly(A)/poly(T) soft-clip evidence when present. For reads lacking both splice-strand tags and unambiguous poly(A) evidence (such as unspliced mono-exon reads, especially in poly(A)-trimmed FLNC/Kinnex libraries):
 
 - `unstranded` (default for `pacbio` and `ont`): leaves strand unknown and assigns the read only when a single locus overlaps. Appropriate for unstranded cDNA protocols.
-- `forward` (default for `ont-drna`): takes the read's alignment orientation as transcript strand. Recommended for oriented protocols such as **ONT direct RNA** (aligned with `minimap2 -ax splice -uf`) and oriented PacBio FLNC libraries.
+- `forward` (default for `ont-drna`): takes the read's alignment orientation as transcript strand. Recommended for oriented protocols such as **ONT direct RNA** (`spearfish map-spliced --preset ont-drna` or `minimap2 -ax splice -uf`) and poly(A)-trimmed oriented **PacBio FLNC / Kinnex** libraries.
 
 ## Candidate pool modes (`--candidates`)
 

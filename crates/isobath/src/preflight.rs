@@ -86,11 +86,12 @@ pub fn check_bam(bam_path: &Path, warn_ts: bool) -> Result<PreflightReport> {
         );
     }
 
-    // Lightly probe up to 500 primary mapped alignments to detect missing minimap2 `ts` tags.
+    // Lightly probe up to 500 primary mapped alignments to detect missing `ts`/`XS` strand tags.
     let ts_tag = Tag::from(*b"ts");
+    let xs_tag = Tag::from(*b"XS");
     let mut sampled_mapped = 0usize;
     let mut sampled_spliced = 0usize;
-    let mut sampled_spliced_with_ts = 0usize;
+    let mut sampled_spliced_with_strand_tag = 0usize;
     for rec in reader.records().take(1500) {
         let Ok(rec) = rec else { break };
         let flags = rec.flags();
@@ -105,8 +106,8 @@ pub fn check_bam(bam_path: &Path, warn_ts: bool) -> Result<PreflightReport> {
             .any(|op| op.kind() == Kind::Skip);
         if is_spliced {
             sampled_spliced += 1;
-            if rec.data().get(&ts_tag).is_some() {
-                sampled_spliced_with_ts += 1;
+            if rec.data().get(&ts_tag).is_some() || rec.data().get(&xs_tag).is_some() {
+                sampled_spliced_with_strand_tag += 1;
             }
         }
         if sampled_mapped >= 500 {
@@ -114,16 +115,16 @@ pub fn check_bam(bam_path: &Path, warn_ts: bool) -> Result<PreflightReport> {
         }
     }
 
-    if warn_ts && sampled_spliced >= 20 && sampled_spliced_with_ts == 0 {
+    if warn_ts && sampled_spliced >= 20 && sampled_spliced_with_strand_tag == 0 {
         crate::ui::warn(&format!(
-            "0 of {sampled_spliced} sampled spliced reads carry a `ts` strand tag; ensure alignments were generated with `minimap2 -ax splice` (or pass `--library-orientation forward` for stranded libraries)"
+            "0 of {sampled_spliced} sampled spliced reads carry a `ts` or `XS` strand tag; ensure alignments were generated with `spearfish map-spliced` or `minimap2 -ax splice` (or pass `--library-orientation forward` for stranded libraries)"
         ));
     }
 
     Ok(PreflightReport {
         bam_chroms,
         sampled_spliced,
-        sampled_spliced_with_ts,
+        sampled_spliced_with_ts: sampled_spliced_with_strand_tag,
     })
 }
 
