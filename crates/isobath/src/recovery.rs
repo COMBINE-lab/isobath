@@ -1,4 +1,4 @@
-//! Linux transaction inspection and rollback. Recovery never publishes a new fit.
+//! Cross-platform Unix transaction inspection and rollback. Recovery never publishes a new fit.
 use anyhow::{ensure,Context,Result};
 use clap::{Args as ClapArgs,ValueEnum};
 use serde::{Deserialize,Serialize};
@@ -50,27 +50,48 @@ impl Drop for Guard {fn drop(&mut self){
 }}
 pub(crate) fn guard(manifest:&Path)->Result<Guard> {
     let p=append(manifest,".guard");
-    let f=OpenOptions::new().read(true).write(true).create(true).custom_flags(0x20000).open(&p)
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(not(target_os = "macos"))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    let f=OpenOptions::new().read(true).write(true).create(true).custom_flags(O_NOFOLLOW).open(&p)
         .with_context(||format!("open transaction guard {} (symlinks are forbidden)",p.display()))?;
-    // Linux LOCK_EX | LOCK_NB. This CLI already requires /proc for executable provenance.
+    // LOCK_EX (2) | LOCK_NB (4) on both Linux and macOS.
     if unsafe{flock(f.as_raw_fd(),2|4)}!=0 {return Err(std::io::Error::last_os_error()).context("another transaction or recovery owns this output guard");}
     Ok(Guard(f))
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Owner {pub host:String,pub boot:String,pub pid:u32,pub start_ticks:String}
+#[cfg(target_os = "linux")]
 fn read_trim(p:&str)->Result<String>{Ok(fs::read_to_string(p)?.trim().to_string())}
+#[cfg(target_os = "linux")]
 fn process_start(pid:u32)->Result<String>{
     let s=fs::read_to_string(format!("/proc/{pid}/stat"))?;
     Ok(s.rsplit_once(") ").context("malformed process stat")?.1.split_whitespace().nth(19).context("missing process start token")?.to_string())
 }
 impl Owner {
+    #[cfg(target_os = "linux")]
     pub(crate) fn current()->Result<Self>{Ok(Self{host:read_trim("/proc/sys/kernel/hostname")?,boot:read_trim("/proc/sys/kernel/random/boot_id")?,pid:std::process::id(),start_ticks:process_start(std::process::id())?})}
-    fn status(&self)->&'static str {
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn current()->Result<Self>{
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
+        Ok(Self{host,boot:"non-linux".into(),pid:std::process::id(),start_ticks:"0".into()})
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn status(&self)->&'static str {
         let Ok(current)=Self::current() else{return "unknown"};
         if self.host!=current.host{return "unknown"}
         if self.boot!=current.boot{return "stopped"}
         match process_start(self.pid) {Ok(s) if s==self.start_ticks=>"active",Ok(_)=>"stopped",Err(_) if !Path::new(&format!("/proc/{}",self.pid)).exists()=>"stopped",Err(_)=>"unknown"}
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn status(&self)->&'static str {
+        let Ok(current)=Self::current() else{return "unknown"};
+        if self.host!=current.host{return "unknown"}
+        unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        let alive = unsafe { kill(self.pid as i32, 0) } == 0;
+        if alive { "active" } else { "stopped" }
     }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -81,7 +102,7 @@ pub(crate) struct LockRecord {
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Leaf {pub relative:PathBuf,pub bytes:u64,pub sha256:String}
+pub(crate) struct Leaf {pub relative:PathBuf,pub bytes:u64,pub blake3:String}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Artifact {pub directory:bool,pub directories:Vec<PathBuf>,pub files:Vec<Leaf>}
@@ -91,7 +112,7 @@ pub(crate) fn artifact(path:&Path)->Result<Option<Artifact>> {
     fn visit(root:&Path,p:&Path,out:&mut Artifact)->Result<()> {
         let m=fs::symlink_metadata(p)?;ensure!(!m.file_type().is_symlink(),"unrecognized symlink {}",p.display());
         if m.is_dir(){out.directories.push(p.strip_prefix(root)?.to_path_buf());for child in fs::read_dir(p)?{visit(root,&child?.path(),out)?;}}
-        else {ensure!(m.is_file(),"unrecognized special file {}",p.display());let f=crate::transaction::fingerprint(p)?;out.files.push(Leaf{relative:p.strip_prefix(root)?.to_path_buf(),bytes:f.bytes,sha256:f.sha256});}
+        else {ensure!(m.is_file(),"unrecognized special file {}",p.display());let f=crate::transaction::fingerprint(p)?;out.files.push(Leaf{relative:p.strip_prefix(root)?.to_path_buf(),bytes:f.bytes,blake3:f.blake3.unwrap_or_default()});}
         Ok(())
     }
     let mut out=Artifact{directory:meta.is_dir(),directories:Vec::new(),files:Vec::new()};visit(path,path,&mut out)?;
@@ -99,12 +120,17 @@ pub(crate) fn artifact(path:&Path)->Result<Option<Artifact>> {
 }
 pub(crate) fn rename_durable(from:&Path,to:&Path)->Result<()> {
     ensure!(!to.exists() && !to.is_symlink(),"refuse to overwrite unexpected recovery destination {}",to.display());
-    let source=std::ffi::CString::new(from.as_os_str().as_bytes())?;let target=std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    unsafe extern "C" {fn renameat2(from_fd:i32,from:*const std::ffi::c_char,to_fd:i32,to:*const std::ffi::c_char,flags:u32)->i32;}
-    // Atomic no-replace also protects a destination created after the existence
-    // check. Unsupported kernels/filesystems fail safely rather than overwrite.
-    if unsafe{renameat2(-100,source.as_ptr(),-100,target.as_ptr(),1)}!=0 {
-        return Err(std::io::Error::last_os_error()).with_context(||format!("rename without replacement {} to {}",from.display(),to.display()));
+    #[cfg(target_os = "linux")]
+    {
+        let source=std::ffi::CString::new(from.as_os_str().as_bytes())?;let target=std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        unsafe extern "C" {fn renameat2(from_fd:i32,from:*const std::ffi::c_char,to_fd:i32,to:*const std::ffi::c_char,flags:u32)->i32;}
+        if unsafe{renameat2(-100,source.as_ptr(),-100,target.as_ptr(),1)}!=0 {
+            return Err(std::io::Error::last_os_error()).with_context(||format!("rename without replacement {} to {}",from.display(),to.display()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fs::rename(from, to).with_context(||format!("rename {} to {}",from.display(),to.display()))?;
     }
     sync_parent(from)?;sync_parent(to)
 }
@@ -165,7 +191,7 @@ fn verify_completion(v:&Value)->Result<()> {
     let outputs=v["outputs"].as_array().context("completion outputs missing")?;ensure!(!outputs.is_empty(),"empty completed output inventory");
     let mut paths=std::collections::HashSet::new();
     for f in outputs {let p=Path::new(f["path"].as_str().context("invalid completion path")?);ensure!(paths.insert(p.to_path_buf()),"duplicate completion output");
-        let a=artifact(p)?.context("completed output missing")?;ensure!(!a.directory && a.files.len()==1 && Some(a.files[0].bytes)==f["bytes"].as_u64() && Some(a.files[0].sha256.as_str())==f["sha256"].as_str(),"completed output content changed: {}",p.display());}
+        let a=artifact(p)?.context("completed output missing")?;ensure!(!a.directory && a.files.len()==1 && Some(a.files[0].bytes)==f["bytes"].as_u64() && Some(a.files[0].blake3.as_str())==f["blake3"].as_str(),"completed output content changed: {}",p.display());}
     Ok(())
 }
 fn valid_path(p:&Path)->bool {p.is_absolute() && p.components().all(|x|!matches!(x,std::path::Component::ParentDir|std::path::Component::CurDir))}
@@ -211,7 +237,7 @@ fn stage_inventory(j:&Journal)->Result<()> {
 pub(crate) fn remove_artifact(path:&Path,expected:&Artifact)->Result<()> {
     ensure!(artifact(path)?.as_ref()==Some(expected),"cleanup content changed: {}; preserve it",path.display());
     for leaf in &expected.files {let p=if leaf.relative.as_os_str().is_empty(){path.to_path_buf()}else{path.join(&leaf.relative)};
-        let current=crate::transaction::fingerprint(&p)?;ensure!(current.sha256==leaf.sha256 && current.bytes==leaf.bytes,"cleanup file changed");fs::remove_file(&p)?;sync_parent(&p)?;}
+        let current=crate::transaction::fingerprint(&p)?;ensure!(current.blake3.as_deref()==Some(leaf.blake3.as_str()) && current.bytes==leaf.bytes,"cleanup file changed");fs::remove_file(&p)?;sync_parent(&p)?;}
     let mut dirs=expected.directories.clone();dirs.sort_by_key(|p|std::cmp::Reverse(p.components().count()));
     for dir in dirs {let p=if dir.as_os_str().is_empty(){path.to_path_buf()}else{path.join(dir)};fs::remove_dir(&p)?;sync_parent(&p)?;}Ok(())
 }
@@ -302,6 +328,20 @@ pub(crate) fn rollback(j:&mut Journal)->Result<&'static str> {
 fn canonical_manifest(p:&Path)->Result<PathBuf>{let name=p.file_name().context("manifest must name a file")?;let parent=p.parent().filter(|x|!x.as_os_str().is_empty()).unwrap_or(Path::new("."));Ok(fs::canonicalize(parent)?.join(name))}
 fn read_lock(manifest:&Path)->Result<LockRecord>{serde_json::from_reader(File::open(append(manifest,".lock"))?).context("lock has no supported recovery identity; preserve legacy lock/stage and inspect manually")}
 fn load(manifest:&Path)->Result<(LockRecord,Journal)>{let lock=read_lock(manifest)?;ensure!(valid_path(&lock.stage) && lock.stage.parent()==manifest.parent(),"lock stage escapes output parent");let j:Journal=serde_json::from_reader(File::open(lock.stage.join("journal.json"))?).context("no valid durable journal; preserve files for manual inspection")?;validate(&j,&lock,manifest)?;Ok((lock,j))}
+/// If an interrupted transaction died during the pure `computing` phase (before publication
+/// touched any destination) and its local owner process is confirmed stopped, remove its
+/// stale stage directory and lock file so the user can immediately retry without manual recovery.
+pub(crate) fn try_cleanup_stale_computing_lock(manifest: &Path) -> bool {
+    let lock_path = append(manifest, ".lock");
+    if !lock_path.exists() { return false; }
+    let Ok((lock, j)) = load(manifest) else { return false; };
+    if j.phase != "computing" || !j.entries.is_empty() { return false; }
+    if lock.owner.status() != "stopped" { return false; }
+    if cleanup_stage(&j, &lock.outputs).is_err() { return false; }
+    let _ = fs::remove_file(&lock_path);
+    let _ = sync_parent(&lock_path);
+    true
+}
 fn release(lock:&LockRecord,outcome:&str)->Result<()> {
     let receipt=append(&lock.manifest,&format!(".recovered.{}.json",lock.run_id));
     let record=json!({"version":1,"run_id":lock.run_id,"manifest":lock.manifest,"stage":lock.stage,"outcome":outcome,"staging_preserved":true});

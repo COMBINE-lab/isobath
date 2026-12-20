@@ -7,54 +7,57 @@ This page collects ready-to-run commands for the most common `isobath` workflows
 
 ## 1. Reference-guided assembly (single sample)
 
-`isobath assemble` runs locus construction (`build-loci`) and path-space solving (`solve-loci`) inside a single crash-safe transaction.
+`isobath assemble` runs fast pre-flight input checks, locus construction (`build-loci`), library calibration, and path-space solving (`solve-loci`) inside a single crash-safe transaction.
 
 ### PacBio HiFi / Kinnex
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.pacbio.bam \
-  --gtf annotation.gtf \
-  --genome genome.fa \
-  --preset r4-pacbio \
-  --out-dir out_pacbio
+isobath assemble \
+  -b reads.pacbio.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p pacbio \
+  -o out_pacbio \
+  -t 16
 ```
 
 ### Oxford Nanopore cDNA (R10.4.1 or legacy)
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.ont_cdna.bam \
-  --gtf annotation.gtf \
-  --genome genome.fa \
-  --preset r4-ont \
-  --out-dir out_ont_cdna
+isobath assemble \
+  -b reads.ont_cdna.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p ont \
+  -o out_ont_cdna \
+  -t 16
 ```
 
 ### Oxford Nanopore direct RNA (SQK-RNA004 / SQK-RNA002)
 
-For stranded direct RNA libraries aligned with `minimap2 -ax splice -uf`, pass `--library-orientation forward` so unspliced and untagged reads inherit alignment strand orientation:
+Use `-p ont-drna` for stranded direct RNA libraries (aligned with `minimap2 -ax splice -uf`), which automatically enables `--library-orientation forward` so unspliced and untagged reads inherit alignment strand orientation:
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.ont_drna.bam \
-  --gtf annotation.gtf \
-  --genome genome.fa \
-  --preset r4-ont \
-  --library-orientation forward \
-  --out-dir out_ont_drna
+isobath assemble \
+  -b reads.ont_drna.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p ont-drna \
+  -o out_ont_drna \
+  -t 16
 ```
 
 ## 2. Pure annotation-free (*de novo*) discovery
 
-Omit `--gtf` to run pure *de novo* assembly. `isobath` automatically activates single-chain self-calibration, terminal-exon boundary completeness, same-chain end-variant collapsing, and the 20-feature annotation-free structural prior (`embedded-denovo`):
+Omit `-g`/`--gtf` to run pure *de novo* assembly. `isobath` automatically activates single-chain self-calibration, terminal-exon boundary completeness, same-chain end-variant collapsing, and the 20-feature annotation-free structural prior (`embedded-denovo`):
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.bam \
-  --genome genome.fa \
-  --preset r4-ont \
-  --out-dir out_denovo
+isobath assemble \
+  -b reads.bam \
+  -r genome.fa \
+  -p ont \
+  -o out_denovo \
+  -t 16
 ```
 
 ## 3. Sample-adaptive prior training (`--novel-prior self`)
@@ -62,75 +65,67 @@ isobath --threads 16 assemble \
 When working on a non-human organism or a novel sequencing chemistry with a reference GTF, you can adapt all 36 structural-prior features directly to your library in pure Rust (zero external training data):
 
 ```sh
-isobath --threads 16 assemble \
-  --bam mouse.drna.bam \
-  --gtf gencode.vM39.gtf \
-  --genome GRCm39.fa \
-  --preset r4-ont \
-  --library-orientation forward \
+isobath assemble \
+  -b mouse.drna.bam \
+  -g gencode.vM39.gtf \
+  -r GRCm39.fa \
+  -p ont-drna \
   --novel-prior self \
-  --out-dir out_mouse_self
+  -o out_mouse_self \
+  -t 16
 ```
 
 To train a reusable prior JSON once and share it across replicates or a cohort, use `isobath train-prior`:
 
 ```sh
-isobath --threads 16 train-prior \
-  --bam mouse.drna.bam \
-  --gtf gencode.vM39.gtf \
-  --genome GRCm39.fa \
-  --preset r4-ont \
-  --library-orientation forward \
-  --out mouse_drna_prior.json
+isobath train-prior \
+  -b mouse.drna.bam \
+  -g gencode.vM39.gtf \
+  -r GRCm39.fa \
+  -p ont-drna \
+  -o mouse_drna_prior.json \
+  -t 16
 
-isobath --threads 16 assemble \
-  --bam mouse.drna_rep2.bam \
-  --gtf gencode.vM39.gtf \
-  --genome GRCm39.fa \
-  --preset r4-ont \
-  --library-orientation forward \
+isobath assemble \
+  -b mouse.drna_rep2.bam \
+  -g gencode.vM39.gtf \
+  -r GRCm39.fa \
+  -p ont-drna \
   --novel-prior mouse_drna_prior.json \
-  --out-dir out_mouse_rep2
+  -o out_mouse_rep2 \
+  -t 16
 ```
 
 ## 4. Multi-sample and cross-platform cohorts
 
-Build each sample's compressed locus graph once (preserving per-sample chemistry tolerances), then solve all samples jointly with `isobath solve-cohort`:
+Build each sample's compressed locus graph once using its own platform preset, then solve all samples jointly with `isobath solve-cohort`:
 
 ```sh
 # Step 1: Build per-sample locus graphs
-isobath --threads 16 build-loci \
-  --bam sample_pb.bam --gtf annotation.gtf --genome genome.fa \
-  --end-anchor bayes --seq-meta true --discover-novel-loci true \
-  --annot-snap-tol 2 --end-overhang-tol 50 \
-  --junction-correction-tol 10 --junction-correction-ratio 5.0 \
-  --junction-correction-motif-gated true --junction-correction-canonical-ratio 20 \
-  --out pb.loci.jsonl.gz --stats pb.stats.tsv
-
-isobath --threads 16 build-loci \
-  --bam sample_ont.bam --gtf annotation.gtf --genome genome.fa \
-  --end-anchor bayes --seq-meta true --discover-novel-loci true \
-  --annot-snap-tol 10 --end-overhang-tol 20 \
-  --junction-correction-tol 10 --junction-correction-ratio 5.0 \
-  --out ont.loci.jsonl.gz --stats ont.stats.tsv
+isobath build-loci -b sample_pb.bam   -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.jsonl.gz   -t 16
+isobath build-loci -b sample_ont.bam  -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.jsonl.gz  -t 16
 
 # Step 2: Solve jointly across replicates or mixed platforms
-isobath --threads 16 solve-cohort \
-  --loci pb.loci.jsonl.gz,ont.loci.jsonl.gz \
-  --names pacbio,ont \
-  --out cohort_out/cohort
+isobath solve-cohort \
+  -l pb.loci.jsonl.gz,ont.loci.jsonl.gz \
+  -n pacbio,ont \
+  -o cohort_out/cohort \
+  -t 16
 ```
 
-## 5. Conditional 95% profile-likelihood intervals
+For large cohorts, you can also pass a 2-column tab-separated sample sheet (`name<TAB>loci_path`) via `-s samples.tsv`. See [Multi-sample cohorts](/isobath/guides/cohorts/) for details.
 
-Pass `--intervals true` to `assemble` or `solve-loci` to compute certified conditional 95% profile-likelihood intervals (`theta_lo`, `theta_hi`) for every individually identified transcript and reported ambiguity family:
+## 5. Certified 95% profile-likelihood intervals
+
+Pass `--intervals` to compute conditional 95% profile-likelihood bounds (`theta_lo`, `theta_hi`) for every reported transcript and ambiguity family:
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.bam \
-  --gtf annotation.gtf \
-  --genome genome.fa \
-  --preset r4-pacbio \
-  --intervals true \
-  --out-dir out_intervals
+isobath assemble \
+  -b reads.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p pacbio \
+  --intervals \
+  -o out_intervals \
+  -t 16
 ```

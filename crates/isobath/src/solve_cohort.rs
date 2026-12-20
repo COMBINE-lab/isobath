@@ -33,15 +33,18 @@ use crate::solve_loci::{
 
 #[derive(ClapArgs, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Comma-separated paths to per-sample built loci JSONL / JSONL.GZ files.
-    #[arg(long)]
-    pub loci: String,
-    /// Optional comma-separated sample names (defaults to file stems).
-    #[arg(long)]
-    pub names: Option<String>,
+    /// Per-sample built loci JSONL / JSONL.GZ files (comma-separated or repeated `-l`).
+    #[arg(short = 'l', long, value_delimiter = ',', help_heading = "Inputs")]
+    pub loci: Vec<PathBuf>,
+    /// Optional 2-column TSV sample sheet (`name<TAB>loci_path`, alternative to `--loci`/`--names`).
+    #[arg(short = 's', long, help_heading = "Inputs")]
+    pub samples: Option<PathBuf>,
+    /// Optional sample names (comma-separated or repeated `-n`; defaults to file stems).
+    #[arg(short = 'n', long, value_delimiter = ',', help_heading = "Inputs")]
+    pub names: Vec<String>,
     /// Output prefix; writes {prefix}.gtf, {prefix}.id.gtf, {prefix}.counts_matrix.tsv,
     /// {prefix}.member_counts_matrix.tsv, {prefix}.theta_matrix.tsv, {prefix}.cohort_identify.tsv.
-    #[arg(long)]
+    #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
     /// BIC penalty multiplier for novel selection.
     #[arg(long, default_value_t = 64.0)]
@@ -135,15 +138,63 @@ pub struct Args {
 }
 
 impl Args {
+    fn parse_sample_sheet(sheet: &std::path::Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+        use std::io::{BufRead, BufReader};
+        let f = File::open(sheet).with_context(|| format!("open --samples {}", sheet.display()))?;
+        let mut rows = Vec::new();
+        for (idx, line) in BufReader::new(f).lines().enumerate() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').map(str::trim).collect();
+            anyhow::ensure!(
+                cols.len() >= 2,
+                "{}:{}: expected tab-separated `<name>\\t<loci_path>`",
+                sheet.display(),
+                idx + 1
+            );
+            // Skip an optional header row such as `name\tloci` or `sample\tpath`.
+            if rows.is_empty()
+                && matches!(cols[0].to_ascii_lowercase().as_str(), "name" | "sample" | "sample_name")
+                && matches!(cols[1].to_ascii_lowercase().as_str(), "loci" | "path" | "loci_path" | "file")
+            {
+                continue;
+            }
+            rows.push((cols[0].to_string(), PathBuf::from(cols[1])));
+        }
+        anyhow::ensure!(!rows.is_empty(), "--samples {} contains no sample rows", sheet.display());
+        Ok(rows)
+    }
+
     pub fn loci_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
-        let paths: Vec<PathBuf> = self.loci.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-        anyhow::ensure!(!paths.is_empty(), "--loci requires at least one path");
+        if let Some(ref sheet) = self.samples {
+            anyhow::ensure!(self.loci.is_empty(), "specify either --samples or --loci, not both");
+            return Ok(Self::parse_sample_sheet(sheet)?.into_iter().map(|(_, p)| p).collect());
+        }
+        let paths: Vec<PathBuf> = self
+            .loci
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .collect();
+        anyhow::ensure!(
+            !paths.is_empty(),
+            "provide at least one sample via --loci <p1,p2,...> or --samples <samples.tsv>"
+        );
         Ok(paths)
     }
 
     pub fn sample_names(&self, n: usize, paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
-        if let Some(ref raw) = self.names {
-            let names: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if let Some(ref sheet) = self.samples {
+            anyhow::ensure!(self.names.is_empty(), "cannot combine --names with --samples (names come from the sheet)");
+            let names: Vec<String> = Self::parse_sample_sheet(sheet)?.into_iter().map(|(nm, _)| nm).collect();
+            anyhow::ensure!(names.len() == n, "internal sample sheet length mismatch");
+            return Ok(names);
+        }
+        if !self.names.is_empty() {
+            let names: Vec<String> = self.names.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             anyhow::ensure!(names.len() == n, "--names count ({}) must match --loci count ({})", names.len(), n);
             Ok(names)
         } else {
@@ -499,8 +550,20 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
 
     // 2. Merge per-sample loci into unified CohortLocus graphs.
     let t_merge = std::time::Instant::now();
+    let merge_sp = crate::ui::spinner("Merging cohort graphs");
+    merge_sp.set_message(format!("{k_samples} samples..."));
     let cohort_loci = group_cohort_loci(&sample_loci);
     drop(sample_loci);
+    merge_sp.finish_and_clear();
+    crate::ui::step_done(
+        "Merged cohort graphs",
+        &format!(
+            "{} unified loci across {} samples ({})",
+            crate::ui::fmt_int(cohort_loci.len() as u64),
+            k_samples,
+            crate::ui::fmt_secs(t_merge.elapsed().as_secs_f64())
+        ),
+    );
     tracing::info!(
         n_samples = k_samples,
         cohort_loci = cohort_loci.len(),
@@ -513,14 +576,25 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let t_solve = std::time::Instant::now();
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let total_loci = cohort_loci.len();
+    let cohort_pb = crate::ui::progress_bar(total_loci as u64, "Solving cohort loci", "loci");
     let all_calls: Vec<Vec<CohortCall>> = cohort_loci.par_iter().map(|cl| {
         let res = solve_one_cohort_locus(cl, &calibs, novel_prior_model.as_ref(), novel_prior_shift, &a);
         let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        cohort_pb.inc(1);
         if done % 2000 == 0 || done == total_loci {
             tracing::info!(completed = done, total = total_loci, elapsed_seconds = t_solve.elapsed().as_secs_f64(), "cohort solve progress");
         }
         res
     }).collect();
+    cohort_pb.finish_and_clear();
+    crate::ui::step_done(
+        "Solved cohort loci",
+        &format!(
+            "{} loci ({})",
+            crate::ui::fmt_int(total_loci as u64),
+            crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
+        ),
+    );
 
     // 4. Write unified GTFs, count matrices, theta matrix, and cohort_identify.tsv.
     let mut gtf_rep = BufWriter::new(File::create(format!("{}.gtf", a.out.display()))?);

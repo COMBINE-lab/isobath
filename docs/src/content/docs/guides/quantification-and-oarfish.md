@@ -9,8 +9,8 @@ Because `isobath` performs isoform discovery and abundance estimation inside the
 
 `isobath` emits two complementary abundance views:
 
-- **Representative counts** (`assembly.lambda64.g0.counts.tsv`, or `{prefix}.counts_matrix.tsv` in cohort mode): aggregates posterior read mass onto individually identified transcripts and one representative transcript per ambiguity family. Best when you want a non-redundant transcript catalog with clean one-to-one mapping to `{prefix}.gtf`.
-- **Member-level posterior counts** (`assembly.abundance.tsv` / `{prefix}.member_counts_matrix.tsv`): retains fractional posterior read assignments across every active member of each ambiguity family (`-fam.gtf`). Slightly lowers quantification error on closely related isoforms that share partial reads.
+- **Representative counts** (`assembly.counts.tsv`, or `{prefix}.counts_matrix.tsv` in cohort mode): aggregates posterior read mass onto individually identified transcripts and one representative transcript per ambiguity family. Best when you want a non-redundant transcript catalog with clean one-to-one mapping to `assembly.gtf` (`{prefix}.gtf`).
+- **Member-level posterior counts** (`assembly.abundance.tsv` / `{prefix}.member_counts_matrix.tsv`): retains fractional posterior read assignments across every active member of each ambiguity family (`assembly.all_members.gtf`). Slightly lowers quantification error on closely related isoforms that share partial reads.
 
 ## Native `isobath` quantification vs. post-hoc `oarfish`
 
@@ -29,17 +29,18 @@ If you want to re-quantify `isobath`'s discovered catalog with `oarfish` (for ex
 
 ```sh
 # 1. Discover transcripts with isobath
-isobath --threads 16 assemble \
-  --bam reads.bam \
-  --gtf annotation.gtf \
-  --genome genome.fa \
-  --preset r4-pacbio \
-  --out-dir isobath_out
+isobath assemble \
+  -b reads.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p pacbio \
+  -o isobath_out \
+  -t 16
 
 # 2. Quantify the discovered GTF with oarfish genome-alignment mode + coverage model + bootstraps
 oarfish \
   --alignments reads.bam \
-  --annotated isobath_out/assembly.lambda64.g0-fam.gtf \
+  --annotated isobath_out/assembly.all_members.gtf \
   --model-coverage \
   --num-bootstraps 100 \
   --threads 16 \

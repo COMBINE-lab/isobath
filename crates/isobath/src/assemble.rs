@@ -1,227 +1,376 @@
-//! One transaction for graph construction and inference, with the same defaults
-//! and validation as the advanced build-loci and solve-loci commands.
+//! Single-command transactional pipeline: pre-flight validation, graph construction,
+//! library calibration, and joint path-space inference.
+
 use std::ffi::OsString;
-use std::path::{Path,PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
-use clap::{Parser,ValueEnum};
+use clap::{Parser, ValueEnum};
 use serde_json::json;
 
-#[derive(ValueEnum,Debug,Clone,Copy,PartialEq,Eq,serde::Serialize)]
-#[serde(rename_all="kebab-case")]
-pub enum Preset { Pacbio, Ont, R4Pacbio, R4Ont }
-
-impl Preset {
-    fn is_ont(self) -> bool { matches!(self, Preset::Ont | Preset::R4Ont) }
-    fn is_r4(self) -> bool { matches!(self, Preset::R4Pacbio | Preset::R4Ont) }
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preset {
+    /// PacBio HiFi, Kinnex, or Iso-Seq FLNC libraries.
+    #[value(alias = "r4-pacbio")]
+    Pacbio,
+    /// Oxford Nanopore cDNA libraries (R10.4.1 or legacy).
+    #[value(alias = "r4-ont")]
+    Ont,
+    /// Oxford Nanopore direct RNA libraries (stranded; sets --library-orientation forward).
+    #[value(name = "ont-drna", alias = "drna")]
+    OntDrna,
+    /// Legacy R3 PacBio preset (retained for reproducibility).
+    #[value(hide = true)]
+    LegacyPacbio,
+    /// Legacy R3 ONT preset (retained for reproducibility).
+    #[value(hide = true)]
+    LegacyOnt,
 }
 
-#[derive(clap::Args,Debug,Clone,serde::Serialize)]
+impl Preset {
+    pub fn is_ont(self) -> bool {
+        matches!(self, Preset::Ont | Preset::OntDrna | Preset::LegacyOnt)
+    }
+
+    pub fn is_modern(self) -> bool {
+        matches!(self, Preset::Pacbio | Preset::Ont | Preset::OntDrna)
+    }
+
+    pub fn is_drna(self) -> bool {
+        matches!(self, Preset::OntDrna)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Pacbio => "pacbio",
+            Preset::Ont => "ont",
+            Preset::OntDrna => "ont-drna",
+            Preset::LegacyPacbio => "legacy-pacbio",
+            Preset::LegacyOnt => "legacy-ont",
+        }
+    }
+}
+
+#[derive(clap::Args, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Coordinate-sorted genome-aligned long RNA reads.
-    #[arg(long)] pub bam: PathBuf,
-    /// Reference transcript annotation in GTF format (omit for annotation-free de novo assembly).
-    #[arg(long)] pub gtf: Option<PathBuf>,
-    /// Reference FASTA, with its .fai index.
-    #[arg(long)] pub genome: PathBuf,
-    /// Output directory; publishes assembly.* and assembly.manifest.json together.
-    #[arg(long)] pub out_dir: PathBuf,
-    /// Development-selected platform settings; explicit options override the preset.
-    #[arg(long,value_enum)] pub preset: Option<Preset>,
-    /// Optional strand orientation override for libraries without ts/poly(A) tags (e.g. direct RNA).
-    #[arg(long,value_enum)] pub library_orientation: Option<crate::build_loci::LibraryOrientation>,
-    /// Override the solve-loci penalty multiplier; comma-separated values run a sweep.
-    #[arg(long)] pub lambda: Option<String>,
-    /// Maximum simultaneous locus solves; 0 uses the existing thread budget.
-    #[arg(long)] pub locus_jobs: Option<usize>,
-    /// Override the solve-loci endpoint-cell jitter strength.
-    #[arg(long)] pub cell_jitter_alpha: Option<f64>,
-    /// Override the build-loci directional endpoint-overhang tolerance.
-    #[arg(long)] pub end_overhang_tol: Option<i64>,
-    /// Optional correction tolerance for both raw intron boundaries; zero disables.
-    #[arg(long)] pub junction_correction_tol:Option<i64>,
-    /// Raw target/source junction support ratio (must exceed one).
-    #[arg(long)] pub junction_correction_ratio:Option<f64>,
-    /// Override the build-loci annotation-preferred snap tolerance (bp). The presets set this
-    /// platform-specifically (PacBio 2, ONT 10): precise PacBio junctions snap only within 2 bp of a
-    /// distinct annotated site, while imprecise ONT junctions benefit from a 10 bp snap.
-    #[arg(long)] pub annot_snap_tol:Option<i64>,
-    /// Override the solve-loci novel-isoform prior (`embedded-r4`, `embedded-denovo`, `embedded`,
-    /// `self`, `none`, or a JSON model path). Defaults to `embedded-r4` (guided) or `embedded-denovo`
-    /// (annotation-free) under R4 presets. `self` trains a sample-native 36-feature GBDT via 20%
-    /// in-sample GTF self-withholding (requires `--gtf`).
-    #[arg(long)] pub novel_prior: Option<String>,
-    /// Override whether fitted graph endpoints receive ancillary coordinate refinement.
-    #[arg(long,action=clap::ArgAction::Set)] pub refine_ends: Option<bool>,
-    /// Override conditional profile-interval reporting (can substantially increase runtime).
-    #[arg(long,action=clap::ArgAction::Set)] pub intervals: Option<bool>,
+    /// Coordinate-sorted genome-aligned long RNA reads (BAM).
+    #[arg(short = 'b', long, help_heading = "Inputs")]
+    pub bam: PathBuf,
+
+    /// Reference transcript annotation in GTF format (omit for pure annotation-free de novo assembly).
+    #[arg(short = 'g', long, help_heading = "Inputs")]
+    pub gtf: Option<PathBuf>,
+
+    /// Reference genome FASTA (with its .fai index alongside).
+    #[arg(short = 'r', long, help_heading = "Inputs")]
+    pub genome: PathBuf,
+
+    /// Output directory; publishes assembly.gtf, assembly.counts.tsv, and assembly.manifest.json atomically.
+    #[arg(short = 'o', long, help_heading = "Output")]
+    pub out_dir: PathBuf,
+
+    /// Sequencing platform preset (explicit flags below override preset defaults).
+    #[arg(short = 'p', long, value_enum, help_heading = "Presets & mode")]
+    pub preset: Preset,
+
+    /// Strand orientation for reads without `ts` or poly(A) tags (`forward` is auto-set by `--preset ont-drna`).
+    #[arg(long, value_enum, help_heading = "Presets & mode")]
+    pub library_orientation: Option<crate::build_loci::LibraryOrientation>,
+
+    /// Structural prior for unannotated candidates (`embedded-r4`, `embedded-denovo`, `self`, `none`, or JSON path).
+    /// Defaults to `embedded-r4` (guided) or `embedded-denovo` (de novo). `self` trains a sample-native
+    /// 36-feature GBDT via 20% in-sample GTF self-withholding (requires `--gtf`).
+    #[arg(long, help_heading = "Presets & mode")]
+    pub novel_prior: Option<String>,
+
+    /// Compute certified conditional 95% profile-likelihood intervals (`theta_lo`, `theta_hi`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Output")]
+    pub intervals: Option<bool>,
+
+    /// Override the BIC penalty multiplier; comma-separated values run a multi-point sweep.
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub lambda: Option<String>,
+
+    /// Maximum simultaneous locus solves (`0` uses the global thread budget).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub locus_jobs: Option<usize>,
+
+    /// Override endpoint-cell jitter probability (default 0.4).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub cell_jitter_alpha: Option<f64>,
+
+    /// Override directional endpoint-overhang clipping tolerance in bp (PacBio 50, ONT 20).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub end_overhang_tol: Option<i64>,
+
+    /// Override whole-intron junction-correction tolerance in bp (`0` disables).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub junction_correction_tol: Option<i64>,
+
+    /// Target/source read support ratio for junction correction (must exceed 1.0).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub junction_correction_ratio: Option<f64>,
+
+    /// Override annotation-preferred junction snap tolerance in bp (PacBio 2, ONT 10).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub annot_snap_tol: Option<i64>,
+
+    /// Override ancillary coordinate refinement of fitted graph endpoints.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub refine_ends: Option<bool>,
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
-    let mut name=path.as_os_str().to_os_string();name.push(suffix);PathBuf::from(name)
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 impl Args {
-    fn stages(&self) -> anyhow::Result<(crate::build_loci::Args,crate::solve_loci::Args)> {
-        let prefix=self.out_dir.join("assembly");
-        let loci=append(&prefix, if self.preset.is_some_and(Preset::is_r4) { ".loci.jsonl.gz" } else { ".loci.jsonl" });
-        let stats=append(&prefix,".loci.stats.tsv");
-        let mut build:Vec<OsString>=vec!["isobath".into(),"build-loci".into(),"--bam".into(),
-            self.bam.clone().into_os_string(),
-            "--genome".into(),self.genome.clone().into_os_string(),"--out".into(),
-            loci.clone().into_os_string(),"--stats".into(),stats.into_os_string()];
-        if let Some(gtf)=&self.gtf {
-            build.extend(["--gtf".into(),gtf.clone().into_os_string()]);
-        } else {
-            build.extend(["--discover-novel-loci".into(),"true".into(),
-                "--min-novel-locus-reads".into(),"2".into()]);
+    pub fn resolved_orientation(&self) -> crate::build_loci::LibraryOrientation {
+        self.library_orientation.unwrap_or_else(|| {
+            if self.preset.is_drna() {
+                crate::build_loci::LibraryOrientation::Forward
+            } else {
+                crate::build_loci::LibraryOrientation::Unstranded
+            }
+        })
+    }
+
+    pub fn is_single_operating_point(&self) -> bool {
+        match &self.lambda {
+            None => true,
+            Some(s) => !s.contains(','),
         }
-        if let Some(ori)=self.library_orientation {
+    }
+
+    fn stages(&self) -> anyhow::Result<(crate::build_loci::Args, crate::solve_loci::Args)> {
+        let prefix = self.out_dir.join("assembly");
+        let loci = append(&prefix, if self.preset.is_modern() { ".loci.jsonl.gz" } else { ".loci.jsonl" });
+        let stats = append(&prefix, ".loci.stats.tsv");
+        let mut build: Vec<OsString> = vec![
+            "isobath".into(),
+            "build-loci".into(),
+            "--bam".into(),
+            self.bam.clone().into_os_string(),
+            "--genome".into(),
+            self.genome.clone().into_os_string(),
+            "--out".into(),
+            loci.clone().into_os_string(),
+            "--stats".into(),
+            stats.into_os_string(),
+        ];
+        if let Some(gtf) = &self.gtf {
+            build.extend(["--gtf".into(), gtf.clone().into_os_string()]);
+        } else {
+            build.extend([
+                "--discover-novel-loci".into(), "true".into(),
+                "--min-novel-locus-reads".into(), "2".into(),
+            ]);
+        }
+        let ori = self.resolved_orientation();
+        if ori == crate::build_loci::LibraryOrientation::Forward || self.library_orientation.is_some() {
             let s = match ori {
                 crate::build_loci::LibraryOrientation::Unstranded => "unstranded",
                 crate::build_loci::LibraryOrientation::Forward => "forward",
             };
-            build.extend(["--library-orientation".into(),s.into()]);
+            build.extend(["--library-orientation".into(), s.into()]);
         }
-        // R3 candidate-17 build-recipe reconciliation (session_01UyD99MEyhUiF3NSYG9xbg5): the shipped
-        // build recipe is the R2 recipe (PacBio --end-overhang-tol 50; ONT --end-overhang-tol 20
-        // --junction-correction-tol 10), which the prespecified A-vs-B rule selected over the
-        // annot-snap-only build (recipe B beat A on sim_val by more than 0.005 on PacBio HQ r1 and both
-        // ONT panels). junction-correction-ratio 5.0 is the compiled default; it is made explicit here
-        // to match the recorded R2 build vectors. All remain overridable (the r2dev_16 legacy recipe
-        // sets --end-overhang-tol/jc-tol explicitly alongside --end-anchor legacy).
-        let overhang=self.end_overhang_tol.or(self.preset.map(|p|if p.is_ont() {20}else{50}));
-        if let Some(value)=overhang {build.extend(["--end-overhang-tol".into(),value.to_string().into()]);}
-        let junction=self.junction_correction_tol.or(self.preset.map(|p|if p.is_ont() || p==Preset::R4Pacbio {10}else{0}));
-        let ratio=self.junction_correction_ratio.or(self.preset.map(|_|5.0));
-        let annot_snap=self.annot_snap_tol.or(self.preset.map(|p|if p.is_ont() {10}else{2}));
-        for (name,value) in [("--junction-correction-tol",junction.map(|v|v.to_string())),
-            ("--junction-correction-ratio",ratio.map(|v|v.to_string())),
-            ("--annot-snap-tol",annot_snap.map(|v|v.to_string()))] {
-            if let Some(value)=value {build.extend([name.into(),value.into()]);}
-        }
-        if let Some(p)=self.preset {
-            if p.is_r4() {
-                build.extend(["--end-anchor".into(),"bayes".into(),
-                    "--seq-meta".into(),"true".into()]);
-                if self.gtf.is_some() {
-                    build.extend(["--discover-novel-loci".into(),"true".into()]);
-                }
-                if p == Preset::R4Pacbio {
-                    build.extend(["--junction-correction-motif-gated".into(),"true".into(),
-                        "--junction-correction-canonical-ratio".into(),"20".into()]);
-                }
-            } else {
-                build.extend(["--end-anchor".into(),
-                    if p==Preset::Pacbio {"read-anchored"} else {"ont-anchored"}.into()]);
+
+        let p = self.preset;
+        let overhang = self.end_overhang_tol.unwrap_or(if p.is_ont() { 20 } else { 50 });
+        build.extend(["--end-overhang-tol".into(), overhang.to_string().into()]);
+        let junction = self.junction_correction_tol.unwrap_or(if p.is_ont() || p == Preset::Pacbio { 10 } else { 0 });
+        let ratio = self.junction_correction_ratio.unwrap_or(5.0);
+        let annot_snap = self.annot_snap_tol.unwrap_or(if p.is_ont() { 10 } else { 2 });
+        build.extend([
+            "--junction-correction-tol".into(), junction.to_string().into(),
+            "--junction-correction-ratio".into(), ratio.to_string().into(),
+            "--annot-snap-tol".into(), annot_snap.to_string().into(),
+        ]);
+
+        if p.is_modern() {
+            build.extend([
+                "--end-anchor".into(), "bayes".into(),
+                "--seq-meta".into(), "true".into(),
+            ]);
+            if self.gtf.is_some() {
+                build.extend(["--discover-novel-loci".into(), "true".into()]);
             }
+            if p == Preset::Pacbio {
+                build.extend([
+                    "--junction-correction-motif-gated".into(), "true".into(),
+                    "--junction-correction-canonical-ratio".into(), "20".into(),
+                ]);
+            }
+        } else {
+            build.extend([
+                "--end-anchor".into(),
+                if p == Preset::LegacyPacbio { "read-anchored" } else { "ont-anchored" }.into(),
+            ]);
         }
-        let mut solve:Vec<OsString>=vec!["isobath".into(),"solve-loci".into(),"--loci".into(),
-            loci.into_os_string(),"--out".into(),prefix.into_os_string()];
-        // The over-cap λ0 multiplier is applied only in loci solved by column generation above the
-        // path cap. The R2 presets set it platform-specifically (PacBio 1, ONT 16): ONT above-cap
-        // loci over-call via column generation, so a stronger penalty there restores precision, while
-        // PacBio above-cap novels are real and must not be penalised. --novel-prior defaults to the
-        // embedded model for both platforms (solve-loci default), so it need not be set here.
-        // The annotation-aware identification threshold (r2dev_16) is baked into both presets at the
-        // conservative setting: --annotated-delta-scale 0.5 --annotated-unique-read true (the
-        // precision-preserving frontier point; the unique-read gate holds dormant/decoy annotations
-        // out). It is also the solve-loci compiled default, so the presets only make it explicit.
+
+        let mut solve: Vec<OsString> = vec![
+            "isobath".into(),
+            "solve-loci".into(),
+            "--loci".into(),
+            loci.into_os_string(),
+            "--out".into(),
+            prefix.into_os_string(),
+        ];
+
         let default_lambda = if self.gtf.is_none() { "16" } else { "64" };
-        for (name,value) in [("--lambda",self.lambda.clone().or(self.preset.map(|_|default_lambda.to_string()))),
-            ("--locus-jobs",self.locus_jobs.map(|v|v.to_string())),
-            ("--cell-jitter-alpha",self.cell_jitter_alpha.or(self.preset.map(|_|0.4)).map(|v|v.to_string())),
-            ("--over-cap-lambda-scale",self.preset.map(|p|if p.is_ont() {16.0}else{1.0}).map(|v|v.to_string())),
-            ("--annotated-delta-scale",self.preset.map(|_|0.5).map(|v|v.to_string())),
-            ("--annotated-unique-read",self.preset.map(|_|true).map(|v|v.to_string())),
-            ("--refine-ends",self.refine_ends.or(self.preset.map(|_|false)).map(|v|v.to_string())),
-            ("--intervals",self.intervals.or(self.preset.map(|_|false)).map(|v|v.to_string()))] {
-            if let Some(value)=value {solve.extend([name.into(),value.into()]);}
+        let lambda_str = self.lambda.clone().unwrap_or_else(|| default_lambda.to_string());
+        solve.extend(["--lambda".into(), lambda_str.into()]);
+        if let Some(jobs) = self.locus_jobs {
+            solve.extend(["--locus-jobs".into(), jobs.to_string().into()]);
         }
-        // R3 candidate-17 end model (solve side): PacBio read-anchored candidate-first observed pool
-        // with alpha-end 1e-6 (the recorded run_06b vector); ONT ont-anchored known-chain ends at
-        // k_ont 5 / eps 0.10 (novel ends graph-derived, the solve default). Over-cap scale (PacBio 1,
-        // ONT 16) is already set above.
-        if let Some(p)=self.preset {
-            match p {
-                Preset::Pacbio => solve.extend(["--end-anchor".into(),"read-anchored".into(),
-                    "--candidates".into(),"observed".into(),"--alpha-end".into(),"1e-6".into()]),
-                Preset::Ont => solve.extend(["--end-anchor".into(),"ont-anchored".into(),
-                    "--k-ont".into(),"5".into(),"--eps-ont".into(),"0.10".into(),"--catalog-tier".into(),"on".into()]),
-                Preset::R4Pacbio => {
-                    solve.extend(["--end-anchor".into(),"bayes".into(),
-                        "--bayes-target".into(),"adaptive".into(),
-                        "--phase-junction-pairs".into(),"true".into(),
-                        "--catalog-tier".into(),"off".into()]);
-                    if self.gtf.is_none() {
-                        solve.extend(["--candidates".into(),"auto".into()]);
-                    } else {
-                        solve.extend(["--candidates".into(),"observed-chain".into()]);
-                    }
+        solve.extend([
+            "--cell-jitter-alpha".into(), self.cell_jitter_alpha.unwrap_or(0.4).to_string().into(),
+            "--over-cap-lambda-scale".into(), (if p.is_ont() { 16.0 } else { 1.0 }).to_string().into(),
+            "--annotated-delta-scale".into(), "0.5".into(),
+            "--annotated-unique-read".into(), "true".into(),
+            "--refine-ends".into(), self.refine_ends.unwrap_or(false).to_string().into(),
+            "--intervals".into(), self.intervals.unwrap_or(false).to_string().into(),
+        ]);
+
+        if self.is_single_operating_point() {
+            solve.extend(["--clean-names".into(), "true".into()]);
+        }
+
+        match p {
+            Preset::LegacyPacbio => solve.extend([
+                "--end-anchor".into(), "read-anchored".into(),
+                "--candidates".into(), "observed".into(),
+                "--alpha-end".into(), "1e-6".into(),
+            ]),
+            Preset::LegacyOnt => solve.extend([
+                "--end-anchor".into(), "ont-anchored".into(),
+                "--k-ont".into(), "5".into(),
+                "--eps-ont".into(), "0.10".into(),
+                "--catalog-tier".into(), "on".into(),
+            ]),
+            Preset::Pacbio => {
+                solve.extend([
+                    "--end-anchor".into(), "bayes".into(),
+                    "--bayes-target".into(), "adaptive".into(),
+                    "--phase-junction-pairs".into(), "true".into(),
+                    "--catalog-tier".into(), "off".into(),
+                ]);
+                if self.gtf.is_none() {
+                    solve.extend(["--candidates".into(), "auto".into()]);
+                } else {
+                    solve.extend(["--candidates".into(), "observed-chain".into()]);
                 }
-                Preset::R4Ont => {
-                    solve.extend(["--end-anchor".into(),"bayes".into(),
-                        "--bayes-target".into(),"adaptive".into(),
-                        "--phase-junction-pairs".into(),"true".into(),
-                        "--catalog-tier".into(),"off".into()]);
-                    if self.gtf.is_none() {
-                        solve.extend(["--candidates".into(),"auto".into()]);
-                    }
+            }
+            Preset::Ont | Preset::OntDrna => {
+                solve.extend([
+                    "--end-anchor".into(), "bayes".into(),
+                    "--bayes-target".into(), "adaptive".into(),
+                    "--phase-junction-pairs".into(), "true".into(),
+                    "--catalog-tier".into(), "off".into(),
+                ]);
+                if self.gtf.is_none() {
+                    solve.extend(["--candidates".into(), "auto".into()]);
                 }
             }
         }
+
         if self.novel_prior.as_deref() == Some("self") {
             anyhow::ensure!(
                 self.gtf.is_some(),
-                "--novel-prior self requires --gtf; for annotation-free assembly use --novel-prior embedded-denovo"
+                "--novel-prior self requires --gtf\nhint: for annotation-free assembly use --novel-prior embedded-denovo (the default when --gtf is omitted)"
             );
         }
         let novel_prior_resolved = self.novel_prior.clone().or_else(|| {
-            self.preset.and_then(|p| {
-                if p.is_r4() {
-                    Some(if self.gtf.is_none() { "embedded-denovo" } else { "embedded-r4" }.to_string())
-                } else {
-                    None
-                }
-            })
+            if p.is_modern() {
+                Some(if self.gtf.is_none() { "embedded-denovo" } else { "embedded-r4" }.to_string())
+            } else {
+                None
+            }
         });
         if let Some(value) = novel_prior_resolved {
             solve.extend(["--novel-prior".into(), value.into()]);
         }
-        let crate::Cmd::BuildLoci(build)=crate::Cli::try_parse_from(build)?.cmd else {unreachable!()};
-        let crate::Cmd::SolveLoci(solve)=crate::Cli::try_parse_from(solve)?.cmd else {unreachable!()};
-        build.validate()?;solve.validate()?;
-        Ok((build,solve))
+
+        let crate::Cmd::BuildLoci(build) = crate::Cli::try_parse_from(build)?.cmd else { unreachable!() };
+        let crate::Cmd::SolveLoci(solve) = crate::Cli::try_parse_from(solve)?.cmd else { unreachable!() };
+        build.validate()?;
+        solve.validate()?;
+        Ok((build, solve))
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {self.stages().map(|_|())}
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.stages().map(|_| ())
+    }
 }
 
-pub fn run(args:Args,force:bool,invocation:serde_json::Value) -> anyhow::Result<()> {
-    let (mut build,mut solve)=args.stages()?;
-    let metadata=json!({"command":"assemble","invocation":invocation,"resolved_options":args,
-        "build_resolved_options":build,"solve_resolved_options":solve});
-    let mut transaction=crate::transaction::Transaction::new(&solve.out,true,force,metadata)?;
-    let mut inputs=vec![build.bam.clone(),args.genome.clone(),append(&args.genome,".fai")];
-    if let Some(gtf)=&build.gtf { inputs.push(gtf.clone()); }
-    let gzi=append(&args.genome,".gzi");if gzi.exists() {inputs.push(gzi);}
-    transaction.record_inputs(&inputs)?;
-    solve.out=transaction.stage_prefix();
-    let loci_ext = if args.preset.is_some_and(Preset::is_r4) { ".loci.jsonl.gz" } else { ".loci.jsonl" };
-    build.out=append(&solve.out, loci_ext);build.stats=append(&solve.out,".loci.stats.tsv");
-    solve.loci=build.out.clone();
+pub fn run(
+    args: Args,
+    force: bool,
+    checksum_inputs: bool,
+    total_threads: usize,
+    invocation: serde_json::Value,
+) -> anyhow::Result<()> {
+    let t_total = Instant::now();
+    let (mut build, mut solve) = args.stages()?;
+
+    // Fast header-only pre-flight checks before creating output directory or taking locks.
+    crate::preflight::check_alignment_inputs(
+        &build.bam,
+        Some(&args.genome),
+        build.gtf.as_deref(),
+        args.resolved_orientation() == crate::build_loci::LibraryOrientation::Unstranded,
+    )?;
+
+    let mode = if args.gtf.is_some() { "reference-guided" } else { "annotation-free (de novo)" };
+    let subtitle = format!("{mode} assembly (preset: {}, {total_threads} threads)", args.preset.label());
+    let mut rows = vec![("bam", args.bam.display().to_string())];
+    if let Some(gtf) = &args.gtf {
+        rows.push(("gtf", gtf.display().to_string()));
+    }
+    rows.push(("genome", args.genome.display().to_string()));
+    rows.push(("out-dir", args.out_dir.display().to_string()));
+    crate::ui::banner(&subtitle, &rows);
+
+    let metadata = json!({
+        "command": "assemble",
+        "invocation": invocation,
+        "resolved_options": args,
+        "build_resolved_options": build,
+        "solve_resolved_options": solve,
+    });
+    let final_prefix = solve.out.clone();
+    let clean_names = solve.clean_names;
+    let mut transaction = crate::transaction::Transaction::new(&final_prefix, true, force, metadata)?;
+    let mut inputs = vec![build.bam.clone(), args.genome.clone(), append(&args.genome, ".fai")];
+    if let Some(gtf) = &build.gtf { inputs.push(gtf.clone()); }
+    let gzi = append(&args.genome, ".gzi");
+    if gzi.exists() { inputs.push(gzi); }
+    transaction.record_inputs_with_checksum(&inputs, checksum_inputs)?;
+
+    solve.out = transaction.stage_prefix();
+    let loci_ext = if args.preset.is_modern() { ".loci.jsonl.gz" } else { ".loci.jsonl" };
+    build.out = append(&solve.out, loci_ext);
+    build.stats = Some(append(&solve.out, ".loci.stats.tsv"));
+    solve.loci = build.out.clone();
+
+    let mut summary_stats = (0.0f64, 0.0f64, 0.0f64, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     transaction.execute(|| {
         let mut self_prior_summary = serde_json::Value::Null;
         let mut train_seconds = 0.0f64;
         if solve.novel_prior == "self" {
             let t_train = Instant::now();
+            let sp = crate::ui::spinner("Training self-prior");
+            sp.set_message("20% in-sample GTF self-withholding...");
             let self_prior_path = append(&solve.out, ".self_prior.json");
             let tp_args = crate::train_prior::Args {
                 bam: args.bam.clone(),
                 gtf: args.gtf.clone().expect("validated --gtf for --novel-prior self"),
                 genome: args.genome.clone(),
-                preset: args.preset.unwrap_or(Preset::R4Ont),
+                preset: args.preset,
                 out: self_prior_path,
-                library_orientation: args.library_orientation,
+                library_orientation: Some(args.resolved_orientation()),
                 withhold_frac: 0.20,
                 max_negatives: 50_000,
                 min_positives: 300,
@@ -229,158 +378,134 @@ pub fn run(args:Args,force:bool,invocation:serde_json::Value) -> anyhow::Result<
             };
             let outcome = crate::train_prior::train_self_withholding_prior(&tp_args, true)?;
             train_seconds = t_train.elapsed().as_secs_f64();
+            sp.finish_and_clear();
             if outcome.insufficient_positives {
-                tracing::warn!(
-                    n_pos = outcome.n_pos,
-                    min_positives = tp_args.min_positives,
-                    "too few expressed masked positives for --novel-prior self; falling back to embedded-r4"
-                );
+                crate::ui::warn(&format!(
+                    "only {} expressed masked positives (< {}) for --novel-prior self; falling back to embedded-r4",
+                    outcome.n_pos, tp_args.min_positives
+                ));
                 solve.novel_prior = "embedded-r4".to_string();
             } else {
+                crate::ui::step_done(
+                    "Trained self-prior",
+                    &format!(
+                        "{} positives, {} trees ({})",
+                        crate::ui::fmt_int(outcome.n_pos as u64),
+                        outcome.n_trees,
+                        crate::ui::fmt_secs(train_seconds)
+                    ),
+                );
                 solve.novel_prior = outcome.out_path.to_string_lossy().into_owned();
             }
             self_prior_summary = serde_json::to_value(&outcome)?;
         }
-        let started=Instant::now();
-        // The combined command uses the declared Rayon budget throughout;
-        // decompression is serial so no second pool exceeds that budget.
-        let build_summary=crate::build_loci::run(build,0)?;
-        let build_seconds=started.elapsed().as_secs_f64();
-        let started=Instant::now();
-        let solve_summary=crate::solve_loci::run(solve)?;
-        Ok(json!({"build":build_summary,"solve":solve_summary,"self_prior":self_prior_summary,
-            "stage_seconds":{"train_prior":train_seconds,"build":build_seconds,"solve":started.elapsed().as_secs_f64()}}))
-    })
+
+        let started = Instant::now();
+        let build_summary = crate::build_loci::run(build, 0)?;
+        let build_seconds = started.elapsed().as_secs_f64();
+
+        let started = Instant::now();
+        let solve_summary = crate::solve_loci::run(solve)?;
+        let solve_seconds = started.elapsed().as_secs_f64();
+
+        summary_stats = (
+            train_seconds,
+            build_seconds,
+            solve_seconds,
+            solve_summary["loci"].as_u64().unwrap_or(0) as usize,
+            build_summary["novel_loci_built"].as_u64().unwrap_or(0) as usize,
+            solve_summary["reported_total"].as_u64().unwrap_or(0) as usize,
+            solve_summary["reported_annotated"].as_u64().unwrap_or(0) as usize,
+            solve_summary["reported_novel"].as_u64().unwrap_or(0) as usize,
+            solve_summary["families_reported"].as_u64().unwrap_or(0) as usize,
+        );
+
+        Ok(json!({
+            "build": build_summary,
+            "solve": solve_summary,
+            "self_prior": self_prior_summary,
+            "stage_seconds": {
+                "train_prior": train_seconds,
+                "build": build_seconds,
+                "solve": solve_seconds,
+            }
+        }))
+    })?;
+
+    if clean_names {
+        let primary_gtf = append(&final_prefix, ".gtf");
+        let identified_gtf = append(&final_prefix, ".identified.gtf");
+        let members_gtf = append(&final_prefix, ".all_members.gtf");
+        let counts_tsv = append(&final_prefix, ".counts.tsv");
+        let abundance_tsv = append(&final_prefix, ".abundance.tsv");
+        let manifest_json = append(&final_prefix, ".manifest.json");
+        crate::ui::print_assemble_summary(&crate::ui::AssembleSummary {
+            total_seconds: t_total.elapsed().as_secs_f64(),
+            train_seconds: summary_stats.0,
+            build_seconds: summary_stats.1,
+            solve_seconds: summary_stats.2,
+            loci_solved: summary_stats.3,
+            novel_loci: summary_stats.4,
+            reported_total: summary_stats.5,
+            reported_annotated: summary_stats.6,
+            reported_novel: summary_stats.7,
+            families_reported: summary_stats.8,
+            primary_gtf: &primary_gtf,
+            identified_gtf: &identified_gtf,
+            members_gtf: &members_gtf,
+            counts_tsv: &counts_tsv,
+            abundance_tsv: &abundance_tsv,
+            manifest_json: &manifest_json,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn pipeline_inherits_stage_defaults_and_rejects_invalid_overrides() {
-        let crate::Cmd::Assemble(mut args)=crate::Cli::try_parse_from(["isobath","assemble",
-            "--bam","reads.bam","--gtf","ann.gtf","--genome","ref.fa","--out-dir","demo"]).unwrap().cmd else {unreachable!()};
-        let (build,solve)=args.stages().unwrap();
-        let crate::Cmd::SolveLoci(default)=crate::Cli::try_parse_from(["isobath","solve-loci",
-            "--loci","demo/assembly.loci.jsonl","--out","demo/assembly"]).unwrap().cmd else {unreachable!()};
-        assert_eq!(serde_json::to_value(solve).unwrap(),serde_json::to_value(default).unwrap());
-        assert_eq!(build.out,PathBuf::from("demo/assembly.loci.jsonl"));
-        args.locus_jobs=Some(2);assert_eq!(args.stages().unwrap().1.locus_jobs,2);
-        args.cell_jitter_alpha=Some(1.1);assert!(args.validate().is_err());
-        args.cell_jitter_alpha=None;args.end_overhang_tol=Some(-1);assert!(args.validate().is_err());
+    fn preset_is_required_and_short_flags_work() {
+        // Missing --preset must be rejected cleanly so users never fall back to obsolete defaults.
+        assert!(crate::Cli::try_parse_from([
+            "isobath", "assemble", "-b", "reads.bam", "-g", "ann.gtf", "-r", "ref.fa", "-o", "demo",
+        ]).is_err());
+
+        // Short flags + bare --intervals parse cleanly.
+        let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+            "isobath", "assemble", "-b", "reads.bam", "-g", "ann.gtf", "-r", "ref.fa",
+            "-p", "pacbio", "-o", "demo", "--intervals",
+        ]).unwrap().cmd else { unreachable!() };
+        let (build, solve) = args.stages().unwrap();
+        assert_eq!(args.preset, Preset::Pacbio);
+        assert!(solve.intervals);
+        assert!(solve.clean_names);
+        assert!(build.out.to_string_lossy().ends_with(".loci.jsonl.gz"));
+
+        // Invalid numeric overrides are still rejected.
+        let mut bad = args.clone();
+        bad.cell_jitter_alpha = Some(1.1);
+        assert!(bad.validate().is_err());
+        bad.cell_jitter_alpha = None;
+        bad.end_overhang_tol = Some(-1);
+        assert!(bad.validate().is_err());
     }
 
     #[test]
-    fn platform_presets_resolve_and_explicit_options_take_precedence() {
-        // R3 candidate-17 presets: annot-snap-tol PacBio 2 / ONT 10, over-cap-lambda-scale PacBio 1 /
-        // ONT 16, embedded novel prior on (solve default), PLUS the consolidated end model: PacBio
-        // read-anchored / candidate-first observed / alpha-end 1e-6; ONT ont-anchored / k_ont 5 /
-        // eps 0.10 (novel ends graph-derived). Build-recipe reconciliation: the presets DO inject the
-        // R2 build recipe (PacBio overhang 50 / jc-tol 0; ONT overhang 20 / jc-tol 10), which the
-        // A-vs-B rule selected over the annot-snap-only build.
-        for (preset,annot_snap,over_cap,anchor,is_pb,overhang,jc) in
-            [("pacbio",2,1.0,"read-anchored",true,50,0),("ont",10,16.0,"ont-anchored",false,20,10)] {
-            let crate::Cmd::Assemble(mut args)=crate::Cli::try_parse_from(["isobath","assemble",
-                "--bam","reads.bam","--gtf","ann.gtf","--genome","ref.fa","--out-dir","demo",
-                "--preset",preset]).unwrap().cmd else {unreachable!()};
-            let (build,solve)=args.stages().unwrap();
-            // R2 build recipe: PacBio overhang 50 / jc 0; ONT overhang 20 / jc 10; ratio 5.0.
-            assert_eq!((build.end_overhang_tol,build.junction_correction_tol),(overhang,jc));
-            assert_eq!(build.junction_correction_ratio,5.0);
-            assert_eq!(build.annot_snap_tol,annot_snap);
-            assert_eq!(build.end_anchor,anchor);
-            assert_eq!(solve.lambda,"64");assert_eq!(solve.cell_jitter_alpha,0.4);
-            assert_eq!(solve.over_cap_lambda_scale,over_cap);
-            assert_eq!(solve.end_anchor,anchor);
-            if is_pb {
-                assert_eq!(solve.candidates,"observed");assert_eq!(solve.alpha_end,1e-6);
-                assert_eq!(solve.catalog_tier,"off");   // R3 phase-6a: catalog tier OFF for PacBio
-            } else {
-                assert_eq!(solve.candidates,"auto");assert_eq!((solve.k_ont,solve.eps_ont),(5,0.10));
-                assert_eq!(solve.ont_novel_ends,"graph");
-                assert_eq!(solve.catalog_tier,"on");    // R3 phase-6a: catalog tier ON for ONT
-                assert_eq!(solve.catalog_min_count,2.0);assert_eq!(solve.catalog_min_theta,0.0);
-            }
-            // r2dev_16: the annotation-aware identification threshold is baked into both presets at the
-            // conservative setting a=0.5 with the unique-read gate on.
-            assert_eq!(solve.annotated_delta_scale,0.5);assert!(solve.annotated_unique_read);
-            // The calibration end reference stays "mode" (r2dev_14 behaviour; nearest was rejected).
-            assert_eq!(solve.calib_end_reference,"mode");
-            // The embedded novel prior is on for both platforms with the matching identify shift.
-            assert_eq!(solve.novel_prior,"embedded");assert!(solve.novel_prior_identify_shift);
-            assert!(!solve.refine_ends && !solve.intervals);
-            assert_eq!((solve.noise_model.as_str(),solve.identify_noise.as_str()),("graph-walk","graph-walk"));
-            // Explicit assemble options override the preset (including the R2 overhang for the legacy recipe).
-            args.lambda=Some("128".into());args.cell_jitter_alpha=Some(0.0);
-            args.end_overhang_tol=Some(7);args.junction_correction_tol=Some(0);
-            args.junction_correction_ratio=Some(9.0);args.refine_ends=Some(true);args.intervals=Some(true);
-            args.annot_snap_tol=Some(3);
-            let (build,solve)=args.stages().unwrap();
-            assert_eq!((build.end_overhang_tol,build.junction_correction_tol),(7,0));
-            assert_eq!(build.junction_correction_ratio,9.0);
-            assert_eq!(build.annot_snap_tol,3);
-            assert_eq!(build.end_anchor,anchor);
-            assert_eq!(solve.lambda,"128");assert_eq!(solve.cell_jitter_alpha,0.0);
-            // over-cap-lambda-scale, the end anchor and the novel prior remain preset-resolved.
-            assert_eq!(solve.over_cap_lambda_scale,over_cap);
-            assert_eq!(solve.end_anchor,anchor);
-            assert_eq!(solve.novel_prior,"embedded");
-            assert!(solve.refine_ends && solve.intervals);
-        }
-    }
-
-    #[test]
-    fn preset_expands_to_the_same_resolved_args_as_the_explicit_pipeline() {
-        // Item 1 acceptance: the `pacbio`/`ont` presets resolve to exactly the explicit two-stage
-        // build-loci/solve-loci argument vectors the shipped evaluation used (run_06b.sh + R2 overhang
-        // for PacBio; phase-5b guards.sh + R2 overhang/jc for ONT — the R2 build recipe selected by the
-        // A-vs-B rule). Any drift between the shipped preset and the measured pipeline fails here.
-        for (preset,annot_snap,over_cap,anchor,overhang,jc) in
-            [("pacbio","2","1","read-anchored","50","0"),("ont","10","16","ont-anchored","20","10")] {
-            let crate::Cmd::Assemble(args)=crate::Cli::try_parse_from(["isobath","assemble",
-                "--bam","reads.bam","--gtf","ann.gtf","--genome","ref.fa","--out-dir","demo",
-                "--preset",preset]).unwrap().cmd else {unreachable!()};
-            let (build,solve)=args.stages().unwrap();
-            // The explicit build-loci command vector: R2 build recipe + the platform end anchor.
-            let crate::Cmd::BuildLoci(exp_build)=crate::Cli::try_parse_from(["isobath","build-loci",
-                "--bam","reads.bam","--gtf","ann.gtf","--genome","ref.fa",
-                "--out","demo/assembly.loci.jsonl","--stats","demo/assembly.loci.stats.tsv",
-                "--end-overhang-tol",overhang,"--junction-correction-tol",jc,
-                "--junction-correction-ratio","5","--annot-snap-tol",annot_snap,
-                "--end-anchor",anchor]).unwrap().cmd
-                else {unreachable!()};
-            // The explicit solve-loci command vector, with the per-platform end model appended.
-            let mut sv:Vec<&str>=vec!["isobath","solve-loci",
-                "--loci","demo/assembly.loci.jsonl","--out","demo/assembly",
-                "--lambda","64","--guided-factors","0","--noise-model","graph-walk",
-                "--identify-noise","graph-walk","--noise-eps","0","--identify-eps","chain",
-                "--cell-jitter-alpha","0.4","--refine-ends","false","--solver","auto",
-                "--path-cap","20000","--over-cap-lambda-scale",over_cap,
-                "--annotated-delta-scale","0.5","--annotated-unique-read","true",
-                "--colgen-state-budget","50000000","--locus-jobs","0","--intervals","false",
-                "--novel-prior","embedded","--novel-prior-identify-shift","true",
-                "--end-anchor",anchor];
-            if preset=="pacbio" { sv.extend(["--candidates","observed","--alpha-end","1e-6"]); }
-            else { sv.extend(["--k-ont","5","--eps-ont","0.10","--catalog-tier","on"]); }
-            let crate::Cmd::SolveLoci(exp_solve)=crate::Cli::try_parse_from(sv).unwrap().cmd
-                else {unreachable!()};
-            // r2dev_16: the baked annotation-aware threshold (a=0.5, unique-read on) and the "mode"
-            // calibration reference are the compiled defaults the pipeline relies on.
-            assert_eq!(solve.annotated_delta_scale,0.5);assert!(solve.annotated_unique_read);
-            assert_eq!(solve.calib_end_reference,"mode");
-            assert_eq!(serde_json::to_value(&build).unwrap(),serde_json::to_value(&exp_build).unwrap(),
-                "{preset}: preset build args != explicit build pipeline");
-            assert_eq!(serde_json::to_value(&solve).unwrap(),serde_json::to_value(&exp_solve).unwrap(),
-                "{preset}: preset solve args != explicit solve pipeline");
-        }
-    }
-
-    #[test]
-    fn r4_presets_enable_seq_meta_novel_loci_phased_graph_adaptive_bayes_and_gbdt() {
-        for (preset, is_pb) in [("r4-pacbio", true), ("r4-ont", false)] {
-            let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from(["isobath", "assemble",
-                "--bam", "reads.bam", "--gtf", "ann.gtf", "--genome", "ref.fa", "--out-dir", "demo",
-                "--preset", preset]).unwrap().cmd else { unreachable!() };
+    fn modern_presets_and_aliases_resolve_correctly() {
+        for (preset, is_pb, is_drna) in [
+            ("pacbio", true, false),
+            ("r4-pacbio", true, false),
+            ("ont", false, false),
+            ("r4-ont", false, false),
+            ("ont-drna", false, true),
+            ("drna", false, true),
+        ] {
+            let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+                "isobath", "assemble", "--bam", "reads.bam", "--gtf", "ann.gtf",
+                "--genome", "ref.fa", "--out-dir", "demo", "--preset", preset,
+            ]).unwrap().cmd else { unreachable!() };
             let (build, solve) = args.stages().unwrap();
             assert!(build.out.to_string_lossy().ends_with(".loci.jsonl.gz"));
             assert!(build.seq_meta);
@@ -391,6 +516,12 @@ mod tests {
             assert!(solve.phase_junction_pairs);
             assert_eq!(solve.novel_prior, "embedded-r4");
             assert_eq!(solve.catalog_tier, "off");
+            assert!(solve.clean_names);
+            if is_drna {
+                assert_eq!(build.library_orientation, crate::build_loci::LibraryOrientation::Forward);
+            } else {
+                assert_eq!(build.library_orientation, crate::build_loci::LibraryOrientation::Unstranded);
+            }
             if is_pb {
                 assert_eq!(build.junction_correction_tol, 10);
                 assert!(build.junction_correction_motif_gated);
@@ -407,11 +538,12 @@ mod tests {
     }
 
     #[test]
-    fn r4_presets_without_gtf_resolve_annotation_free_denovo_pipeline() {
-        for preset in ["r4-pacbio", "r4-ont"] {
-            let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from(["isobath", "assemble",
-                "--bam", "reads.bam", "--genome", "ref.fa", "--out-dir", "demo",
-                "--preset", preset]).unwrap().cmd else { unreachable!() };
+    fn denovo_presets_without_gtf_resolve_annotation_free_pipeline() {
+        for preset in ["pacbio", "ont", "ont-drna"] {
+            let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+                "isobath", "assemble", "--bam", "reads.bam", "--genome", "ref.fa",
+                "--out-dir", "demo", "--preset", preset,
+            ]).unwrap().cmd else { unreachable!() };
             let (build, solve) = args.stages().unwrap();
             assert!(build.gtf.is_none());
             assert!(build.discover_novel_loci);
@@ -423,12 +555,41 @@ mod tests {
     }
 
     #[test]
+    fn legacy_presets_remain_accessible_for_reproducibility() {
+        for (preset, annot_snap, over_cap, anchor) in [
+            ("legacy-pacbio", 2, 1.0, "read-anchored"),
+            ("legacy-ont", 10, 16.0, "ont-anchored"),
+        ] {
+            let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+                "isobath", "assemble", "--bam", "reads.bam", "--gtf", "ann.gtf",
+                "--genome", "ref.fa", "--out-dir", "demo", "--preset", preset,
+            ]).unwrap().cmd else { unreachable!() };
+            let (build, solve) = args.stages().unwrap();
+            assert_eq!(build.annot_snap_tol, annot_snap);
+            assert_eq!(build.end_anchor, anchor);
+            assert_eq!(solve.over_cap_lambda_scale, over_cap);
+            assert_eq!(solve.end_anchor, anchor);
+            assert_eq!(solve.novel_prior, "embedded");
+        }
+    }
+
+    #[test]
+    fn multi_lambda_sweep_disables_clean_names() {
+        let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+            "isobath", "assemble", "-b", "reads.bam", "-g", "ann.gtf", "-r", "ref.fa",
+            "-p", "pacbio", "-o", "demo", "--lambda", "16,64,256",
+        ]).unwrap().cmd else { unreachable!() };
+        let (_build, solve) = args.stages().unwrap();
+        assert!(!solve.clean_names);
+    }
+
+    #[test]
     fn assemble_novel_prior_override_takes_precedence_over_preset() {
         for (extra, expected) in [
-            (vec!["--gtf", "ann.gtf", "--preset", "r4-ont", "--novel-prior", "none"], "none"),
-            (vec!["--gtf", "ann.gtf", "--preset", "r4-pacbio", "--novel-prior", "embedded-denovo"], "embedded-denovo"),
-            (vec!["--gtf", "ann.gtf", "--preset", "r4-ont", "--novel-prior", "self"], "self"),
-            (vec!["--preset", "r4-ont", "--novel-prior", "/tmp/custom_prior.json"], "/tmp/custom_prior.json"),
+            (vec!["--gtf", "ann.gtf", "--preset", "ont", "--novel-prior", "none"], "none"),
+            (vec!["--gtf", "ann.gtf", "--preset", "pacbio", "--novel-prior", "embedded-denovo"], "embedded-denovo"),
+            (vec!["--gtf", "ann.gtf", "--preset", "ont", "--novel-prior", "self"], "self"),
+            (vec!["--preset", "ont", "--novel-prior", "/tmp/custom_prior.json"], "/tmp/custom_prior.json"),
         ] {
             let mut argv = vec!["isobath", "assemble", "--bam", "reads.bam", "--genome", "ref.fa", "--out-dir", "demo"];
             argv.extend(extra);
@@ -436,10 +597,9 @@ mod tests {
             let (_build, solve) = args.stages().unwrap();
             assert_eq!(solve.novel_prior, expected);
         }
-        // --novel-prior self without --gtf must be rejected cleanly.
         let crate::Cmd::Assemble(bad) = crate::Cli::try_parse_from([
             "isobath", "assemble", "--bam", "reads.bam", "--genome", "ref.fa",
-            "--out-dir", "demo", "--preset", "r4-ont", "--novel-prior", "self",
+            "--out-dir", "demo", "--preset", "ont", "--novel-prior", "self",
         ]).unwrap().cmd else { unreachable!() };
         assert!(bad.validate().is_err());
     }

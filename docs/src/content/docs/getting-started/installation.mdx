@@ -22,6 +22,14 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 		```sh
 		./target/release/isobath info
 		cargo test --workspace --release
+
+		# Optional <1s smoke test on the bundled synthetic dataset:
+		./target/release/isobath assemble \
+		  -b examples/mini/reads.bam \
+		  -g examples/mini/annotation.gtf \
+		  -r examples/mini/genome.fa \
+		  -p pacbio \
+		  -o /tmp/isobath_mini
 		```
 	</TabItem>
 	<TabItem label="cargo install (from git)">

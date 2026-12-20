@@ -42,29 +42,32 @@ How it works:
 ### One-step usage
 
 ```sh
-isobath --threads 16 assemble \
-  --bam reads.bam \
-  --gtf reference.gtf \
-  --genome genome.fa \
-  --preset r4-ont \
+isobath assemble \
+  -b reads.bam \
+  -g reference.gtf \
+  -r genome.fa \
+  -p ont \
   --novel-prior self \
-  --out-dir out_self
+  -o out_self \
+  -t 16
 ```
 
 ### Train once, reuse across samples
 
 ```sh
-isobath --threads 16 train-prior \
-  --bam rep1.bam \
-  --gtf reference.gtf \
-  --genome genome.fa \
-  --preset r4-ont \
-  --out species_prior.json
+isobath train-prior \
+  -b rep1.bam \
+  -g reference.gtf \
+  -r genome.fa \
+  -p ont \
+  -o species_prior.json \
+  -t 16
 
 # Reuse in single-sample assemble or multi-sample solve-cohort:
-isobath --threads 16 solve-cohort \
-  --loci rep1.loci.jsonl.gz,rep2.loci.jsonl.gz \
-  --names rep1,rep2 \
+isobath solve-cohort \
+  -l rep1.loci.jsonl.gz,rep2.loci.jsonl.gz \
+  -n rep1,rep2 \
   --novel-prior species_prior.json \
-  --out cohort_out/cohort
+  -o cohort_out/cohort \
+  -t 16
 ```

@@ -3,12 +3,33 @@
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 static NEXT_RUN: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_TX: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
+
+fn active_tx() -> &'static Mutex<Option<(PathBuf, PathBuf)>> {
+    ACTIVE_TX.get_or_init(|| Mutex::new(None))
+}
+
+/// Register a Ctrl-C / SIGTERM handler that cleans up any in-progress staging directory and
+/// lock file before exiting with code 130 (interrupted), so users are never stranded with
+/// stale lock files after aborting a run.
+pub fn install_ctrlc_handler() {
+    let _ = ctrlc::set_handler(|| {
+        if let Ok(mut slot) = active_tx().lock() {
+            if let Some((stage, lock)) = slot.take() {
+                let _ = fs::remove_dir_all(&stage);
+                let _ = fs::remove_file(&lock);
+            }
+        }
+        eprintln!("\nInterrupted — cleaned up temporary files.");
+        std::process::exit(130);
+    });
+}
 
 fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() }
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -23,21 +44,42 @@ fn absolute_output(path: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct Fingerprint { pub(crate) path: PathBuf, pub(crate) bytes: u64, pub(crate) sha256: String, modified_unix_ns: u128 }
+pub(crate) struct Fingerprint {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blake3: Option<String>,
+    pub(crate) modified_unix_ns: u128,
+}
 
 fn modified(meta: &fs::Metadata) -> u128 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_nanos())
 }
 
+pub(crate) fn fingerprint_metadata(path: &Path) -> Result<Fingerprint> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    ensure!(meta.is_file(), "input/output must be a regular file: {}", path.display());
+    Ok(Fingerprint { path: path.to_path_buf(), bytes: meta.len(), blake3: None, modified_unix_ns: modified(&meta) })
+}
+
 pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint> {
-    let mut file = File::open(path).with_context(|| format!("open for SHA256 {}",path.display()))?;
+    let mut file = File::open(path).with_context(|| format!("open for BLAKE3 {}",path.display()))?;
     let before = file.metadata()?;
     ensure!(before.is_file(), "input/output must be a regular file: {}",path.display());
-    let mut hasher = Sha256::new(); let mut buffer = vec![0_u8;1024*1024];
-    loop { let n=file.read(&mut buffer)?; if n==0 { break; } hasher.update(&buffer[..n]); }
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        if n >= 256 * 1024 {
+            hasher.update_rayon(&buffer[..n]);
+        } else {
+            hasher.update(&buffer[..n]);
+        }
+    }
     let after = file.metadata()?;
     ensure!(before.len()==after.len() && modified(&before)==modified(&after), "file changed while hashing: {}",path.display());
-    Ok(Fingerprint { path:path.to_path_buf(),bytes:after.len(),sha256:format!("{:x}",hasher.finalize()),modified_unix_ns:modified(&after) })
+    Ok(Fingerprint { path:path.to_path_buf(),bytes:after.len(),blake3:Some(hasher.finalize().to_hex().to_string()),modified_unix_ns:modified(&after) })
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
@@ -64,6 +106,7 @@ pub struct Transaction {
     started: u128,
     context: Value,
     inputs: Vec<Fingerprint>,
+    checksum_inputs: bool,
     input_hash_seconds: f64,
     keep_stage: bool,
     journal: crate::recovery::Journal,
@@ -78,6 +121,9 @@ impl Transaction {
         let manifest=append(&primary,".manifest.json");
         let guard=crate::recovery::guard(&manifest)?;
         ensure!(force || !manifest.exists(), "completed run already exists: {}; use --force to replace it",manifest.display());
+        if crate::recovery::try_cleanup_stale_computing_lock(&manifest) {
+            tracing::warn!(manifest=%manifest.display(),"cleaned up stale lock from a previously interrupted run");
+        }
         let run_id=format!("{}-{}-{}",std::process::id(),now_ms(),NEXT_RUN.fetch_add(1,std::sync::atomic::Ordering::Relaxed));
         let stage=primary.parent().unwrap().join(format!(".isobath-stage-{run_id}"));
         let lock=append(&manifest,".lock");
@@ -87,9 +133,12 @@ impl Transaction {
             .with_context(|| format!("acquire output lock {}; inspect an interrupted run with isobath recover --manifest {}",lock.display(),manifest.display()))?;
         serde_json::to_writer_pretty(&mut lock_file,&record)?;lock_file.write_all(b"\n")?;lock_file.sync_all()?;
         if let Err(error)=fs::create_dir(&stage) { let _=fs::remove_file(&lock); return Err(error.into()); }
-        let mut tx=Self { primary,manifest,lock,stage,mappings:Vec::new(),prefix,force,started:now_ms(),context,inputs:Vec::new(),input_hash_seconds:0.0,keep_stage:false,journal,_guard:guard };
+        let mut tx=Self { primary,manifest,lock,stage,mappings:Vec::new(),prefix,force,started:now_ms(),context,inputs:Vec::new(),checksum_inputs:false,input_hash_seconds:0.0,keep_stage:false,journal,_guard:guard };
         tx.journal.save()?;crate::recovery::sync_parent(&tx.lock)?;
         if prefix { tx.mappings.push((tx.stage.join("result"),tx.primary.clone())); }
+        if let Ok(mut slot) = active_tx().lock() {
+            *slot = Some((tx.stage.clone(), tx.lock.clone()));
+        }
         Ok(tx)
     }
 
@@ -108,24 +157,36 @@ impl Transaction {
         crate::recovery::write_atomic(&self.lock,&self.journal.lock)?;self.journal.save()?;Ok(staged)
     }
 
+    #[allow(dead_code)]
     pub fn record_inputs(&mut self, paths: &[PathBuf]) -> Result<()> {
+        self.record_inputs_with_checksum(paths, false)
+    }
+
+    pub fn record_inputs_with_checksum(&mut self, paths: &[PathBuf], checksum: bool) -> Result<()> {
         use rayon::prelude::*;
         let start=Instant::now();
+        self.checksum_inputs |= checksum;
         let paths:Vec<PathBuf>=paths.iter().map(|p|fs::canonicalize(p).with_context(||format!("input {}",p.display())))
             .collect::<Result<_>>()?;
         for path in &paths {
             ensure!(*path!=self.primary && *path!=self.manifest && self.mappings.iter().all(|(_,p)| p!=path),
                 "input and output paths overlap: {}",path.display());
         }
-        let fps: Vec<Fingerprint> = if paths.len() > 1 {
-            paths.par_iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+        let fps: Vec<Fingerprint> = if checksum {
+            if paths.len() > 1 {
+                paths.par_iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+            } else {
+                paths.iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+            }
         } else {
-            paths.iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+            paths.iter().map(|p| fingerprint_metadata(p)).collect::<Result<_>>()?
         };
         self.inputs.extend(fps);
         self.input_hash_seconds=start.elapsed().as_secs_f64();
-        tracing::info!(seconds=self.input_hash_seconds,bytes=self.inputs.iter().map(|f|f.bytes).sum::<u64>(),
-            "full input SHA256 pass completed before computation");
+        if checksum {
+            tracing::debug!(seconds=self.input_hash_seconds,bytes=self.inputs.iter().map(|f|f.bytes).sum::<u64>(),
+                "full input BLAKE3 pass completed before computation");
+        }
         Ok(())
     }
 
@@ -157,18 +218,19 @@ impl Transaction {
         let verification=Instant::now();
         {
             use rayon::prelude::*;
+            let verify_content = self.checksum_inputs;
             let check_one = |input: &Fingerprint| -> Result<()> {
                 let meta=fs::metadata(&input.path)?;
                 ensure!(meta.len()==input.bytes && modified(&meta)==input.modified_unix_ns,
                     "input changed during computation: {}",input.path.display());
-                // Metadata can be unchanged by a same-size write, including on filesystems with
-                // coarse timestamp updates. A completed run must pass a fresh content check.
-                let current=fingerprint(&input.path)?;
-                ensure!(current.bytes==input.bytes && current.sha256==input.sha256,
-                    "input SHA256 changed during computation: {}",input.path.display());
+                if verify_content {
+                    let current=fingerprint(&input.path)?;
+                    ensure!(current.bytes==input.bytes && current.blake3==input.blake3,
+                        "input BLAKE3 changed during computation: {}",input.path.display());
+                }
                 Ok(())
             };
-            if self.inputs.len() > 1 {
+            if verify_content && self.inputs.len() > 1 {
                 self.inputs.par_iter().try_for_each(check_one)?;
             } else {
                 self.inputs.iter().try_for_each(check_one)?;
@@ -176,8 +238,10 @@ impl Transaction {
         }
         let input_verification_seconds=verification.elapsed().as_secs_f64();
         let input_verification_bytes=self.inputs.iter().map(|f|f.bytes).sum::<u64>();
-        tracing::info!(seconds=input_verification_seconds,bytes=input_verification_bytes,
-            "fresh full input SHA256 pass matched before publication");
+        if self.checksum_inputs {
+            tracing::debug!(seconds=input_verification_seconds,bytes=input_verification_bytes,
+                "fresh full input BLAKE3 pass matched before publication");
+        }
         let mappings=self.output_mappings()?;
         ensure!(!mappings.is_empty(),"successful run produced no outputs");
         let mut obsolete=Vec::<PathBuf>::new();
@@ -212,17 +276,26 @@ impl Transaction {
             }
         }
         let binary_start=Instant::now();
-        let mut binary=fingerprint(Path::new("/proc/self/exe"))?;
-        binary.path=std::env::current_exe()?;
+        let exe_path=std::env::current_exe()?;
+        let mut binary=fingerprint(&exe_path)?;
+        binary.path=exe_path;
         let binary_hash_seconds=binary_start.elapsed().as_secs_f64();
         let new_manifest=self.stage.join("completion.json");
+        let provenance_policy = if self.checksum_inputs {
+            "full_input_blake3_before_computation_and_before_publication; full_output_blake3_before_publication"
+        } else {
+            "input_metadata_check_before_and_after_computation; full_output_blake3_before_publication"
+        };
+        let verification_status = if self.checksum_inputs { "matched" } else { "metadata_matched" };
         let mut completion=json!({"manifest_version":1,"status":"complete","transaction_run_id":self.journal.lock.run_id,"started_unix_ms":self.started,"completed_unix_ms":now_ms(),
             "isobath_version":env!("CARGO_PKG_VERSION"),"binary":binary,"context":self.context,"inputs":self.inputs,"outputs":outputs,"summary":summary,
-            "provenance_policy":"full_input_sha256_before_computation_and_fresh_full_sha256_before_publication; full_output_sha256_before_publication",
-            "input_verification":{"status":"matched","bytes":input_verification_bytes},
+            "provenance_policy":provenance_policy,
+            "input_verification":{"status":verification_status,"bytes":input_verification_bytes},
             "timing_seconds":{"input_hash":self.input_hash_seconds,"input_verification":input_verification_seconds,"computation":computation_seconds,"binary_hash":binary_hash_seconds,"publication_preparation":publication.elapsed().as_secs_f64()}});
         write_json(&new_manifest,&completion)?;
         self.journal.prepare(&mappings,&obsolete,&completion)?;
+        // Once publication starts, do not let Ctrl-C delete staging mid-rename; recovery owns it.
+        if let Ok(mut slot) = active_tx().lock() { *slot = None; }
         self.keep_stage=true;
         let publication_result=(|| -> Result<()> {
             // The manifest is entry zero. Hide the old marker before replacing data.
@@ -266,6 +339,11 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        if let Ok(mut slot) = active_tx().lock() {
+            if slot.as_ref().is_some_and(|(s, _)| s == &self.stage) {
+                *slot = None;
+            }
+        }
         if !self.keep_stage {
             if let Err(error)=crate::recovery::cleanup_stage(&self.journal,&self.mappings) {
                 tracing::warn!(stage=%self.stage.display(),error=%format!("{error:#}"),"staging cleanup preserved unexpected content; inspect with isobath recover");
@@ -340,7 +418,7 @@ mod tests {
         fs::write(&input,b"abc").unwrap();
         let original_meta=fs::metadata(&input).unwrap();
         let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();
-        let stage=tx.stage_file(&output).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(&[input.clone()],true).unwrap();
         tx.execute(||{fs::write(&stage,b"old")?;Ok(json!({}))}).unwrap();
         let old_manifest=fs::read(append(&output,".manifest.json")).unwrap();
         let manifest:Value=serde_json::from_slice(&old_manifest).unwrap();
@@ -348,7 +426,7 @@ mod tests {
         assert!(manifest["timing_seconds"]["input_verification"].as_f64().unwrap()>=0.0);
 
         let mut tx=Transaction::new(&output,false,true,json!({})).unwrap();
-        let stage=tx.stage_file(&output).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(&[input.clone()],true).unwrap();
         let staging_dir=tx.stage.clone();
         let error=tx.execute(||{
             fs::write(&stage,b"new")?;fs::write(&input,b"xyz")?;
@@ -359,16 +437,16 @@ mod tests {
             assert_eq!(modified(&current),modified(&original_meta));
             Ok(json!({}))
         }).unwrap_err();
-        assert!(error.to_string().contains("input SHA256 changed"),"{error:#}");
+        assert!(error.to_string().contains("input BLAKE3 changed"),"{error:#}");
         assert_eq!(fs::read(&output).unwrap(),b"old");
         assert_eq!(fs::read(append(&output,".manifest.json")).unwrap(),old_manifest);
         assert!(!staging_dir.exists());assert!(!append(&output,".manifest.json.lock").exists());
     }
 
     #[test]
-    fn full_sha256_and_input_output_alias_guard() {
+    fn full_blake3_and_input_output_alias_guard() {
         let f=Fixture::new();let input=f.0.join("input");fs::write(&input,b"abc").unwrap();
-        assert_eq!(fingerprint(&input).unwrap().sha256,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(fingerprint(&input).unwrap().blake3.as_deref(),Some("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"));
         let mut tx=Transaction::new(&input,false,true,json!({})).unwrap();
         tx.stage_file(&input).unwrap(); assert!(tx.record_inputs(&[input]).is_err());
     }

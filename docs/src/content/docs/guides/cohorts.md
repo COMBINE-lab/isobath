@@ -30,42 +30,28 @@ Run `isobath build-loci` independently on each sample using that sample's approp
 
 ```sh
 # Example: 2 PacBio Kinnex replicates + 1 ONT direct RNA sample
-isobath --threads 16 build-loci \
-  --bam kinnex_rep1.bam --gtf annotation.gtf --genome genome.fa \
-  --end-anchor bayes --seq-meta true --discover-novel-loci true \
-  --annot-snap-tol 2 --end-overhang-tol 50 \
-  --junction-correction-tol 10 --junction-correction-ratio 5.0 \
-  --junction-correction-motif-gated true --junction-correction-canonical-ratio 20 \
-  --out loci/kinnex_rep1.loci.jsonl.gz --stats loci/kinnex_rep1.stats.tsv
-
-isobath --threads 16 build-loci \
-  --bam kinnex_rep2.bam --gtf annotation.gtf --genome genome.fa \
-  --end-anchor bayes --seq-meta true --discover-novel-loci true \
-  --annot-snap-tol 2 --end-overhang-tol 50 \
-  --junction-correction-tol 10 --junction-correction-ratio 5.0 \
-  --junction-correction-motif-gated true --junction-correction-canonical-ratio 20 \
-  --out loci/kinnex_rep2.loci.jsonl.gz --stats loci/kinnex_rep2.stats.tsv
-
-isobath --threads 16 build-loci \
-  --bam ont_drna.bam --gtf annotation.gtf --genome genome.fa \
-  --library-orientation forward \
-  --end-anchor bayes --seq-meta true --discover-novel-loci true \
-  --annot-snap-tol 10 --end-overhang-tol 20 \
-  --junction-correction-tol 10 --junction-correction-ratio 5.0 \
-  --out loci/ont_drna.loci.jsonl.gz --stats loci/ont_drna.stats.tsv
+isobath build-loci -b kinnex_rep1.bam -g annotation.gtf -r genome.fa -p pacbio   -o loci/kinnex_rep1.loci.jsonl.gz -t 16
+isobath build-loci -b kinnex_rep2.bam -g annotation.gtf -r genome.fa -p pacbio   -o loci/kinnex_rep2.loci.jsonl.gz -t 16
+isobath build-loci -b ont_drna.bam    -g annotation.gtf -r genome.fa -p ont-drna -o loci/ont_drna.loci.jsonl.gz    -t 16
 ```
 
 :::tip
-You can also reuse the `assembly.loci.jsonl.gz` files already written by `isobath assemble --preset r4-pacbio` or `--preset r4-ont` as direct inputs to `isobath solve-cohort`.
+You can also reuse the `assembly.loci.jsonl.gz` files already written by `isobath assemble` as direct inputs to `isobath solve-cohort`.
 :::
 
 ### Step 2: Solve the cohort jointly
 
+Pass the built loci directly via `-l`/`--loci` (comma-separated or repeated), or pass a 2-column tab-separated sample sheet (`name<TAB>loci_path`) via `-s`/`--samples`:
+
 ```sh
-isobath --threads 16 solve-cohort \
-  --loci loci/kinnex_rep1.loci.jsonl.gz,loci/kinnex_rep2.loci.jsonl.gz,loci/ont_drna.loci.jsonl.gz \
-  --names kinnex_r1,kinnex_r2,ont_drna \
-  --out cohort_out/uhrr_3plat
+isobath solve-cohort \
+  -l loci/kinnex_rep1.loci.jsonl.gz,loci/kinnex_rep2.loci.jsonl.gz,loci/ont_drna.loci.jsonl.gz \
+  -n kinnex_r1,kinnex_r2,ont_drna \
+  -o cohort_out/uhrr_3plat \
+  -t 16
+
+# Or using a 2-column sample sheet (name<TAB>loci_path):
+isobath solve-cohort -s samples.tsv -o cohort_out/uhrr_3plat -t 16
 ```
 
 For high-depth or noisy multi-platform cohorts where higher discovery stringency is desired, you can raise `--lambda` (for example `--lambda 256` instead of the default `64`).

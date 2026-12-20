@@ -25,39 +25,49 @@ use crate::novel_prior::{model_sha256, NovelPriorModel, FEATURE_NAMES};
 
 #[derive(clap::Args, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Coordinate-sorted genome-aligned long RNA reads.
-    #[arg(long)]
+    /// Coordinate-sorted genome-aligned long RNA reads (BAM).
+    #[arg(short = 'b', long, help_heading = "Inputs")]
     pub bam: PathBuf,
     /// Reference transcript annotation in GTF format.
-    #[arg(long)]
+    #[arg(short = 'g', long, help_heading = "Inputs")]
     pub gtf: PathBuf,
-    /// Reference FASTA, with its .fai index.
-    #[arg(long)]
+    /// Reference genome FASTA (with its .fai index alongside).
+    #[arg(short = 'r', long, help_heading = "Inputs")]
     pub genome: PathBuf,
-    /// Platform preset (`r4-pacbio` or `r4-ont`).
-    #[arg(long, value_enum)]
+    /// Sequencing platform preset (`pacbio`, `ont`, `ont-drna`).
+    #[arg(short = 'p', long, value_enum, help_heading = "Presets & mode")]
     pub preset: Preset,
-    /// Output path for the trained NovelPriorModel JSON.
-    #[arg(long)]
+    /// Output path for the trained structural prior JSON.
+    #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
-    /// Optional strand orientation override for libraries without ts/poly(A) tags (e.g. direct RNA).
-    #[arg(long, value_enum)]
+    /// Optional strand orientation override for libraries without ts/poly(A) tags (auto-set by `ont-drna`).
+    #[arg(long, value_enum, help_heading = "Presets & mode")]
     pub library_orientation: Option<crate::build_loci::LibraryOrientation>,
     /// Fraction of reference transcripts to withhold for self-supervised positive labeling.
-    #[arg(long, default_value_t = 0.20)]
+    #[arg(long, default_value_t = 0.20, help_heading = "Training parameters")]
     pub withhold_frac: f64,
     /// Maximum number of negative candidates used for fitting (0 = all; class prior preserved via weights).
-    #[arg(long, default_value_t = 50_000)]
+    #[arg(long, default_value_t = 50_000, help_heading = "Training parameters")]
     pub max_negatives: usize,
     /// Minimum number of expressed withheld positive intron chains required to fit a self-prior.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 300, help_heading = "Training parameters")]
     pub min_positives: usize,
     /// Deterministic RNG seed for transcript withholding and negative subsampling.
-    #[arg(long, default_value_t = 42)]
+    #[arg(long, default_value_t = 42, help_heading = "Training parameters")]
     pub seed: u64,
 }
 
 impl Args {
+    pub fn resolved_orientation(&self) -> crate::build_loci::LibraryOrientation {
+        self.library_orientation.unwrap_or_else(|| {
+            if self.preset.is_drna() {
+                crate::build_loci::LibraryOrientation::Forward
+            } else {
+                crate::build_loci::LibraryOrientation::Unstranded
+            }
+        })
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.withhold_frac > 0.0 && self.withhold_frac < 0.8,
@@ -159,8 +169,8 @@ pub fn train_self_withholding_prior(
 ) -> anyhow::Result<SelfTrainOutcome> {
     args.validate()?;
     let t0 = Instant::now();
-    let is_ont = matches!(args.preset, Preset::Ont | Preset::R4Ont);
-    let is_r4_pb = matches!(args.preset, Preset::R4Pacbio);
+    let is_ont = args.preset.is_ont();
+    let is_r4_pb = args.preset == Preset::Pacbio;
 
     // 1. Read user reference GTF and split transcripts deterministically into kept vs masked.
     let transcripts = isobath_reads::io::read_gtf(&args.gtf)
@@ -251,7 +261,8 @@ pub fn train_self_withholding_prior(
             "20".into(),
         ]);
     }
-    if let Some(ori) = args.library_orientation {
+    let ori = args.resolved_orientation();
+    if ori == crate::build_loci::LibraryOrientation::Forward || args.library_orientation.is_some() {
         let s = match ori {
             crate::build_loci::LibraryOrientation::Unstranded => "unstranded",
             crate::build_loci::LibraryOrientation::Forward => "forward",

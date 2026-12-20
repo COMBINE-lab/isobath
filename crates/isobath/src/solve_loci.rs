@@ -43,11 +43,11 @@ pub struct Args {
     /// Fixed graph-walk background weight used in calibration and all downstream fits.
     #[arg(long, default_value_t = 0.02)]
     pub channel_calibration_noise_eps: f64,
-    /// JSONL from `build-loci`.
-    #[arg(long)]
+    /// Input `.loci.jsonl` or `.loci.jsonl.gz` from `build-loci`.
+    #[arg(short = 'l', long, help_heading = "Inputs")]
     pub loci: PathBuf,
-    /// Output prefix; writes {prefix}.lambda{m}.{prior}.gtf and {prefix}.paths.tsv, {prefix}.endmodel.txt
-    #[arg(long)]
+    /// Output file prefix.
+    #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
     /// Maximum simultaneous locus solves in the existing thread pool; 0 uses the thread budget.
     /// Limits concurrent locus work, not the memory used by the loaded library and calibration.
@@ -220,8 +220,8 @@ pub struct Args {
     /// Minimum full-fit signal fraction for every novel call; a family uses its total fraction.
     #[arg(long, default_value_t = 0.01)]
     pub novel_min_theta: f64,
-    /// Opt-in conditional profile intervals for reported path/family total fractions; can substantially increase runtime.
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Compute certified conditional 95% profile-likelihood intervals for reported transcripts and families.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     pub intervals: bool,
     /// Profile likelihood drop in nats, separate from the discovery penalty.
     #[arg(long, default_value_t = 1.920729410347062)]
@@ -395,12 +395,13 @@ pub struct Args {
     /// are unaffected by this flag.
     #[arg(long, default_value = "read-anchored")]
     pub bayes_novel_ends: String,
-    /// R4 WS3: move target for `--end-anchor bayes`. "b2" (default) reproduces r3dev_19 (k=3,
-    /// eps=0.10). "adaptive" keeps k=3 when self-calibrated p̂ < 0.75 (protecting truncated ONT)
-    /// and allows a clean coverage-drop cluster down to k=1 when p̂ >= 0.75 (matching read-anchored
-    /// on PacBio jitter without sacrificing ONT truncation robustness).
+    /// Bayesian end-rule target (`adaptive` or `b2`).
     #[arg(long, default_value = "b2")]
     pub bayes_target: String,
+    /// Emit clean single-operating-point filenames (`{prefix}.gtf`, `{prefix}.identified.gtf`,
+    /// `{prefix}.all_members.gtf`, `{prefix}.counts.tsv`); enabled automatically by `assemble`.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", hide = true)]
+    pub clean_names: bool,
 }
 
 impl Args {
@@ -2871,6 +2872,13 @@ pub(crate) fn seed_observed_chains(
 pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     a.validate()?;
     let t_start = std::time::Instant::now();
+    let cal_sp = if !a.emit_candidates_only {
+        let sp = crate::ui::spinner("Calibrating model");
+        sp.set_message("loading loci & estimating library parameters...");
+        Some(sp)
+    } else {
+        None
+    };
     let loci = crate::validation::read_loci(&a.loci, true)?;
     anyhow::ensure!(loci.iter().all(|l| l.observation_version == 2),
         "solve-loci requires observation_version=2; rebuild loci from BAM with this executable. Use the archived executable for legacy ablations.");
@@ -3057,6 +3065,25 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
 
     type LocusResult = (Vec<PathCall>, Vec<LocusLayerOut>, (String, f64, bool), Option<ColgenRow>, Vec<ObjRow>, Vec<CandidateRow>);
     let t_solve = std::time::Instant::now();
+    if let Some(sp) = cal_sp {
+        sp.finish_and_clear();
+        let cal_detail = if let Some(ref ph) = bayes_phat {
+            format!(
+                "5' {:.0}% · 3' {:.0}% complete · ε = {:.3} ({})",
+                100.0 * ph.pooled[0],
+                100.0 * ph.pooled[1],
+                noise_eps,
+                crate::ui::fmt_secs(t_start.elapsed().as_secs_f64())
+            )
+        } else {
+            format!(
+                "ε = {:.3} ({})",
+                noise_eps,
+                crate::ui::fmt_secs(t_start.elapsed().as_secs_f64())
+            )
+        };
+        crate::ui::step_done("Calibrated model", &cal_detail);
+    }
     // Cost per locus spans several orders of magnitude, and the few most expensive loci of a human
     // transcriptome each take longer than a whole thread's share of everything else. Whichever
     // thread picks one up late sets the wall clock, so the handful of worst offenders are moved to
@@ -3079,6 +3106,11 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     order.extend((0..loci.len()).filter(|i| !in_front.contains(i)));
     let denovo_run = loci.iter().all(|l| l.annotated_paths.is_empty());
     let completed=std::sync::atomic::AtomicUsize::new(0);
+    let solve_pb = if !a.emit_candidates_only {
+        crate::ui::progress_bar(loci.len() as u64, "Solving loci", "loci")
+    } else {
+        indicatif::ProgressBar::hidden()
+    };
     let export_errors=std::sync::Mutex::new(Vec::<String>::new());
     let mut tagged: Vec<(usize, LocusResult, LocusTiming)> = bounded_locus_map(&order, locus_jobs_capacity, |li| {
             let timer=std::time::Instant::now();
@@ -3459,6 +3491,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let result=compute();
             timing.total_micros=timer.elapsed().as_micros();
             let done=completed.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+            solve_pb.inc(1);
             let columns=result.4.iter().map(|r|r.n_candidates).max().unwrap_or(0);
             tracing::debug!(locus=%loci[li].spec.id,classes=loci[li].classes.len(),columns,seconds=timer.elapsed().as_secs_f64(),"locus solve completed");
             if done%1000==0 || done==loci.len() { tracing::info!(completed=done,total=loci.len(),elapsed_seconds=t_solve.elapsed().as_secs_f64(),"locus solve progress"); }
@@ -3474,6 +3507,17 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     anyhow::ensure!(errors.is_empty(),"{}",errors.join("; "));
     tagged.sort_by_key(|&(li, _, _)| li);
     let (results,timings):(Vec<LocusResult>,Vec<LocusTiming>) = tagged.into_iter().map(|(_,r,t)|(r,t)).unzip();
+    solve_pb.finish_and_clear();
+    if !a.emit_candidates_only {
+        crate::ui::step_done(
+            "Solved loci",
+            &format!(
+                "{} loci ({})",
+                crate::ui::fmt_int(results.len() as u64),
+                crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
+            ),
+        );
+    }
     tracing::info!("solved {} loci in {:.1}s (setup took {:.1}s)", results.len(), t_solve.elapsed().as_secs_f64(), t_start.elapsed().as_secs_f64() - t_solve.elapsed().as_secs_f64());
 
     if a.emit_candidates_only {
@@ -3519,17 +3563,32 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     writeln!(tsv, "locus\tchrom\tstrand\tlambda\tprior\tpath\ttheta\tnovel_junctions\tnovel_ends\tannotated_id\tn_compatible\texons")?;
     let mut skipped = BufWriter::new(File::create(format!("{}.loci.tsv", a.out.display()))?);
     writeln!(skipped, "locus\tn_paths\tskipped")?;
+    let use_clean_names = a.clean_names && lambdas.len() == 1 && priors.len() == 1 && a.identify;
     let mut gtfs: std::collections::BTreeMap<(String, String), BufWriter<File>> = Default::default();
+    let gtf_path_for = |key: &(String, String)| -> String {
+        if use_clean_names {
+            if key.1.ends_with("-rep") {
+                return format!("{}.gtf", a.out.display());
+            } else if key.1.ends_with("-id") {
+                return format!("{}.identified.gtf", a.out.display());
+            } else if key.1.ends_with("-fam") {
+                return format!("{}.all_members.gtf", a.out.display());
+            }
+        }
+        format!("{}.lambda{}.{}.gtf", a.out.display(), key.0, key.1)
+    };
     let open_gtf = |gtfs: &mut std::collections::BTreeMap<(String, String), BufWriter<File>>, key: (String, String)| -> anyhow::Result<()> {
         if !gtfs.contains_key(&key) {
-            let f = File::create(format!("{}.lambda{}.{}.gtf", a.out.display(), key.0, key.1))?;
+            let f = File::create(gtf_path_for(&key))?;
             gtfs.insert(key, BufWriter::new(f));
         }
         Ok(())
     };
     for &lambda in &lambdas {
         for (prior,_,_) in &priors {
-            open_gtf(&mut gtfs,(lambda.to_string(),prior.clone()))?;
+            if !use_clean_names {
+                open_gtf(&mut gtfs,(lambda.to_string(),prior.clone()))?;
+            }
             if a.identify {
                 for tier in ["id","rep","fam"] { open_gtf(&mut gtfs,(lambda.to_string(),format!("{prior}-{tier}")))?; }
             }
@@ -3561,14 +3620,16 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     for (calls, _, (id, np, sk), _, _, _) in &results {
         writeln!(skipped, "{id}\t{np}\t{sk}")?;
         for c in calls {
-            let key = (format!("{}", c.lambda), c.prior.clone());
-            open_gtf(&mut gtfs, key.clone())?;
-            let w = gtfs.get_mut(&key).unwrap();
-            let tid = tid_of(&c.locus, &c.path);
-            let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
-            writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\";", c.chrom, s0 + 1, e0, c.strand, c.locus, tid, c.theta)?;
-            for (s, e) in &c.exons {
-                writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
+            if !use_clean_names {
+                let key = (format!("{}", c.lambda), c.prior.clone());
+                open_gtf(&mut gtfs, key.clone())?;
+                let w = gtfs.get_mut(&key).unwrap();
+                let tid = tid_of(&c.locus, &c.path);
+                let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
+                writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\";", c.chrom, s0 + 1, e0, c.strand, c.locus, tid, c.theta)?;
+                for (s, e) in &c.exons {
+                    writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
+                }
             }
             writeln!(
                 tsv,
@@ -3609,12 +3670,21 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         cw.flush()?;
     }
 
+    let mut reported_total = 0usize;
+    let mut reported_annotated = 0usize;
+    let mut reported_novel = 0usize;
+    let mut families_reported = 0usize;
     if a.identify {
         let mut counts = std::collections::BTreeMap::new();
         for &lambda in &lambdas {
             for (prior,_,_) in &priors {
                 let key = format!("lambda{lambda}.{prior}");
-                let mut file = BufWriter::new(File::create(format!("{}.{}.counts.tsv", a.out.display(), key))?);
+                let counts_path = if use_clean_names {
+                    format!("{}.counts.tsv", a.out.display())
+                } else {
+                    format!("{}.{}.counts.tsv", a.out.display(), key)
+                };
+                let mut file = BufWriter::new(File::create(counts_path)?);
                 writeln!(file, "transcript_id\tassigned_read_count\tquantification_target\tfamily_id\tlocus\ttheta\ttheta_lo\ttheta_hi\tinterval_delta\tinterval_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap\tmerged_end_variant_ids")?;
                 counts.insert(key, file);
             }
@@ -3679,6 +3749,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     let target = if c.tier == TIER_REPRESENTATIVE { "family" } else { "transcript" };
                     writeln!(atsv, "{}\t{}\t{}\t{}\t{:.10}\t{:.8}\t{}\t{}\ttranscript\t{}",tid,c.locus,c.lambda,c.prior,c.theta,c.assigned_reads,tier_name,family_id,merged_into)?;
                     if !is_suppressed && (c.tier == TIER_IDENTIFIED || c.tier == TIER_REPRESENTATIVE || c.catalog_promoted) {
+                        if (c.lambda - lambdas[0]).abs() < 1e-12 && c.prior == priors[0].0 {
+                            reported_total += 1;
+                            if c.annotated_id.is_some() { reported_annotated += 1; } else { reported_novel += 1; }
+                        }
                         let w = counts.get_mut(&format!("lambda{}.{}",c.lambda,c.prior)).expect("initialized count table");
                         writeln!(w,"{}\t{:.8}\t{}\t{}\t{}\t{:.10}\t{}\t{}\t{:.10}\tfull_candidate_support_conditional\t{}\t{}\t{:.10}\t{}",tid,reported_assigned,target,family_id,c.locus,reported_theta,interval_decimal(c.theta_lo,8,false),interval_decimal(c.theta_hi,8,true),c.interval_delta,c.interval_status,c.interval_nonconverged_fits,c.interval_max_optimality_gap,merged_ids)?;
                     }
@@ -3762,6 +3836,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     }
                 }
                 for f in &lo.families {
+                    if f.reported && (f.lambda - lambdas[0]).abs() < 1e-12 && f.prior == priors[0].0 {
+                        families_reported += 1;
+                    }
                     writeln!(ftsv, "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.10}\t{:.8}\t{}\t{}\tfamily\tconservative_likelihood_drop_lower_bound\t{}\t{}\t{:.10}", f.locus, f.lambda, f.prior, f.id, f.members, f.representative, f.joint_lrt, f.reported, f.theta, f.assigned_reads, interval_decimal(f.theta_lo,8,false), interval_decimal(f.theta_hi,8,true), f.interval_status, f.interval_nonconverged_fits, f.interval_max_optimality_gap)?;
                 }
                 for e in &lo.ends {
@@ -3782,6 +3859,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         "locus_jobs":{"requested":a.locus_jobs,"resolved":locus_jobs_resolved,"capacity":locus_jobs_capacity,
             "thread_budget":thread_budget,"scope":"whole_locus_solves_in_existing_pool; loaded_library_and_calibration_memory_not_bounded"},
         "slow_loci_ge30_seconds":timings.iter().filter(|t|t.total_micros>=30_000_000).count(),"timing_units":"elapsed_microseconds_per_locus; parallel_locus_times_overlap","cell_jitter_alpha":effective_alpha,"cell_jitter_end_model_calibration":if a.fit_cell_jitter {"all_selected_physical_rows_with_channel"}else{"identity_channel"},"channel_calibration":channel_calibration_summary,"background_eps":noise_eps,"background_polya_rate":background_polya_rate,"loci":loci.len(),"operating_points":lambdas.len()*priors.len(),
+        "reported_total":reported_total,"reported_annotated":reported_annotated,"reported_novel":reported_novel,"families_reported":families_reported,
         "selection_nonconverged":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected>0 && !r.fit_converged).count(),
         "selection_no_supported_signal":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0).count(),
         "selection_infeasible_background_only":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0 && !r.fit_converged).count(),
@@ -3837,7 +3915,7 @@ mod refinement_tests {
         }
         for value in ["-1","1.5","NaN"] {
             assert!(crate::Cli::try_parse_from(["isobath","solve-loci","--loci","in.jsonl","--out","out","--locus-jobs",value]).is_err());
-            assert!(crate::Cli::try_parse_from(["isobath","assemble","--bam","r.bam","--gtf","a.gtf","--genome","g.fa","--out-dir","out","--locus-jobs",value]).is_err());
+            assert!(crate::Cli::try_parse_from(["isobath","assemble","--bam","r.bam","--gtf","a.gtf","--genome","g.fa","--preset","ont","--out-dir","out","--locus-jobs",value]).is_err());
         }
     }
     #[test]

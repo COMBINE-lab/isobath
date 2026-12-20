@@ -34,24 +34,37 @@ pub enum Platform {
 
 #[derive(ClapArgs, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Endpoint observation schema: 2 uses physical cells; 1 reproduces legacy snapping for ablation.
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=2))]
+    /// Endpoint observation schema (2 = physical cells; 1 = legacy snapping ablation).
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=2), hide = true)]
     pub observation_version: u32,
-    #[arg(long)]
+
+    /// Coordinate-sorted genome-aligned long RNA reads (BAM).
+    #[arg(short = 'b', long, help_heading = "Inputs")]
     pub bam: PathBuf,
+
     /// Reference transcript annotation in GTF format (omit for annotation-free de novo discovery).
-    #[arg(long)]
+    #[arg(short = 'g', long, help_heading = "Inputs")]
     pub gtf: Option<PathBuf>,
-    /// Output JSONL, one BuiltLocus per line.
-    #[arg(long)]
+
+    /// Reference genome FASTA (with its .fai index alongside).
+    #[arg(short = 'r', long, help_heading = "Inputs")]
+    pub genome: Option<PathBuf>,
+
+    /// Output loci file (.loci.jsonl.gz writes gzip-compressed output).
+    #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
-    /// Per-locus statistics TSV.
-    #[arg(long)]
-    pub stats: PathBuf,
-    /// Minimum MAPQ for a *primary* alignment. Default 0 admits multi-mapping primaries (e.g. reads
-    /// from paralog families that minimap2 places with MAPQ 0); secondary and supplementary
-    /// alignments are always excluded regardless of this value (see isobath-reads io.rs).
-    #[arg(long, default_value_t = 0)]
+
+    /// Per-locus build statistics TSV (defaults to `<out_stem>.stats.tsv`).
+    #[arg(long, help_heading = "Output")]
+    pub stats: Option<PathBuf>,
+
+    /// Sequencing platform preset (`pacbio`, `ont`, `ont-drna`); explicit flags override preset defaults.
+    #[arg(short = 'p', long, value_enum, help_heading = "Presets & mode")]
+    pub preset: Option<crate::assemble::Preset>,
+
+    /// Minimum MAPQ for primary alignments (default 0 retains multi-mapping primaries; secondary and
+    /// supplementary alignments are always excluded).
+    #[arg(long, default_value_t = 0, help_heading = "Advanced tuning")]
     pub min_mapq: u8,
     #[arg(long, default_value_t = 2)]
     pub min_junction_reads: u32,
@@ -116,12 +129,11 @@ pub struct Args {
     /// Interpret minimap2 `ts:+` as "transcript on the read's strand".
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub ts_relative_to_read: bool,
-    /// W3: strand resolution for a read with no `ts` tag and no unambiguous poly(A) evidence.
-    /// `unstranded` (default) leaves it unknown; `forward` uses the read's alignment orientation.
-    #[arg(long, value_enum, default_value_t = LibraryOrientation::Unstranded)]
+    /// Strand resolution for reads without `ts` or unambiguous poly(A) evidence (`unstranded` or `forward`).
+    #[arg(long, value_enum, default_value_t = LibraryOrientation::Unstranded, help_heading = "Presets & mode")]
     pub library_orientation: LibraryOrientation,
     /// Treat a read junction as ambiguous with annotated junctions shifted by up to this many bases.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, hide = true)]
     pub ambig_shift: i64,
     /// Soft clip length (bp) beyond which a read end is treated as continuing (not a transcript end).
     #[arg(long, default_value_t = 10)]
@@ -133,10 +145,8 @@ pub struct Args {
     /// Read-end clusters within this distance of a splice site are not admissible ends (0 = off).
     #[arg(long, default_value_t = 0)]
     pub end_splice_tol: i64,
-    /// Rate at which an unannotated junction is treated as an alignment error: reads carrying one
-    /// also get the read-through chain, weighted by this rate (0 = off; the estimated fraction of
-    /// chain-inconsistent reads is a natural value).
-    #[arg(long, default_value_t = 0.0)]
+    /// Rate at which an unannotated junction is treated as an alignment error (legacy ablation).
+    #[arg(long, default_value_t = 0.0, hide = true)]
     pub junction_error: f64,
     /// Tolerance (bp) of the clipped-exon test for alignments overhanging into the intron (0 = exact).
     #[arg(long, default_value_t = 10)]
@@ -156,57 +166,99 @@ pub struct Args {
     /// and compatibility, emitting the original annotated coordinates on output (0 disables).
     #[arg(long, default_value_t = 30)]
     pub min_intron: i64,
-    /// Indexed genome FASTA (.fai next to it); enables the clipped-exon sequence test.
-    #[arg(long)]
-    pub genome: Option<PathBuf>,
-    /// Restrict to one chromosome (name) for development.
-    #[arg(long)]
+    /// Restrict locus construction to a single chromosome (optional).
+    #[arg(long, help_heading = "Inputs")]
     pub chrom: Option<String>,
     /// Skip loci with fewer reads than this.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, help_heading = "Advanced tuning")]
     pub min_reads: usize,
-    /// R3 phase-4 E1 end-atom admission: "legacy" (default, bit-identical to r2dev_16) or
-    /// "read-anchored" (admit any read-end cluster with at least --end-atom-m reads, dropping the
-    /// locus-max fraction gate). Must match the solve-loci --end-anchor mode used on these graphs.
-    #[arg(long, default_value = "legacy")]
+    /// End-atom admission mode (`bayes`, `read-anchored`, `ont-anchored`, or `legacy`).
+    #[arg(long, default_value = "legacy", help_heading = "Advanced tuning")]
     pub end_anchor: String,
-    /// R3 phase-4 E1: minimum reads for a read-end cluster to be admitted under --end-anchor read-anchored.
-    #[arg(long, default_value_t = 3)]
+    /// Minimum reads for a read-end cluster to be admitted under `--end-anchor read-anchored`.
+    #[arg(long, default_value_t = 3, help_heading = "Advanced tuning")]
     pub end_atom_m: u32,
-    /// R3 phase-7 (Bayesian end model, --end-anchor bayes): graph source/sink admission for the bayes
-    /// build. "read-anchored" (default) reuses the read-anchored E1 admission (PacBio discovery graph);
-    /// "legacy" keeps the v14 fraction rule (so bayes on ONT matches the ont-anchored/legacy graph).
-    /// Only consulted under --end-anchor bayes; every other mode is unaffected.
-    #[arg(long, default_value = "read-anchored")]
+    /// Graph source/sink admission mode under `--end-anchor bayes` (`read-anchored` or `legacy`).
+    #[arg(long, default_value = "read-anchored", hide = true)]
     pub bayes_graph: String,
-    /// R3 candidate-17 per-platform preset. `pacbio` resolves `--end-anchor read-anchored
-    /// --annot-snap-tol 2`; `ont` resolves `--end-anchor ont-anchored --annot-snap-tol 10`. Any
-    /// option given explicitly on the command line overrides the preset. Omit for the raw advanced
-    /// defaults; `--end-anchor legacy` (with the r2dev_16 flag vector) reproduces the r2dev_16 builder.
-    #[arg(long, value_enum)]
+    /// Legacy R3 per-platform selector (prefer `--preset pacbio|ont|ont-drna`).
+    #[arg(long, value_enum, hide = true)]
     pub platform: Option<Platform>,
-    /// R4: emit sequence-aware splice motifs, near-slip distance/ratio, 3' downstream genomic
-    /// A-richness (internal priming), and consecutive-junction phasing pairs in BuiltLocus.
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Extract splice-site dinucleotide motifs, 3' downstream A-richness, and consecutive-junction phasing pairs.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", help_heading = "Presets & mode")]
     pub seq_meta: bool,
-    /// R4: discover de novo loci from unassigned same-strand reads outside annotated gene spans.
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Discover unannotated intergenic multi-exon loci outside reference gene spans.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", help_heading = "Presets & mode")]
     pub discover_novel_loci: bool,
-    /// R4: minimum total unassigned reads required to emit a de novo novel locus.
-    #[arg(long, default_value_t = 5)]
+    /// Minimum total unassigned reads required to emit an unannotated locus.
+    #[arg(long, default_value_t = 5, help_heading = "Advanced tuning")]
     pub min_novel_locus_reads: usize,
-    /// R4: minimum spliced reads required to emit a de novo novel locus (0 allows poly(A) mono-exons).
-    #[arg(long, default_value_t = 2)]
+    /// Minimum spliced reads required to emit an unannotated locus (0 allows poly(A) mono-exons).
+    #[arg(long, default_value_t = 2, help_heading = "Advanced tuning")]
     pub min_novel_locus_spliced: usize,
-    /// R4: maximum genomic gap (bp) between consecutive unassigned reads merged into one de novo locus.
-    #[arg(long, default_value_t = 0)]
+    /// Maximum genomic gap (bp) between consecutive unassigned reads merged into one unannotated locus.
+    #[arg(long, default_value_t = 0, help_heading = "Advanced tuning")]
     pub novel_locus_gap: i64,
 }
 
 impl Args {
-    /// Apply the per-platform candidate-17 preset to any build-loci field the user did not set
-    /// explicitly. `given(field)` reports whether the clap arg (snake_case id) came from the command
-    /// line, so explicit flags always win. No-op when `--platform` is absent.
+    pub fn resolved_stats_path(&self) -> PathBuf {
+        if let Some(ref p) = self.stats {
+            return p.clone();
+        }
+        let s = self.out.to_string_lossy();
+        let base = s
+            .strip_suffix(".loci.jsonl.gz")
+            .or_else(|| s.strip_suffix(".loci.jsonl"))
+            .or_else(|| s.strip_suffix(".jsonl.gz"))
+            .or_else(|| s.strip_suffix(".jsonl"))
+            .unwrap_or(&s);
+        PathBuf::from(format!("{base}.stats.tsv"))
+    }
+
+    /// Apply `--preset` (modern) or legacy `--platform` to any field not explicitly passed on the CLI.
+    pub fn apply_preset_and_platform(&mut self, given: &dyn Fn(&str) -> bool) {
+        if let Some(p) = self.preset {
+            use crate::assemble::Preset;
+            if p.is_drna() && !given("library_orientation") {
+                self.library_orientation = LibraryOrientation::Forward;
+            }
+            if !given("end_overhang_tol") {
+                self.end_overhang_tol = if p.is_ont() { 20 } else { 50 };
+            }
+            if !given("junction_correction_tol") {
+                self.junction_correction_tol = if p.is_ont() || p == Preset::Pacbio { 10 } else { 0 };
+            }
+            if !given("junction_correction_ratio") {
+                self.junction_correction_ratio = 5.0;
+            }
+            if !given("annot_snap_tol") {
+                self.annot_snap_tol = if p.is_ont() { 10 } else { 2 };
+            }
+            if p.is_modern() {
+                if !given("end_anchor") { self.end_anchor = "bayes".into(); }
+                if !given("seq_meta") { self.seq_meta = true; }
+                if !given("discover_novel_loci") { self.discover_novel_loci = true; }
+                if self.gtf.is_none() && !given("min_novel_locus_reads") {
+                    self.min_novel_locus_reads = 2;
+                }
+                if p == Preset::Pacbio {
+                    if !given("junction_correction_motif_gated") {
+                        self.junction_correction_motif_gated = true;
+                    }
+                    if !given("junction_correction_canonical_ratio") {
+                        self.junction_correction_canonical_ratio = 20.0;
+                    }
+                }
+            } else if !given("end_anchor") {
+                self.end_anchor = if p == Preset::LegacyPacbio { "read-anchored" } else { "ont-anchored" }.into();
+            }
+            return;
+        }
+        self.apply_platform(given);
+    }
+
+    /// Legacy R3 per-platform selector.
     pub fn apply_platform(&mut self, given: &dyn Fn(&str) -> bool) {
         let Some(p) = self.platform else { return };
         if !given("end_anchor") {
@@ -359,7 +411,10 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     }
 
     let mut out = crate::validation::create_loci_writer(&a.out)?;
-    let mut st = BufWriter::new(File::create(&a.stats)?);
+    let stats_path = a.resolved_stats_path();
+    let mut st = BufWriter::new(File::create(&stats_path)?);
+    let sp = crate::ui::spinner("Building locus graphs");
+    sp.set_message("scanning BAM alignments...");
     writeln!(st, "locus\tchrom\tstrand\tstart\tend\tn_annot\tn_annot_in_graph\tn_segments\tn_reads\tn_unassignable\tn_classes\tn_paths\tjunction_correction_tol\tjunction_correction_ratio\tn_junction_correction_mappings\tn_junction_corrected_reads_before_snap\tn_junction_corrected_junctions_before_snap\tn_junction_corrected_reads_accepted\tn_junction_corrected_junctions_accepted\tn_junction_geometry_reverted_reads\tn_junction_geometry_reverted_junctions\tn_mapq0_reads\tn_polya_right_reads\tn_polyt_left_reads")?;
     let mut genome_reader = match &a.genome {
         Some(g) => Some(noodles::fasta::io::indexed_reader::Builder::default().build_from_path(g).context("open genome")?),
@@ -521,6 +576,13 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     {
         let mut handle = |r: AlignedRead| -> anyhow::Result<()> {
             n_seen += 1;
+            if n_seen % 50_000 == 0 {
+                sp.set_message(format!(
+                    "{} reads · {} loci built",
+                    crate::ui::fmt_int(n_seen as u64),
+                    crate::ui::fmt_int(n_built as u64)
+                ));
+            }
             if r.polya_left { n_polya_left += 1; }
             if r.polya_right { n_polya_right += 1; }
             if r.polya_left || r.polya_right { n_polya_any += 1; }
@@ -623,12 +685,29 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
         }
     }
     flush_batch!();
+    let elapsed = t0.elapsed().as_secs_f64();
+    sp.finish_and_clear();
+    let novel_note = if n_novel_loci_built > 0 {
+        format!(" ({} unannotated)", crate::ui::fmt_int(n_novel_loci_built as u64))
+    } else {
+        String::new()
+    };
+    crate::ui::step_done(
+        "Built locus graphs",
+        &format!(
+            "{} loci{novel_note} from {} reads ({:.1}% assigned, {})",
+            crate::ui::fmt_int(n_built as u64),
+            crate::ui::fmt_int(n_seen as u64),
+            100.0 * n_assigned as f64 / n_seen.max(1) as f64,
+            crate::ui::fmt_secs(elapsed),
+        ),
+    );
     tracing::info!(
         "{} alignments assigned to loci ({:.1}%); built {} loci in {:.1}s (at most {} loci open at once)",
         n_assigned,
         100.0 * n_assigned as f64 / n_seen.max(1) as f64,
         n_built,
-        t0.elapsed().as_secs_f64(),
+        elapsed,
         peak_open
     );
     out.flush().context("flush locus JSONL")?;
@@ -658,7 +737,7 @@ mod correction_cli_tests {
     fn correction_numeric_contract_is_shared_by_build_and_assemble() {
         for command in ["build-loci","assemble"] {
             let mut argv=vec!["isobath",command,"--bam","reads.bam","--gtf","ann.gtf"];
-            if command=="assemble" {argv.extend(["--genome","ref.fa","--out-dir","out"]);} else {argv.extend(["--out","loci.jsonl","--stats","stats.tsv"]);}
+            if command=="assemble" {argv.extend(["--genome","ref.fa","--out-dir","out","--preset","ont"]);} else {argv.extend(["--out","loci.jsonl","--stats","stats.tsv"]);}
             for (flag,value,valid) in [("--junction-correction-tol","0",true),("--junction-correction-tol","10",true),
                 ("--junction-correction-tol","-1",false),("--junction-correction-ratio","5",true),
                 ("--junction-correction-ratio","NaN",false),("--junction-correction-ratio","inf",false),

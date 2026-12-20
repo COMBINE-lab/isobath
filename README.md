@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Joint catalog-free discovery and quantification of transcripts from long reads.
+Joint catalog-free discovery, adaptive boundary placement, and quantification of transcripts from long reads.
 
 Isobath treats transcript discovery and abundance estimation as one problem rather than two stages. A
 locus is a splice graph; a transcript is a path through it; the reads of the locus are a sparse
@@ -20,77 +20,88 @@ the largest exceeds 10^18 — so the support is found by column generation, usin
 that returns the exact maximizer of the likelihood gradient over every path of the graph without
 materializing them.
 
-## Building
-
-```sh
-cargo build --release        # binary at target/release/isobath
-cargo test --release
-```
-
-Rust 1.89 or later; the toolchain is pinned in `rust-toolchain.toml`.
-
 ## Documentation
 
 Full installation guides, usage recipes, modeling walkthroughs, and CLI/output references are available on the [isobath documentation website](https://combine-lab.github.io/isobath/) (source in [`docs/`](docs/)).
 
+## Building & Installation
+
+```sh
+# Build from source (Rust 1.89+; toolchain pinned in rust-toolchain.toml)
+cargo build --release        # binary at target/release/isobath
+cargo test --workspace --release
+
+# Or install directly via Cargo
+cargo install --git https://github.com/COMBINE-lab/isobath.git isobath
+```
+
+## Quick Start (<1 second smoke test)
+
+Verify your installation right away on the bundled 148 KB synthetic dataset in [`examples/mini/`](examples/mini/):
+
+```sh
+isobath assemble \
+  -b examples/mini/reads.bam \
+  -g examples/mini/annotation.gtf \
+  -r examples/mini/genome.fa \
+  -p pacbio \
+  -o /tmp/isobath_mini
+```
+
 ## Usage
 
-Isobath consumes an existing coordinate-sorted BAM and reference genome FASTA, so it can be compared
-against other methods on identical alignments.
+Isobath consumes an existing coordinate-sorted BAM and indexed reference genome FASTA (`.fai`), so it can be compared against other methods on identical alignments.
 
 ### Single-sample assembly (reference-guided or annotation-free)
 
-```sh
-# Reference-guided discovery, boundary placement, and quantification:
-isobath assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
-    --out-dir out --threads 16
+Choose `--preset` (`-p`) to match your sequencing platform: **`pacbio`** (HiFi / Kinnex / FLNC), **`ont`** (ONT cDNA), or **`ont-drna`** (ONT direct RNA; automatically sets `--library-orientation forward`).
 
-# Pure annotation-free (de novo) discovery (omit --gtf):
-isobath assemble --bam reads.bam --genome genome.fa \
-    --out-dir out_denovo --threads 16
+```sh
+# Reference-guided discovery, adaptive boundary placement, and quantification:
+isobath assemble -b reads.bam -g annotation.gtf -r genome.fa -p pacbio -o out/ -t 16
+
+# Oxford Nanopore direct RNA (stranded):
+isobath assemble -b reads.drna.bam -g annotation.gtf -r genome.fa -p ont-drna -o out_drna/ -t 16
+
+# Pure annotation-free (de novo) discovery (omit -g/--gtf):
+isobath assemble -b reads.bam -r genome.fa -p ont -o out_denovo/ -t 16
 
 # Sample-adaptive in-sample self-withholding prior (pure Rust, zero human training data):
-isobath assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
-    --novel-prior self --out-dir out_self --threads 16
+isobath assemble -b reads.bam -g annotation.gtf -r genome.fa -p ont --novel-prior self -o out_self/ -t 16
 ```
 
-`isobath assemble` automatically runs locus construction (`build-loci`) and path-space solving
-(`solve-loci`), calibrating read-end completeness and background noise from the input library
-without manual platform flags. Pass `--intervals true` to compute certified conditional 95%
-profile-likelihood intervals (`theta_lo`, `theta_hi`) for every reported transcript and ambiguity
-family.
+`isobath assemble` runs fast pre-flight input checks, constructs locus graphs, calibrates read-end completeness and background noise directly from the input library, and solves the path-space mixture atomically. Pass `--intervals` to compute certified conditional 95% profile-likelihood intervals (`theta_lo`, `theta_hi`) for every reported transcript and ambiguity family.
 
 ### Multi-sample / cross-platform cohort inference
 
 ```sh
-# Build per-sample loci once, then solve jointly across replicates or platforms:
-isobath build-loci --bam s1.bam --gtf annotation.gtf --genome genome.fa --out s1.loci.jsonl.gz
-isobath build-loci --bam s2.bam --gtf annotation.gtf --genome genome.fa --out s2.loci.jsonl.gz
-isobath solve-cohort --loci s1.loci.jsonl.gz,s2.loci.jsonl.gz --names s1,s2 --out cohort
+# Build per-sample loci once (using each sample's own platform preset):
+isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.jsonl.gz -t 16
+isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.jsonl.gz -t 16
+
+# Solve jointly across replicates or mixed platforms:
+isobath solve-cohort -l pb.loci.jsonl.gz,ont.loci.jsonl.gz -n pacbio,ont -o cohort/out -t 16
+# (Or pass a 2-column tab-separated sample sheet: isobath solve-cohort -s samples.tsv -o cohort/out)
 ```
 
 ### Standalone prior training
 
 ```sh
 # Train a reusable dataset- or species-specific structural prior via 20% in-sample withholding:
-isobath train-prior --bam reads.bam --gtf annotation.gtf --genome genome.fa \
-    --out custom_prior.json --threads 16
+isobath train-prior -b reads.bam -g annotation.gtf -r genome.fa -p ont -o custom_prior.json -t 16
 ```
 
 ### Outputs
 
-`assemble` / `solve-loci` writes transcript calls and abundances (`assembly.lambda64.g0.gtf`,
-`assembly.lambda64.g0.counts.tsv`, `assembly.abundance.tsv`), plus three nested call sets in
-increasing order of permissiveness: individually identified transcripts (`-id`), identified
-transcripts plus one representative per ambiguity family (`-rep`), and all family members (`-fam`).
-Per-transcript identification and interval detail is written to `assembly.identify.tsv` and
-`assembly.families.tsv`.
+`isobath assemble -o out/` writes clean, predictable filenames inside `out/`:
 
-## Validation commands
-
-`isobath check-pricing` compares the pricing dynamic program against exhaustive enumeration on real
-loci; `isobath check-certificate` checks the optimality bound the same way. Both are part of the test
-strategy, not the analysis pipeline.
+- `out/assembly.gtf` — primary reported transcript catalog (individually identified transcripts plus one representative per ambiguity family).
+- `out/assembly.identified.gtf` — strictly individually identified transcripts only.
+- `out/assembly.all_members.gtf` — identified transcripts plus all active members of every reported ambiguity family.
+- `out/assembly.counts.tsv` — representative-level estimated read counts and `theta` matching `assembly.gtf`.
+- `out/assembly.abundance.tsv` — member-level posterior read counts across all active transcripts and family members.
+- `out/assembly.identify.tsv` & `out/assembly.families.tsv` — full removal-LRT, ambiguity-family, and profile-interval diagnostics.
+- `out/assembly.manifest.json` — transactional provenance manifest with BLAKE3 output checksums and timing breakdown.
 
 ## Layout
 

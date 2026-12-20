@@ -3,27 +3,30 @@ title: Assembly modes and presets
 description: Choosing between reference-guided and annotation-free assembly, platform presets, and strand orientation.
 ---
 
-`isobath assemble` wraps locus construction (`build-loci`) and path-space solving (`solve-loci`) into one command. Every setting controlled by a preset can be overridden individually on the command line.
+`isobath assemble` wraps pre-flight validation, locus construction (`build-loci`), library calibration, and path-space solving (`solve-loci`) into one command. Every setting controlled by a preset can be overridden individually on the command line.
 
-## Platform presets (`--preset`)
+## Platform presets (`-p` / `--preset`)
 
-Two primary presets match the two major long-read alignment error profiles while still letting `isobath`'s Bayesian boundary model self-calibrate library completeness automatically from the reads:
+`--preset` is required on `isobath assemble` so every run starts from a verified, platform-appropriate configuration while still letting `isobath`'s Bayesian boundary model self-calibrate library completeness automatically from the reads:
 
 | Preset | Intended libraries | Key differences |
 |---|---|---|
-| `r4-pacbio` | PacBio HiFi, Kinnex, Iso-Seq FLNC | Tighter annotation junction snap (`--annot-snap-tol 2`), 50 bp overhang tolerance, motif-gated junction correction (`ratio 5` non-canonical / `20` canonical), witnessed-chain candidate pool (`observed-chain`) in guided mode. |
-| `r4-ont` | ONT R10.4.1 cDNA, ONT SQK-RNA004 direct RNA, legacy ONT cDNA | Wider annotation junction snap (`--annot-snap-tol 10`), 20 bp overhang tolerance, whole-junction correction (`ratio 5`), stronger over-cap column-generation penalty (`16x`). |
+| `pacbio` | PacBio HiFi, Kinnex, Iso-Seq FLNC | Tighter annotation junction snap (`--annot-snap-tol 2`), 50 bp overhang tolerance, motif-gated junction correction (`ratio 5` non-canonical / `20` canonical), witnessed-chain candidate pool (`observed-chain`) in guided mode. |
+| `ont` | ONT R10.4.1 cDNA, legacy ONT cDNA | Wider annotation junction snap (`--annot-snap-tol 10`), 20 bp overhang tolerance, whole-junction correction (`ratio 5`), stronger over-cap column-generation penalty (`16x`). |
+| `ont-drna` | ONT direct RNA (SQK-RNA004, SQK-RNA002) | Same as `ont`, plus automatically sets `--library-orientation forward` for stranded direct RNA alignments (`minimap2 -ax splice -uf`). |
 
-Both presets enable:
+All three presets enable:
 - **Adaptive Bayesian endpoint placement** (`--end-anchor bayes --bayes-target adaptive`), which measures each library's actual 5' and 3' completeness directly from single-isoform loci—so modern high-completeness ONT R10.4.1 / RNA004 libraries automatically receive high-completeness boundary placement without manual switches.
 - **Pairwise consecutive-junction phasing** (`--phase-junction-pairs true`) to prevent chimeric exon combinations.
 - **Streaming unannotated locus discovery** (`--discover-novel-loci true`) to assemble intergenic and unannotated multi-exon genes.
 - **Sequence-aware metadata** (`--seq-meta true`) for splice-site dinucleotide motifs and downstream genomic A-tract (internal priming) features.
 - **Embedded structural prior** (`embedded-r4` in guided mode, `embedded-denovo` in annotation-free mode).
 
+*(For script backward compatibility, `r4-pacbio`, `r4-ont`, and `drna` are accepted as aliases for `pacbio`, `ont`, and `ont-drna`.)*
+
 ## Reference-guided vs. annotation-free (*de novo*) mode
 
-Supply `--gtf annotation.gtf` for reference-guided discovery, or omit `--gtf` for pure annotation-free (*de novo*) discovery.
+Supply `-g annotation.gtf` (`--gtf`) for reference-guided discovery, or omit `-g` for pure annotation-free (*de novo*) discovery.
 
 When `--gtf` is omitted, `isobath` keeps the exact same path-space generative likelihood and automatically activates four reference-free adaptations:
 
@@ -36,10 +39,10 @@ When `--gtf` is omitted, `isobath` keeps the exact same path-space generative li
 
 Spliced reads inherit transcript strand from minimap2's `ts` tag (and poly(A) tail orientation when present). For reads lacking both `ts` and unambiguous poly(A) evidence (such as unspliced mono-exon reads):
 
-- `unstranded` (default): leaves strand unknown and assigns the read only when a single locus overlaps. Appropriate for unstranded cDNA protocols.
-- `forward`: takes the read's alignment orientation as transcript strand. Recommended for oriented protocols such as **ONT direct RNA** (aligned with `minimap2 -ax splice -uf`) and oriented PacBio FLNC libraries.
+- `unstranded` (default for `pacbio` and `ont`): leaves strand unknown and assigns the read only when a single locus overlaps. Appropriate for unstranded cDNA protocols.
+- `forward` (default for `ont-drna`): takes the read's alignment orientation as transcript strand. Recommended for oriented protocols such as **ONT direct RNA** (aligned with `minimap2 -ax splice -uf`) and oriented PacBio FLNC libraries.
 
 ## Candidate pool modes (`--candidates`)
 
-- `observed-chain` (default for guided `r4-pacbio` and `solve-cohort`): seeds each locus with annotated transcripts, observed read splice chains extended along terminal exons, and bounded phased bridges stitching overlapping chains that share at least two consecutive junctions. Matches heuristic assemblers in speed (~40 s on whole human libraries, 16 threads).
-- `auto` (default for `r4-ont` and annotation-free *de novo*): enumerates all pairwise-phased source-to-sink paths up to `--path-cap` (20,000) and invokes exact phased dynamic-programming column generation above the cap.
+- `observed-chain` (default for guided `pacbio` and `solve-cohort`): seeds each locus with annotated transcripts, observed read splice chains extended along terminal exons, and bounded phased bridges stitching overlapping chains that share at least two consecutive junctions. Matches heuristic assemblers in speed (~40 s on whole human libraries, 16 threads).
+- `auto` (default for `ont`, `ont-drna`, and annotation-free *de novo*): enumerates all pairwise-phased source-to-sink paths up to `--path-cap` (20,000) and invokes exact phased dynamic-programming column generation above the cap.
