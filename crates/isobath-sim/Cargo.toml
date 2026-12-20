@@ -1,0 +1,25 @@
+[package]
+name = "isobath-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+isobath-graph = { path = "../isobath-graph" }
+isobath-reads = { path = "../isobath-reads" }
+isobath-likelihood = { path = "../isobath-likelihood" }
+isobath-solve = { path = "../isobath-solve" }
+isobath-eval = { path = "../isobath-eval" }
+rand.workspace = true
+rand_distr.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

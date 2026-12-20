@@ -1,0 +1,375 @@
+//! Multi-file publication: staged data first, completion manifest last.
+//! Consumers must require the manifest; a collection of output files alone is not a completed run.
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+static NEXT_RUN: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() }
+fn append(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string(); name.push(suffix); PathBuf::from(name)
+}
+fn absolute_output(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().context("output must name a file or prefix")?;
+    ensure!(!name.is_empty(), "output must name a file or prefix");
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("create output parent {}",parent.display()))?;
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Fingerprint { pub(crate) path: PathBuf, pub(crate) bytes: u64, pub(crate) sha256: String, modified_unix_ns: u128 }
+
+fn modified(meta: &fs::Metadata) -> u128 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_nanos())
+}
+
+pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint> {
+    let mut file = File::open(path).with_context(|| format!("open for SHA256 {}",path.display()))?;
+    let before = file.metadata()?;
+    ensure!(before.is_file(), "input/output must be a regular file: {}",path.display());
+    let mut hasher = Sha256::new(); let mut buffer = vec![0_u8;1024*1024];
+    loop { let n=file.read(&mut buffer)?; if n==0 { break; } hasher.update(&buffer[..n]); }
+    let after = file.metadata()?;
+    ensure!(before.len()==after.len() && modified(&before)==modified(&after), "file changed while hashing: {}",path.display());
+    Ok(Fingerprint { path:path.to_path_buf(),bytes:after.len(),sha256:format!("{:x}",hasher.finalize()),modified_unix_ns:modified(&after) })
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut file=File::create(path)?;
+    serde_json::to_writer_pretty(&mut file,value)?; file.write_all(b"\n")?; file.sync_all()?; Ok(())
+}
+
+fn leaf_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    ensure!(!path.is_symlink(), "staged output cannot be a symlink: {}",path.display());
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? { leaf_files(&entry?.path(),files)?; }
+    } else { ensure!(path.is_file(),"missing staged output {}",path.display()); files.push(path.to_path_buf()); }
+    Ok(())
+}
+
+pub struct Transaction {
+    primary: PathBuf,
+    manifest: PathBuf,
+    lock: PathBuf,
+    stage: PathBuf,
+    mappings: Vec<(PathBuf,PathBuf)>,
+    prefix: bool,
+    force: bool,
+    started: u128,
+    context: Value,
+    inputs: Vec<Fingerprint>,
+    input_hash_seconds: f64,
+    keep_stage: bool,
+    journal: crate::recovery::Journal,
+    _guard: crate::recovery::Guard,
+}
+
+impl Transaction {
+    /// For prefixes, every file generated below the staged prefix is published with the same
+    /// suffix; for explicit files, use stage_file for every output. Only this prefix is locked.
+    pub fn new(primary: &Path, prefix: bool, force: bool, context: Value) -> Result<Self> {
+        let primary=absolute_output(primary)?;
+        let manifest=append(&primary,".manifest.json");
+        let guard=crate::recovery::guard(&manifest)?;
+        ensure!(force || !manifest.exists(), "completed run already exists: {}; use --force to replace it",manifest.display());
+        let run_id=format!("{}-{}-{}",std::process::id(),now_ms(),NEXT_RUN.fetch_add(1,std::sync::atomic::Ordering::Relaxed));
+        let stage=primary.parent().unwrap().join(format!(".isobath-stage-{run_id}"));
+        let lock=append(&manifest,".lock");
+        let record=crate::recovery::LockRecord{version:2,run_id,primary:primary.clone(),manifest:manifest.clone(),stage:stage.clone(),prefix,owner:crate::recovery::Owner::current()?,outputs:Vec::new()};
+        let journal=crate::recovery::Journal::new(record.clone())?;
+        let mut lock_file=OpenOptions::new().write(true).create_new(true).open(&lock)
+            .with_context(|| format!("acquire output lock {}; inspect an interrupted run with isobath recover --manifest {}",lock.display(),manifest.display()))?;
+        serde_json::to_writer_pretty(&mut lock_file,&record)?;lock_file.write_all(b"\n")?;lock_file.sync_all()?;
+        if let Err(error)=fs::create_dir(&stage) { let _=fs::remove_file(&lock); return Err(error.into()); }
+        let mut tx=Self { primary,manifest,lock,stage,mappings:Vec::new(),prefix,force,started:now_ms(),context,inputs:Vec::new(),input_hash_seconds:0.0,keep_stage:false,journal,_guard:guard };
+        tx.journal.save()?;crate::recovery::sync_parent(&tx.lock)?;
+        if prefix { tx.mappings.push((tx.stage.join("result"),tx.primary.clone())); }
+        Ok(tx)
+    }
+
+    pub fn stage_prefix(&self) -> PathBuf { self.stage.join("result") }
+
+    pub fn stage_file(&mut self, final_path: &Path) -> Result<PathBuf> {
+        ensure!(!self.prefix,"cannot add explicit output to prefix transaction");
+        let target=absolute_output(final_path)?;
+        ensure!(target!=self.manifest && target!=self.lock,"output collides with reserved manifest/lock path: {}",target.display());
+        ensure!(!target.is_dir(),"file output is an existing directory: {}",target.display());
+        ensure!(self.mappings.iter().all(|(_,p)|p!=&target),"output paths must be distinct: {}",target.display());
+        ensure!(self.force || !target.exists(),"output already exists: {}; use --force to replace it",target.display());
+        let staged=self.stage.join(format!("file{}",self.mappings.len()));
+        self.mappings.push((staged.clone(),target.clone()));
+        self.journal.lock.outputs.push((staged.clone(),target));
+        crate::recovery::write_atomic(&self.lock,&self.journal.lock)?;self.journal.save()?;Ok(staged)
+    }
+
+    pub fn record_inputs(&mut self, paths: &[PathBuf]) -> Result<()> {
+        use rayon::prelude::*;
+        let start=Instant::now();
+        let paths:Vec<PathBuf>=paths.iter().map(|p|fs::canonicalize(p).with_context(||format!("input {}",p.display())))
+            .collect::<Result<_>>()?;
+        for path in &paths {
+            ensure!(*path!=self.primary && *path!=self.manifest && self.mappings.iter().all(|(_,p)| p!=path),
+                "input and output paths overlap: {}",path.display());
+        }
+        let fps: Vec<Fingerprint> = if paths.len() > 1 {
+            paths.par_iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+        } else {
+            paths.iter().map(|p| fingerprint(p)).collect::<Result<_>>()?
+        };
+        self.inputs.extend(fps);
+        self.input_hash_seconds=start.elapsed().as_secs_f64();
+        tracing::info!(seconds=self.input_hash_seconds,bytes=self.inputs.iter().map(|f|f.bytes).sum::<u64>(),
+            "full input SHA256 pass completed before computation");
+        Ok(())
+    }
+
+    fn output_mappings(&self) -> Result<Vec<(PathBuf,PathBuf)>> {
+        if !self.prefix { return Ok(self.mappings.clone()); }
+        let mut files=Vec::new();
+        for entry in fs::read_dir(&self.stage)? {
+            let entry=entry?; let name=entry.file_name(); let name=name.to_str().context("non-UTF8 staged output name")?;
+            if name=="journal.json" {continue}
+            ensure!(name.starts_with("result."),"unexpected staged output {name}");
+            files.push((entry.path(),append(&self.primary,&name["result".len()..])));
+        }
+        files.sort_by(|a,b|a.1.cmp(&b.1)); Ok(files)
+    }
+
+    pub fn execute(mut self, run: impl FnOnce()->Result<Value>) -> Result<()> {
+        let start=Instant::now();
+        let result=run().and_then(|summary| self.commit(summary,start.elapsed().as_secs_f64()));
+        if let Err(error)=&result {
+            let failure=append(&self.primary,&format!(".failed.{}.json",self.started));
+            let _=write_json(&failure,&json!({"status":"failed","error":format!("{error:#}"),"started_unix_ms":self.started,
+                "context":self.context,"staging_preserved":self.keep_stage,"staging_path":if self.keep_stage { Some(&self.stage) } else { None }}));
+        }
+        result
+    }
+
+    fn commit(&mut self, summary: Value, computation_seconds: f64) -> Result<()> {
+        let publication=Instant::now();
+        let verification=Instant::now();
+        {
+            use rayon::prelude::*;
+            let check_one = |input: &Fingerprint| -> Result<()> {
+                let meta=fs::metadata(&input.path)?;
+                ensure!(meta.len()==input.bytes && modified(&meta)==input.modified_unix_ns,
+                    "input changed during computation: {}",input.path.display());
+                // Metadata can be unchanged by a same-size write, including on filesystems with
+                // coarse timestamp updates. A completed run must pass a fresh content check.
+                let current=fingerprint(&input.path)?;
+                ensure!(current.bytes==input.bytes && current.sha256==input.sha256,
+                    "input SHA256 changed during computation: {}",input.path.display());
+                Ok(())
+            };
+            if self.inputs.len() > 1 {
+                self.inputs.par_iter().try_for_each(check_one)?;
+            } else {
+                self.inputs.iter().try_for_each(check_one)?;
+            }
+        }
+        let input_verification_seconds=verification.elapsed().as_secs_f64();
+        let input_verification_bytes=self.inputs.iter().map(|f|f.bytes).sum::<u64>();
+        tracing::info!(seconds=input_verification_seconds,bytes=input_verification_bytes,
+            "fresh full input SHA256 pass matched before publication");
+        let mappings=self.output_mappings()?;
+        ensure!(!mappings.is_empty(),"successful run produced no outputs");
+        let mut obsolete=Vec::<PathBuf>::new();
+        if self.force && self.prefix && self.manifest.is_file() {
+            if let Ok(old)=serde_json::from_reader::<_,Value>(File::open(&self.manifest)?) {
+                if let Some(outputs)=old.get("outputs").and_then(Value::as_array) {
+                    let parent=self.primary.parent().unwrap();
+                    let stem=format!("{}.",self.primary.file_name().unwrap().to_string_lossy());
+                    for value in outputs {
+                        let Some(path)=value.get("path").and_then(Value::as_str) else { continue };
+                        let Ok(relative)=Path::new(path).strip_prefix(parent) else { continue };
+                        let Some(std::path::Component::Normal(first))=relative.components().next() else { continue };
+                        if !first.to_string_lossy().starts_with(&stem) { continue; }
+                        let root=parent.join(first);
+                        if root==self.manifest || root==self.lock || mappings.iter().any(|(_,p)|p==&root) || obsolete.contains(&root) { continue; }
+                        ensure!(self.inputs.iter().all(|i|!i.path.starts_with(&root)),"retired output is also an input: {}",root.display());
+                        if root.exists() || root.is_symlink() { obsolete.push(root); }
+                    }
+                }
+            }
+        }
+        let mut outputs=Vec::new();
+        for (source,target) in &mappings {
+            ensure!(self.force || !target.exists(),"output already exists: {}; use --force to replace it",target.display());
+            let mut files=Vec::new(); leaf_files(source,&mut files)?; files.sort();
+            for file in files {
+                File::open(&file)?.sync_all()?;
+                let mut hash=fingerprint(&file)?;
+                hash.path=if source.is_dir() { target.join(file.strip_prefix(source)?) } else { target.clone() };
+                ensure!(self.inputs.iter().all(|i|i.path!=hash.path),"output would overwrite an input: {}",hash.path.display());
+                outputs.push(hash);
+            }
+        }
+        let binary_start=Instant::now();
+        let mut binary=fingerprint(Path::new("/proc/self/exe"))?;
+        binary.path=std::env::current_exe()?;
+        let binary_hash_seconds=binary_start.elapsed().as_secs_f64();
+        let new_manifest=self.stage.join("completion.json");
+        let mut completion=json!({"manifest_version":1,"status":"complete","transaction_run_id":self.journal.lock.run_id,"started_unix_ms":self.started,"completed_unix_ms":now_ms(),
+            "isobath_version":env!("CARGO_PKG_VERSION"),"binary":binary,"context":self.context,"inputs":self.inputs,"outputs":outputs,"summary":summary,
+            "provenance_policy":"full_input_sha256_before_computation_and_fresh_full_sha256_before_publication; full_output_sha256_before_publication",
+            "input_verification":{"status":"matched","bytes":input_verification_bytes},
+            "timing_seconds":{"input_hash":self.input_hash_seconds,"input_verification":input_verification_seconds,"computation":computation_seconds,"binary_hash":binary_hash_seconds,"publication_preparation":publication.elapsed().as_secs_f64()}});
+        write_json(&new_manifest,&completion)?;
+        self.journal.prepare(&mappings,&obsolete,&completion)?;
+        self.keep_stage=true;
+        let publication_result=(|| -> Result<()> {
+            // The manifest is entry zero. Hide the old marker before replacing data.
+            for i in 0..self.journal.entries.len() {
+                let entry=self.journal.entries[i].clone();
+                ensure!(crate::recovery::artifact(&entry.target)?==entry.old,"output changed before publication: {}",entry.target.display());
+                if entry.old.is_some() {
+                    self.journal.boundary(&format!("before_backup_{i}"))?;
+                    ensure!(crate::recovery::artifact(&entry.target)?==entry.old,"old output changed before backup");
+                    crate::recovery::rename_durable(&entry.target,&entry.backup)?;
+                    self.journal.boundary(&format!("backed_up_{i}"))?;
+                }
+                if i>0 {if let Some(source)=&entry.staged {
+                    self.journal.boundary(&format!("before_publish_{i}"))?;
+                    ensure!(crate::recovery::artifact(source)?==entry.new,"staged output changed before publication");
+                    crate::recovery::rename_durable(source,&entry.target)?;
+                    self.journal.boundary(&format!("published_{i}"))?;
+                }}
+            }
+            completion["completed_unix_ms"]=json!(now_ms());
+            completion["timing_seconds"]["publication"]=json!(publication.elapsed().as_secs_f64());
+            write_json(&new_manifest,&completion)?;
+            self.journal.refresh_completion(&completion)?;
+            crate::recovery::rename_durable(&new_manifest,&self.manifest)?;
+            self.journal.boundary("new_manifest_published")?;
+            Ok(())
+        })();
+        if let Err(error)=publication_result {
+            match crate::recovery::rollback(&mut self.journal) {
+                Ok("already_complete")=>anyhow::bail!("{error:#}; new completed outputs remain valid; recovery journal preserved in {}",self.stage.display()),
+                Ok(_)=>self.keep_stage=false,
+                Err(recovery_error)=>anyhow::bail!("{error:#}; rollback requires inspection: {recovery_error:#}; recovery files preserved in {}",self.stage.display()),
+            }
+            return Err(error);
+        }
+        self.keep_stage=false;
+        tracing::info!(manifest=%self.manifest.display(),seconds=publication.elapsed().as_secs_f64(),"outputs published with completion manifest");
+        Ok(())
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if !self.keep_stage {
+            if let Err(error)=crate::recovery::cleanup_stage(&self.journal,&self.mappings) {
+                tracing::warn!(stage=%self.stage.display(),error=%format!("{error:#}"),"staging cleanup preserved unexpected content; inspect with isobath recover");
+                return;
+            }
+            // The stable OS guard is still held until this object is dropped.
+            let _=fs::remove_file(&self.lock);let _=crate::recovery::sync_parent(&self.lock);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new()->Self {
+            let p=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cache/revision_r1/transaction_tests")
+                .join(format!("{}-{}",std::process::id(),NEXT_RUN.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+            fs::create_dir_all(&p).unwrap(); Self(fs::canonicalize(p).unwrap())
+        }
+    }
+    impl Drop for Fixture { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn computation_failure_cleans_stage_and_keeps_prior_complete_run() {
+        let f=Fixture::new(); let output=f.0.join("result");
+        let mut tx=Transaction::new(&output,false,false,json!({"argv":["test"]})).unwrap();
+        let stage=tx.stage_file(&output).unwrap();
+        tx.execute(||{fs::write(&stage,b"old")?;Ok(json!({"n":1}))}).unwrap();
+        let original=fs::read(append(&output,".manifest.json")).unwrap();
+        assert!(Transaction::new(&output,false,false,json!({})).is_err());
+        let mut tx=Transaction::new(&output,false,true,json!({})).unwrap(); let stage=tx.stage_file(&output).unwrap();
+        let staging_dir=tx.stage.clone();
+        assert!(tx.execute(||{fs::write(&stage,b"new")?;anyhow::bail!("injected compute failure")}).is_err());
+        assert_eq!(fs::read(&output).unwrap(),b"old");
+        assert_eq!(fs::read(append(&output,".manifest.json")).unwrap(),original);
+        assert!(!staging_dir.exists()); assert!(!append(&output,".manifest.json.lock").exists());
+    }
+
+    #[test]
+    fn partial_publication_error_rolls_back_data_and_manifest() {
+        let f=Fixture::new();let output=f.0.join("result");
+        let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();let stage=tx.stage_file(&output).unwrap();
+        tx.execute(||{fs::write(&stage,b"old")?;Ok(json!({}))}).unwrap();
+        let old_manifest=fs::read(append(&output,".manifest.json")).unwrap();
+        let mut tx=Transaction::new(&output,false,true,json!({})).unwrap();
+        let stage=tx.stage_file(&output).unwrap();let second_parent=f.0.join("secondary");
+        let second=tx.stage_file(&second_parent.join("stats")).unwrap();
+        assert!(tx.execute(||{
+            fs::write(&stage,b"new")?;fs::write(&second,b"stats")?;
+            fs::remove_dir(&second_parent)?;fs::write(&second_parent,b"not a directory")?;
+            Ok(json!({}))
+        }).is_err());
+        assert_eq!(fs::read(&output).unwrap(),b"old");
+        assert_eq!(fs::read(append(&output,".manifest.json")).unwrap(),old_manifest);
+    }
+
+    #[test]
+    fn input_mutation_and_concurrent_prefix_ownership_are_rejected() {
+        let f=Fixture::new();let output=f.0.join("result");let input=f.0.join("input");fs::write(&input,b"abc").unwrap();
+        let mut tx=Transaction::new(&output,true,false,json!({})).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        assert!(Transaction::new(&output,true,true,json!({})).is_err());
+        let stage=append(&tx.stage_prefix(),".gtf");
+        assert!(tx.execute(||{fs::write(&stage,b"output")?;fs::write(&input,b"changed input")?;Ok(json!({}))}).is_err());
+        assert!(!append(&output,".gtf").exists()); assert!(!append(&output,".manifest.json").exists());
+    }
+
+    #[test]
+    fn same_size_input_mutation_with_preserved_mtime_keeps_prior_run() {
+        let f=Fixture::new();let output=f.0.join("result");let input=f.0.join("input");
+        fs::write(&input,b"abc").unwrap();
+        let original_meta=fs::metadata(&input).unwrap();
+        let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        tx.execute(||{fs::write(&stage,b"old")?;Ok(json!({}))}).unwrap();
+        let old_manifest=fs::read(append(&output,".manifest.json")).unwrap();
+        let manifest:Value=serde_json::from_slice(&old_manifest).unwrap();
+        assert_eq!(manifest["input_verification"],json!({"status":"matched","bytes":3}));
+        assert!(manifest["timing_seconds"]["input_verification"].as_f64().unwrap()>=0.0);
+
+        let mut tx=Transaction::new(&output,false,true,json!({})).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        let staging_dir=tx.stage.clone();
+        let error=tx.execute(||{
+            fs::write(&stage,b"new")?;fs::write(&input,b"xyz")?;
+            File::options().write(true).open(&input)?.set_times(
+                fs::FileTimes::new().set_modified(original_meta.modified()?))?;
+            let current=fs::metadata(&input)?;
+            assert_eq!(current.len(),original_meta.len());
+            assert_eq!(modified(&current),modified(&original_meta));
+            Ok(json!({}))
+        }).unwrap_err();
+        assert!(error.to_string().contains("input SHA256 changed"),"{error:#}");
+        assert_eq!(fs::read(&output).unwrap(),b"old");
+        assert_eq!(fs::read(append(&output,".manifest.json")).unwrap(),old_manifest);
+        assert!(!staging_dir.exists());assert!(!append(&output,".manifest.json.lock").exists());
+    }
+
+    #[test]
+    fn full_sha256_and_input_output_alias_guard() {
+        let f=Fixture::new();let input=f.0.join("input");fs::write(&input,b"abc").unwrap();
+        assert_eq!(fingerprint(&input).unwrap().sha256,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let mut tx=Transaction::new(&input,false,true,json!({})).unwrap();
+        tx.stage_file(&input).unwrap(); assert!(tx.record_inputs(&[input]).is_err());
+    }
+}

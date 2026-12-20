@@ -1,0 +1,31 @@
+[package]
+name = "isobath"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "isobath"
+path = "src/main.rs"
+
+[dependencies]
+isobath-graph = { path = "../isobath-graph" }
+isobath-reads = { path = "../isobath-reads" }
+isobath-likelihood = { path = "../isobath-likelihood" }
+isobath-solve = { path = "../isobath-solve" }
+isobath-sim = { path = "../isobath-sim" }
+isobath-locus = { path = "../isobath-locus" }
+isobath-eval = { path = "../isobath-eval" }
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rayon.workspace = true
+noodles.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+flate2.workspace = true
+sha2 = "0.10"

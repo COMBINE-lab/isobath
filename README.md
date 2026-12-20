@@ -1,8 +1,8 @@
-# Marlin
+# Isobath
 
 Joint catalog-free discovery and quantification of transcripts from long reads.
 
-Marlin treats transcript discovery and abundance estimation as one problem rather than two stages. A
+Isobath treats transcript discovery and abundance estimation as one problem rather than two stages. A
 locus is a splice graph; a transcript is a path through it; the reads of the locus are a sparse
 mixture over those paths, in which each read is a *truncated* observation of the transcript it came
 from, under an explicit model of where truncation occurs and which transcript ends are admissible.
@@ -17,7 +17,7 @@ materializing them.
 ## Building
 
 ```sh
-cargo build --release        # binary at target/release/marlin
+cargo build --release        # binary at target/release/isobath
 cargo test --release
 ```
 
@@ -25,26 +25,26 @@ Rust 1.89 or later; the toolchain is pinned in `rust-toolchain.toml`.
 
 ## Usage
 
-Marlin consumes an existing coordinate-sorted BAM and reference genome FASTA, so it can be compared
+Isobath consumes an existing coordinate-sorted BAM and reference genome FASTA, so it can be compared
 against other methods on identical alignments.
 
 ### Single-sample assembly (reference-guided or annotation-free)
 
 ```sh
 # Reference-guided discovery, boundary placement, and quantification:
-marlin assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+isobath assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
     --out-dir out --threads 16
 
 # Pure annotation-free (de novo) discovery (omit --gtf):
-marlin assemble --bam reads.bam --genome genome.fa \
+isobath assemble --bam reads.bam --genome genome.fa \
     --out-dir out_denovo --threads 16
 
 # Sample-adaptive in-sample self-withholding prior (pure Rust, zero human training data):
-marlin assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+isobath assemble --bam reads.bam --gtf annotation.gtf --genome genome.fa \
     --novel-prior self --out-dir out_self --threads 16
 ```
 
-`marlin assemble` automatically runs locus construction (`build-loci`) and path-space solving
+`isobath assemble` automatically runs locus construction (`build-loci`) and path-space solving
 (`solve-loci`), calibrating read-end completeness and background noise from the input library
 without manual platform flags. Pass `--intervals true` to compute certified conditional 95%
 profile-likelihood intervals (`theta_lo`, `theta_hi`) for every reported transcript and ambiguity
@@ -54,16 +54,16 @@ family.
 
 ```sh
 # Build per-sample loci once, then solve jointly across replicates or platforms:
-marlin build-loci --bam s1.bam --gtf annotation.gtf --genome genome.fa --out s1.loci.jsonl.gz
-marlin build-loci --bam s2.bam --gtf annotation.gtf --genome genome.fa --out s2.loci.jsonl.gz
-marlin solve-cohort --loci s1.loci.jsonl.gz,s2.loci.jsonl.gz --names s1,s2 --out cohort
+isobath build-loci --bam s1.bam --gtf annotation.gtf --genome genome.fa --out s1.loci.jsonl.gz
+isobath build-loci --bam s2.bam --gtf annotation.gtf --genome genome.fa --out s2.loci.jsonl.gz
+isobath solve-cohort --loci s1.loci.jsonl.gz,s2.loci.jsonl.gz --names s1,s2 --out cohort
 ```
 
 ### Standalone prior training
 
 ```sh
 # Train a reusable dataset- or species-specific structural prior via 20% in-sample withholding:
-marlin train-prior --bam reads.bam --gtf annotation.gtf --genome genome.fa \
+isobath train-prior --bam reads.bam --gtf annotation.gtf --genome genome.fa \
     --out custom_prior.json --threads 16
 ```
 
@@ -78,22 +78,22 @@ Per-transcript identification and interval detail is written to `assembly.identi
 
 ## Validation commands
 
-`marlin check-pricing` compares the pricing dynamic program against exhaustive enumeration on real
-loci; `marlin check-certificate` checks the optimality bound the same way. Both are part of the test
+`isobath check-pricing` compares the pricing dynamic program against exhaustive enumeration on real
+loci; `isobath check-certificate` checks the optimality bound the same way. Both are part of the test
 strategy, not the analysis pipeline.
 
 ## Layout
 
 | crate | contents |
 |---|---|
-| `marlin-graph` | splice graphs, paths, path counting and enumeration |
-| `marlin-reads` | BAM and GTF input, alignment features, read classes |
-| `marlin-likelihood` | the truncation likelihood and the class-by-path matrix |
-| `marlin-locus` | locus construction: segments, admissible ends, read assignment |
-| `marlin-solve` | EM, support selection, pricing, column generation, identification |
-| `marlin-sim` | synthetic loci and read simulation, for tests |
-| `marlin-eval` | matching and scoring against a truth annotation |
-| `marlin` | the command-line binary |
+| `isobath-graph` | splice graphs, paths, path counting and enumeration |
+| `isobath-reads` | BAM and GTF input, alignment features, read classes |
+| `isobath-likelihood` | the truncation likelihood and the class-by-path matrix |
+| `isobath-locus` | locus construction: segments, admissible ends, read assignment |
+| `isobath-solve` | EM, support selection, pricing, column generation, identification |
+| `isobath-sim` | synthetic loci and read simulation, for tests |
+| `isobath-eval` | matching and scoring against a truth annotation |
+| `isobath` | the command-line binary |
 
 Dependency choices are recorded in `docs/crate_manifest.md`, with the policy behind them in
 `docs/crate_policy.md`.

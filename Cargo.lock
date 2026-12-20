@@ -435,6 +435,146 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "isobath"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "isobath-eval",
+ "isobath-graph",
+ "isobath-likelihood",
+ "isobath-locus",
+ "isobath-reads",
+ "isobath-sim",
+ "isobath-solve",
+ "noodles",
+ "rand",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "isobath-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "isobath-graph",
+ "isobath-likelihood",
+ "isobath-reads",
+ "isobath-solve",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-graph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "petgraph",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-likelihood"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "isobath-graph",
+ "isobath-reads",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "sprs",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-locus"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "isobath-graph",
+ "isobath-reads",
+ "proptest",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-reads"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "flate2",
+ "isobath-graph",
+ "noodles",
+ "proptest",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "isobath-eval",
+ "isobath-graph",
+ "isobath-likelihood",
+ "isobath-reads",
+ "isobath-solve",
+ "proptest",
+ "rand",
+ "rand_distr",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "isobath-solve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "isobath-graph",
+ "isobath-likelihood",
+ "isobath-reads",
+ "ndarray",
+ "proptest",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sprs",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -526,146 +666,6 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
-
-[[package]]
-name = "marlin"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "flate2",
- "marlin-eval",
- "marlin-graph",
- "marlin-likelihood",
- "marlin-locus",
- "marlin-reads",
- "marlin-sim",
- "marlin-solve",
- "noodles",
- "rand",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "sha2",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "marlin-eval"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "marlin-graph",
- "marlin-likelihood",
- "marlin-reads",
- "marlin-solve",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "marlin-graph"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "petgraph",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "marlin-likelihood"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "marlin-graph",
- "marlin-reads",
- "proptest",
- "rustc-hash",
- "serde",
- "sprs",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "marlin-locus"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "marlin-graph",
- "marlin-reads",
- "proptest",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "marlin-reads"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bstr",
- "flate2",
- "marlin-graph",
- "noodles",
- "proptest",
- "rustc-hash",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "marlin-sim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "marlin-eval",
- "marlin-graph",
- "marlin-likelihood",
- "marlin-reads",
- "marlin-solve",
- "proptest",
- "rand",
- "rand_distr",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "marlin-solve"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "marlin-graph",
- "marlin-likelihood",
- "marlin-reads",
- "ndarray",
- "proptest",
- "rayon",
- "rustc-hash",
- "serde",
- "serde_json",
- "sprs",
- "thiserror",
- "tracing",
-]
 
 [[package]]
 name = "matrixmultiply"

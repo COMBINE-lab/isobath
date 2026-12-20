@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/marlin-graph",
-    "crates/marlin-reads",
-    "crates/marlin-likelihood",
-    "crates/marlin-solve",
-    "crates/marlin-sim",
-    "crates/marlin-locus",
-    "crates/marlin-eval",
-    "crates/marlin",
+    "crates/isobath-graph",
+    "crates/isobath-reads",
+    "crates/isobath-likelihood",
+    "crates/isobath-solve",
+    "crates/isobath-sim",
+    "crates/isobath-locus",
+    "crates/isobath-eval",
+    "crates/isobath",
 ]
 
 [workspace.package]
