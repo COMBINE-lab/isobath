@@ -1,4 +1,10 @@
-# Isobath
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/isobath-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/isobath-horizontal.svg">
+    <img alt="isobath" src="assets/isobath-horizontal.svg" width="380">
+  </picture>
+</p>
 
 Joint catalog-free discovery and quantification of transcripts from long reads.
 
