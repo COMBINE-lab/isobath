@@ -1,0 +1,44 @@
+---
+title: Installation
+description: Build and install isobath from source with Cargo.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+`isobath` is written in Rust (Rust 1.89 or later; the repository pins the toolchain in `rust-toolchain.toml`) and compiles to a single standalone binary with zero external runtime dependencies.
+
+<Tabs syncKey="install">
+	<TabItem label="From source (GitHub)">
+		Clone the repository and build the optimized release binary:
+
+		```sh
+		git clone https://github.com/COMBINE-lab/isobath.git
+		cd isobath
+		cargo build --release
+		```
+
+		The compiled binary is written to `target/release/isobath`. You can verify the build and run the workspace test suite with:
+
+		```sh
+		./target/release/isobath info
+		cargo test --workspace --release
+		```
+	</TabItem>
+	<TabItem label="cargo install (from git)">
+		Install directly into `~/.cargo/bin` without cloning manually:
+
+		```sh
+		cargo install --git https://github.com/COMBINE-lab/isobath.git isobath
+		```
+	</TabItem>
+</Tabs>
+
+## Required inputs
+
+`isobath` operates on coordinate-sorted genome alignments so you can pair it with any spliced long-read aligner (such as `minimap2`) and compare tools on identical alignments:
+
+- **Aligned reads (`--bam`)**: coordinate-sorted BAM file (with a `.bai` index alongside it).
+- **Reference genome (`--genome`)**: reference FASTA file with a `.fai` index (`samtools faidx genome.fa`).
+- **Reference annotation (`--gtf`, optional)**: GTF annotation for reference-guided assembly. Omit `--gtf` to run pure annotation-free (*de novo*) discovery.
+
+Next, see the [usage examples](/isobath/getting-started/usage-examples/).

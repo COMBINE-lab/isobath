@@ -29,6 +29,10 @@ cargo test --release
 
 Rust 1.89 or later; the toolchain is pinned in `rust-toolchain.toml`.
 
+## Documentation
+
+Full installation guides, usage recipes, modeling walkthroughs, and CLI/output references are available on the [isobath documentation website](https://combine-lab.github.io/isobath/) (source in [`docs/`](docs/)).
+
 ## Usage
 
 Isobath consumes an existing coordinate-sorted BAM and reference genome FASTA, so it can be compared
@@ -101,8 +105,8 @@ strategy, not the analysis pipeline.
 | `isobath-eval` | matching and scoring against a truth annotation |
 | `isobath` | the command-line binary |
 
-Dependency choices are recorded in `docs/crate_manifest.md`, with the policy behind them in
-`docs/crate_policy.md`.
+Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the policy behind them in
+`dev-notes/crate_policy.md`.
 
 ## Related repositories
 

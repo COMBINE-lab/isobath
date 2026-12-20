@@ -1,0 +1,17 @@
+/* isobath accent: maritime cobalt & ink navy matching the isobath emblem. */
+:root {
+	--sl-color-accent-low: #0f2038;
+	--sl-color-accent: #3b82f6;
+	--sl-color-accent-high: #bfdbfe;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #dbeafe;
+	--sl-color-accent: #1a4b8c;
+	--sl-color-accent-high: #0f2d54;
+}
+
+/* Keep flags such as `--novel-prior` in table cells on one line. */
+.sl-markdown-content td code {
+	white-space: nowrap;
+}

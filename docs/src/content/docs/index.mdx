@@ -1,0 +1,60 @@
+---
+title: isobath
+description: Unifying long-read isoform discovery, quantification, and cohort inference in a splice-graph path mixture.
+template: splash
+hero:
+  tagline: Joint long-read transcript discovery, adaptive boundary placement, quantification, and multi-sample cohort inference in one splice-graph path mixture.
+  image:
+    file: ../../assets/isobath-logo.svg
+    alt: isobath logo
+  actions:
+    - text: Get started
+      link: /isobath/getting-started/installation/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/COMBINE-lab/isobath
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+`isobath` is a [Rust](https://www.rust-lang.org/) tool for long-read RNA-seq isoform discovery and quantification across PacBio HiFi/Kinnex, Oxford Nanopore cDNA, and Oxford Nanopore direct RNA libraries. Rather than fixing candidate transcripts heuristically before running EM, `isobath` fits a single sparse generative mixture directly over the combinatorial path space of each locus splice graph.
+
+<CardGrid>
+	<Card title="Direct path-space mixture" icon="random">
+		Discovery and quantification share one truncation- and jitter-aware read-level likelihood,
+		using exact phased dynamic-programming pricing to introduce novel isoforms on demand. See
+		[Path-space model and boundaries](/isobath/guides/model-and-boundaries/).
+	</Card>
+	<Card title="Self-calibrating boundaries" icon="setting">
+		Measures each library's 5' and 3' completeness directly from single-isoform loci and weighs
+		reference anchors against read-supported peaks via exact Bayesian posterior odds. See
+		[Assembly modes and presets](/isobath/guides/assembly-modes/).
+	</Card>
+	<Card title="Annotation-free & self-adaptive" icon="puzzle">
+		Run reference-guided or pure <em>de novo</em> (zero GTF), transfer zero-shot across species,
+		or train a sample-native structural prior in seconds with <code>--novel-prior self</code>.
+		See [Structural priors and self-training](/isobath/guides/structural-priors/).
+	</Card>
+	<Card title="Heterogeneous cohorts" icon="list-format">
+		Pool structural and boundary evidence across replicates or mixed PacBio/ONT cohorts while
+		keeping every sample's abundance simplex and error model independent. See
+		[Multi-sample cohorts](/isobath/guides/cohorts/).
+	</Card>
+</CardGrid>
+
+`isobath` is open-source software under the BSD-3-Clause license. Check the [GitHub repository](https://github.com/COMBINE-lab/isobath) for the latest source and releases.
+
+<CardGrid>
+	<LinkCard
+		title="Installation"
+		description="Build from source with Cargo and verify your environment."
+		href="/isobath/getting-started/installation/"
+	/>
+	<LinkCard
+		title="Usage examples"
+		description="Reference-guided, annotation-free, cohort, and self-trained workflows."
+		href="/isobath/getting-started/usage-examples/"
+	/>
+</CardGrid>
