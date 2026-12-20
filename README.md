@@ -110,5 +110,5 @@ Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the polic
 
 ## Related repositories
 
-- [`marlin-paper`](https://github.com/COMBINE-lab/marlin-paper) — the manuscript
-- [`marlin-paper-scripts`](https://github.com/COMBINE-lab/marlin-paper-scripts) — everything needed to reproduce its results
+- [`isobath-paper`](https://github.com/COMBINE-lab/isobath-paper) — the manuscript
+- [`isobath-paper-scripts`](https://github.com/COMBINE-lab/isobath-paper-scripts) — scripts and evaluation code to reproduce its results
