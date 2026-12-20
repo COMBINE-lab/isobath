@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/isobath-horizontal-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/isobath-horizontal.svg">
-    <img alt="isobath" src="assets/isobath-horizontal.svg" width="380">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/COMBINE-lab/isobath/main/assets/isobath-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/COMBINE-lab/isobath/main/assets/isobath-horizontal.svg">
+    <img alt="isobath" src="https://raw.githubusercontent.com/COMBINE-lab/isobath/main/assets/isobath-horizontal.svg" width="380">
   </picture>
 </p>
 
