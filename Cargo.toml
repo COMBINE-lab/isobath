@@ -9,10 +9,11 @@ members = [
     "crates/isobath-locus",
     "crates/isobath-eval",
     "crates/isobath",
+    "crates/isobath-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version = "1.89"
@@ -20,8 +21,18 @@ description = "Joint long-read transcript discovery, adaptive boundary placement
 homepage = "https://combine-lab.github.io/isobath/"
 repository = "https://github.com/COMBINE-lab/isobath"
 readme = "README.md"
+keywords = ["bioinformatics", "rna-seq", "long-reads", "transcriptome", "isoforms"]
+categories = ["science::bioinformatics"]
 
 [workspace.dependencies]
+isobath-graph = { path = "crates/isobath-graph", version = "0.1.1" }
+isobath-reads = { path = "crates/isobath-reads", version = "0.1.1" }
+isobath-likelihood = { path = "crates/isobath-likelihood", version = "0.1.1" }
+isobath-locus = { path = "crates/isobath-locus", version = "0.1.1" }
+isobath-solve = { path = "crates/isobath-solve", version = "0.1.1" }
+isobath-eval = { path = "crates/isobath-eval", version = "0.1.1" }
+isobath-sim = { path = "crates/isobath-sim", version = "0.1.1" }
+isobath = { path = "crates/isobath", version = "0.1.1" }
 noodles = { version = "0.116", features = ["bam", "sam", "gtf", "gff", "bgzf", "core", "csi", "fasta"] }
 bstr = "1"
 paraseq = "0.5"

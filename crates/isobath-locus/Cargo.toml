@@ -1,13 +1,19 @@
 [package]
 name = "isobath-locus"
+description = "Streaming per-locus splice-graph construction, junction reconciliation, and read assignment for isobath"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
-isobath-graph = { path = "../isobath-graph" }
-isobath-reads = { path = "../isobath-reads" }
+isobath-graph.workspace = true
+isobath-reads.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 rustc-hash.workspace = true

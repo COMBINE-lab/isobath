@@ -1,14 +1,20 @@
 [package]
 name = "isobath-solve"
+description = "Exact phased DP column generation, concave EM/Newton mixture fitting, and identification for isobath"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
-isobath-graph = { path = "../isobath-graph" }
-isobath-reads = { path = "../isobath-reads" }
-isobath-likelihood = { path = "../isobath-likelihood" }
+isobath-graph.workspace = true
+isobath-reads.workspace = true
+isobath-likelihood.workspace = true
 sprs.workspace = true
 ndarray.workspace = true
 serde_json.workspace = true

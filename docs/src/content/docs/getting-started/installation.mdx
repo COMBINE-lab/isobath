@@ -8,6 +8,41 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 `isobath` is written in Rust (Rust 1.89 or later) and compiles to a single standalone binary with zero external runtime dependencies.
 
 <Tabs syncKey="install">
+	<TabItem label="Bioconda (recommended)">
+		Install directly from Bioconda (available for `linux-64`, `linux-aarch64`, `osx-64`, and `osx-arm64`):
+
+		```sh
+		conda install -c bioconda isobath
+		# or with mamba / pixi:
+		mamba install -c bioconda isobath
+		```
+
+		Verify the installation with the built-in self-test:
+
+		```sh
+		isobath --version
+		isobath doctor
+		```
+	</TabItem>
+	<TabItem label="Pre-built binaries">
+		Download a pre-built static Linux (`x86_64` or `aarch64`) or macOS Apple Silicon (`aarch64`) tarball from the [GitHub Releases](https://github.com/COMBINE-lab/isobath/releases) page, unpack it, and verify:
+
+		```sh
+		tar xJf isobath-cli-x86_64-unknown-linux-musl.tar.xz
+		./isobath-cli-x86_64-unknown-linux-musl/isobath --version
+		./isobath-cli-x86_64-unknown-linux-musl/isobath doctor
+		```
+	</TabItem>
+	<TabItem label="Cargo (crates.io)">
+		Install the CLI directly from [crates.io](https://crates.io/crates/isobath-cli) (requires Rust 1.89+):
+
+		```sh
+		cargo install isobath-cli
+		isobath doctor
+		```
+
+		*(To embed `isobath` as a Rust library without the CLI or global allocator, run `cargo add isobath`.)*
+	</TabItem>
 	<TabItem label="From source (GitHub)">
 		Clone the repository and build the optimized release binary:
 
@@ -31,13 +66,6 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 		  -r examples/mini/genome.fa \
 		  -p pacbio \
 		  -o /tmp/isobath_mini
-		```
-	</TabItem>
-	<TabItem label="cargo install (from git)">
-		Install directly into `~/.cargo/bin` without cloning manually:
-
-		```sh
-		cargo install --git https://github.com/COMBINE-lab/isobath.git isobath
 		```
 	</TabItem>
 </Tabs>

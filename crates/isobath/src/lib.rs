@@ -1,28 +1,49 @@
+//! Joint long-read transcript discovery, adaptive boundary placement, and abundance estimation
+//! in a splice-graph path mixture.
+//!
+//! This crate is the reusable library facade for `isobath`. It re-exports the core modeling
+//! crates ([`graph`], [`reads`], [`likelihood`], [`locus`], [`solve`], [`eval`], [`sim`])
+//! alongside the high-level locus construction, calibration, structural prior, single-sample
+//! assembly, and multi-sample cohort pipelines.
+//!
+//! For the standalone `isobath` executable (with `mimalloc`), install `isobath-cli`:
+//! `cargo install isobath-cli`.
+
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+pub use isobath_eval as eval;
+pub use isobath_graph as graph;
+pub use isobath_likelihood as likelihood;
+pub use isobath_locus as locus;
+pub use isobath_reads as reads;
+pub use isobath_sim as sim;
+pub use isobath_solve as solve;
 
-mod assemble;
-mod build_loci;
-mod calibration;
-mod check_certificate;
-mod check_pricing;
-mod check_truth;
-mod diagnostics;
-mod doctor;
-mod gate2;
-mod gbdt_train;
-mod novel_prior;
-mod preflight;
-mod recovery;
-mod solve_cohort;
-mod solve_loci;
-mod train_prior;
-mod transaction;
-mod ui;
-mod validation;
+pub mod assemble;
+pub mod build_loci;
+pub mod calibration;
+pub mod doctor;
+pub mod gbdt_train;
+pub mod novel_prior;
+pub mod preflight;
+pub mod recovery;
+pub mod solve_cohort;
+pub mod solve_loci;
+pub mod train_prior;
+pub mod transaction;
+pub mod ui;
+pub mod validation;
+
+#[doc(hidden)]
+pub mod check_certificate;
+#[doc(hidden)]
+pub mod check_pricing;
+#[doc(hidden)]
+pub mod check_truth;
+#[doc(hidden)]
+pub mod diagnostics;
+#[doc(hidden)]
+pub mod gate2;
 
 #[derive(Parser)]
 #[command(
@@ -33,35 +54,35 @@ mod validation;
     styles = ui::clap_styles(),
     propagate_version = true,
 )]
-struct Cli {
+pub struct Cli {
     /// Total thread budget shared across graph work, solving, and BAM decompression
     /// (defaults to RAYON_NUM_THREADS, or min(available CPUs, 16); 1 is strictly serial).
     #[arg(short = 't', long, global = true, value_parser = parse_threads, help_heading = "Global options")]
-    threads: Option<usize>,
+    pub threads: Option<usize>,
 
     /// Replace an existing completed output directory/prefix atomically after the new run succeeds.
     #[arg(short = 'f', long, global = true, default_value_t = false, help_heading = "Global options")]
-    force: bool,
+    pub force: bool,
 
     /// Suppress progress bars and summary output on stderr (errors are still printed).
     #[arg(short = 'q', long, global = true, default_value_t = false, help_heading = "Global options")]
-    quiet: bool,
+    pub quiet: bool,
 
     /// Disable ANSI color output (also honors the NO_COLOR environment variable).
     #[arg(long, global = true, default_value_t = false, help_heading = "Global options")]
-    no_color: bool,
+    pub no_color: bool,
 
     /// Compute full BLAKE3 content checksums of all input files before and after computation
     /// (default checks file size and modification time for zero startup overhead).
     #[arg(long, global = true, default_value_t = false, help_heading = "Global options")]
-    checksum_inputs: bool,
+    pub checksum_inputs: bool,
 
     /// Diagnostic log verbosity (debug includes per-locus start/completion and timing).
     #[arg(long, global = true, default_value = "warn", value_parser = ["error", "warn", "info", "debug", "trace"], help_heading = "Global options")]
-    log_level: String,
+    pub log_level: String,
 
     #[command(subcommand)]
-    cmd: Cmd,
+    pub cmd: Cmd,
 }
 
 fn parse_threads(value: &str) -> Result<usize, String> {
@@ -79,7 +100,7 @@ fn default_threads() -> usize {
 
 /// The Rayon pool includes the coordinator. Parallel BGZF additionally needs
 /// one input thread and `bgzf` inflater threads. Their allocations sum to total.
-fn thread_allocation(total: usize, build: bool) -> (usize, usize) {
+pub fn thread_allocation(total: usize, build: bool) -> (usize, usize) {
     if build && total >= 4 {
         let bgzf = total / 4;
         (total - bgzf - 1, bgzf)
@@ -89,7 +110,7 @@ fn thread_allocation(total: usize, build: bool) -> (usize, usize) {
 }
 
 #[derive(Subcommand)]
-enum Cmd {
+pub enum Cmd {
     /// Assemble and quantify transcripts from a BAM file (recommended entry point).
     Assemble(assemble::Args),
     /// Joint multi-sample and cross-platform cohort transcript discovery and quantification.
@@ -121,14 +142,13 @@ enum Cmd {
     CheckCertificate(check_certificate::Args),
 }
 
-fn main() {
-    if let Err(err) = run() {
-        ui::print_error(&err);
-        std::process::exit(1);
-    }
+/// Run the `isobath` CLI using process arguments and the default system allocator label.
+pub fn run_cli() -> anyhow::Result<()> {
+    run_cli_with_allocator("system")
 }
 
-fn run() -> anyhow::Result<()> {
+/// Run the `isobath` CLI using process arguments, reporting `allocator` in `isobath doctor`.
+pub fn run_cli_with_allocator(allocator: &str) -> anyhow::Result<()> {
     // Parse into ArgMatches first so preset resolution can tell an explicitly given option
     // (ValueSource::CommandLine) from a clap default — explicit flags always override presets.
     let matches = Cli::command().get_matches();
@@ -213,7 +233,7 @@ fn run() -> anyhow::Result<()> {
 
     match cli.cmd {
         Cmd::Assemble(a) => assemble::run(a, cli.force, cli.checksum_inputs, total_threads, context)?,
-        Cmd::Doctor => doctor::run(cli.quiet, total_threads, context)?,
+        Cmd::Doctor => doctor::run(cli.quiet, total_threads, context, allocator)?,
         Cmd::Recover(_) | Cmd::Info => unreachable!(),
         Cmd::Gate2(a) => gate2::run(a)?,
         Cmd::BuildLoci(mut a) => {

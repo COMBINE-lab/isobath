@@ -1,13 +1,19 @@
 [package]
 name = "isobath-likelihood"
+description = "Truncation geometry, endpoint-jitter channel, and class-by-path likelihood matrices for isobath"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
-isobath-graph = { path = "../isobath-graph" }
-isobath-reads = { path = "../isobath-reads" }
+isobath-graph.workspace = true
+isobath-reads.workspace = true
 sprs.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

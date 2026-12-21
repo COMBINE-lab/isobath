@@ -2,6 +2,11 @@
 
 All notable changes to `isobath` are documented in this file.
 
+## 0.1.1 (2026-12-21)
+
+- **Split library and CLI crates for crates.io**: `isobath` is now a pure Rust library crate (re-exporting the core `isobath-*` subcrates and high-level assembly/cohort/calibration/prior APIs without a global allocator), while `isobath-cli` provides the `isobath` binary with `mimalloc` (`cargo install isobath-cli`).
+- Published the full workspace crate suite (`isobath-graph`, `isobath-reads`, `isobath-likelihood`, `isobath-locus`, `isobath-solve`, `isobath-eval`, `isobath-sim`, `isobath`, `isobath-cli`) to crates.io.
+
 ## 0.1.0 (2026-12-20)
 
 Initial public release of `isobath` — joint catalog-free long-read transcript discovery, adaptive boundary placement, and abundance estimation in a splice-graph path mixture.

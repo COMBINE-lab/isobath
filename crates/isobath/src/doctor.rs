@@ -408,18 +408,12 @@ fn verify_assembly(
     Ok((matched, expected_chains.len()))
 }
 
-fn allocator_name() -> &'static str {
-    #[cfg(feature = "mimalloc")]
-    {
-        "mimalloc"
-    }
-    #[cfg(not(feature = "mimalloc"))]
-    {
-        "system"
-    }
-}
-
-pub fn run(quiet: bool, total_threads: usize, invocation: serde_json::Value) -> Result<()> {
+pub fn run(
+    quiet: bool,
+    total_threads: usize,
+    invocation: serde_json::Value,
+    allocator: &str,
+) -> Result<()> {
     let t0 = Instant::now();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -436,7 +430,7 @@ pub fn run(quiet: bool, total_threads: usize, invocation: serde_json::Value) -> 
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH,
             std::env::consts::OS,
-            allocator_name()
+            allocator
         );
     }
 

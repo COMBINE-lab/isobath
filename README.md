@@ -27,16 +27,21 @@ Full installation guides, usage recipes, modeling walkthroughs, and CLI/output r
 ## Building & Installation
 
 ```sh
-# Build from source (Rust 1.89+)
+# Install from Bioconda (Linux x86_64/ARM64, macOS x86_64/ARM64)
+conda install -c bioconda isobath
+
+# Or install the CLI from crates.io (Rust 1.89+)
+cargo install isobath-cli
+
+# Or build from source
 cargo build --release        # binary at target/release/isobath
 cargo test --workspace --release
-
-# Or install directly via Cargo
-cargo install --git https://github.com/COMBINE-lab/isobath.git isobath
 
 # Run the built-in end-to-end self-test
 isobath doctor
 ```
+
+Pre-built static Linux (`x86_64`, `aarch64`) and Apple Silicon (`aarch64`) binaries are also attached to every [GitHub Release](https://github.com/COMBINE-lab/isobath/releases). To embed `isobath` as a Rust library without the CLI or global allocator, add `isobath` (`cargo add isobath`).
 
 ## Quick Start (<1 second smoke test)
 

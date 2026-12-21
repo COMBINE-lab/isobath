@@ -1,9 +1,15 @@
 [package]
 name = "isobath-graph"
+description = "Splice graphs, path counting, and enumeration for isobath"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
 petgraph.workspace = true

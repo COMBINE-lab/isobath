@@ -1,0 +1,26 @@
+[package]
+name = "isobath-cli"
+description = "Command-line interface to isobath (joint long-read transcript discovery, boundary placement, and quantification)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics", "command-line-utilities"]
+readme = "../../README.md"
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
+[[bin]]
+name = "isobath"
+path = "src/main.rs"
+# `cargo doc` would collide with the `isobath` library crate's docs if enabled.
+doc = false
+
+[dependencies]
+isobath.workspace = true
+mimalloc = { workspace = true, optional = true }

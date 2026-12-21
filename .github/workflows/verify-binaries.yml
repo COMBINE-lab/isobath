@@ -33,9 +33,9 @@ jobs:
           path: dist
       - name: Unpack
         run: |
-          tar xJf dist/isobath-${{ matrix.target }}.tar.xz
-          ls -lh isobath-${{ matrix.target }}
-          echo "$PWD/isobath-${{ matrix.target }}" >> "$GITHUB_PATH"
+          tar xJf dist/isobath-cli-${{ matrix.target }}.tar.xz
+          ls -lh isobath-cli-${{ matrix.target }}
+          echo "$PWD/isobath-cli-${{ matrix.target }}" >> "$GITHUB_PATH"
       - name: Linux binary is statically linked
         if: runner.os == 'Linux'
         run: |

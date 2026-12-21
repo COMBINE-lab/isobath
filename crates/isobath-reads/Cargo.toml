@@ -1,15 +1,21 @@
 [package]
 name = "isobath-reads"
+description = "Long-read BAM/GTF ingestion, strand/poly(A) extraction, and read-class collapsing for isobath"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [dependencies]
 noodles.workspace = true
 bstr.workspace = true
 flate2.workspace = true
-isobath-graph = { path = "../isobath-graph" }
+isobath-graph.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
