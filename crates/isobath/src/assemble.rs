@@ -225,9 +225,14 @@ impl Args {
         if let Some(jobs) = self.locus_jobs {
             solve.extend(["--locus-jobs".into(), jobs.to_string().into()]);
         }
+        let default_over_cap = match p {
+            Preset::LegacyOnt => 16.0,
+            Preset::Ont | Preset::OntDrna => 4.0,
+            Preset::Pacbio | Preset::LegacyPacbio => 1.0,
+        };
         solve.extend([
             "--cell-jitter-alpha".into(), self.cell_jitter_alpha.unwrap_or(0.4).to_string().into(),
-            "--over-cap-lambda-scale".into(), (if p.is_ont() { 16.0 } else { 1.0 }).to_string().into(),
+            "--over-cap-lambda-scale".into(), default_over_cap.to_string().into(),
             "--annotated-delta-scale".into(), "0.5".into(),
             "--annotated-unique-read".into(), "true".into(),
             "--refine-ends".into(), self.refine_ends.unwrap_or(false).to_string().into(),
@@ -532,7 +537,7 @@ mod tests {
                 assert_eq!(build.junction_correction_tol, 10);
                 assert!(!build.junction_correction_motif_gated);
                 assert_eq!(solve.candidates, "auto");
-                assert_eq!(solve.over_cap_lambda_scale, 16.0);
+                assert_eq!(solve.over_cap_lambda_scale, 4.0);
             }
         }
     }

@@ -822,10 +822,13 @@ fn solve_one_cohort_locus(
         seed
     };
 
-    // Enforce pairwise phasing on unannotated candidate paths if requested.
+    // Enforce pairwise phasing and prune unwitnessed terminal-segment grafts on `auto` pools.
     let annotated_set: FxHashSet<&Path> = cl.annotated_paths.iter().map(|(_, p)| p).collect();
     if let Some(ref allowed) = phased_allowed {
         paths.retain(|p| annotated_set.contains(p) || graph.is_path_phased(p, allowed));
+    }
+    if !observed {
+        crate::solve_loci::filter_terminal_grafts(&graph, &pooled_classes, &cl.annotated_paths, &mut paths);
     }
     if paths.is_empty() {
         return Vec::new();

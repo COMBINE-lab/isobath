@@ -426,7 +426,7 @@ impl Args {
             }
             Platform::Ont => {
                 if !given("end_anchor") { self.end_anchor = "ont-anchored".into(); }
-                if !given("over_cap_lambda_scale") { self.over_cap_lambda_scale = 16.0; }
+                if !given("over_cap_lambda_scale") { self.over_cap_lambda_scale = 4.0; }
                 if !given("k_ont") { self.k_ont = 5; }
                 if !given("eps_ont") { self.eps_ont = 0.10; }
                 // R3 phase-6a: the catalog tier is ON for ONT (closes ~45-51% of the annotated
@@ -1370,7 +1370,104 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
     let owned: Vec<Path> = cand_paths.iter().map(|p| (*p).clone()).collect();
     let lik = layer_matrix(lp.measure, em, &l.classes, &owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q),channel);
     let cfg = IdentifyConfig { delta: bic * lp.delta_mult, ebic_gamma: lp.ebic_gamma, link_min_reads: lp.link_min_reads, min_unique: lp.min_unique, intervals: lp.intervals, interval_delta: lp.interval_delta, min_share: lp.min_share, novel_min_theta: lp.novel_min_theta, annotated_delta_scale: lp.annotated_delta_scale, annotated_unique_read: lp.annotated_unique_read, ..IdentifyConfig::default() };
-    let mut id = identify(&lik, &infos, &cfg);
+    // v0.2: In guided loci (n_ann > 0), a short combinatorial unannotated candidate with zero
+    // unique reads can absorb 5'-truncated reads during the full fit, fail its novel-prior bar
+    // (tier == TIER_NONE), yet stay in the support and silence annotated transcripts to lrt == 0.
+    // Drop rejected zero-unique unannotated ghosts and run one clean refit on the remaining set.
+    let has_ann_and_novel = n_ann > 0 && cand_paths.len() > n_ann;
+    let pass1_cfg = if has_ann_and_novel && cfg.intervals {
+        IdentifyConfig { intervals: false, ..cfg }
+    } else {
+        cfg
+    };
+    let mut id = identify(&lik, &infos, &pass1_cfg);
+    let mut dropped_ghost = vec![false; cand_paths.len()];
+    if has_ann_and_novel {
+        let has_ann_compat = (0..n_ann).any(|k| !infos[k].excluded && id.n_compatible[k] > 0.0);
+        if has_ann_compat {
+            let mut any_dropped = false;
+            for k in n_ann..cand_paths.len() {
+                if !infos[k].excluded
+                    && id.n_compatible[k] > 0.0
+                    && id.tier[k] == TIER_NONE
+                    && id.n_unique[k] < cfg.min_unique
+                {
+                    dropped_ghost[k] = true;
+                    any_dropped = true;
+                }
+            }
+            if any_dropped {
+                let mut kept: Vec<usize> = Vec::with_capacity(cand_paths.len());
+                let mut old_to_new: Vec<Option<usize>> = vec![None; cand_paths.len()];
+                for k in 0..cand_paths.len() {
+                    if !dropped_ghost[k] {
+                        old_to_new[k] = Some(kept.len());
+                        kept.push(k);
+                    }
+                }
+                let kept_owned: Vec<Path> = kept.iter().map(|&k| owned[k].clone()).collect();
+                let kept_infos: Vec<CandInfo> = kept.iter().map(|&k| {
+                    let mut ci = infos[k].clone();
+                    ci.containers = ci.containers.iter().filter_map(|&g| old_to_new[g]).collect();
+                    ci
+                }).collect();
+                let kept_lik = layer_matrix(lp.measure, em, &l.classes, &kept_owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q), channel);
+                let id2 = identify(&kept_lik, &kept_infos, &cfg);
+                let np = cand_paths.len();
+                id.fit_converged = id2.fit_converged;
+                id.fit_optimality_gap = id2.fit_optimality_gap;
+                id.nuisance_nonconverged = id2.nuisance_nonconverged;
+                id.nuisance_max_gap = id2.nuisance_max_gap;
+                id.theta = vec![0.0; np];
+                id.theta_reported = vec![0.0; np];
+                id.assigned_reads = vec![0.0; np];
+                id.assigned_reads_reported = vec![0.0; np];
+                id.background_assigned_reads = id2.background_assigned_reads;
+                id.unreported_assigned_reads = id2.unreported_assigned_reads;
+                id.unexplained_reads = id2.unexplained_reads;
+                id.eps = id2.eps;
+                id.lrt = vec![f64::NAN; np];
+                id.tier = vec![TIER_NONE; np];
+                id.family = vec![None; np];
+                id.n_unique = vec![0.0; np];
+                id.loglik = id2.loglik;
+                id.delta = id2.delta;
+                id.by_share = vec![false; np];
+                id.theta_lo = vec![f64::NAN; np];
+                id.theta_hi = vec![f64::NAN; np];
+                id.interval_delta = id2.interval_delta;
+                id.interval_status = vec!["not_computed".into(); np];
+                id.interval_nonconverged_fits = vec![0; np];
+                id.interval_max_optimality_gap = vec![f64::NAN; np];
+                for (new_k, &old_k) in kept.iter().enumerate() {
+                    id.theta[old_k] = id2.theta[new_k];
+                    id.theta_reported[old_k] = id2.theta_reported[new_k];
+                    id.assigned_reads[old_k] = id2.assigned_reads[new_k];
+                    id.assigned_reads_reported[old_k] = id2.assigned_reads_reported[new_k];
+                    id.lrt[old_k] = id2.lrt[new_k];
+                    id.tier[old_k] = id2.tier[new_k];
+                    id.family[old_k] = id2.family[new_k];
+                    id.n_unique[old_k] = id2.n_unique[new_k];
+                    id.n_compatible[old_k] = id2.n_compatible[new_k];
+                    id.by_share[old_k] = id2.by_share[new_k];
+                    id.theta_lo[old_k] = id2.theta_lo[new_k];
+                    id.theta_hi[old_k] = id2.theta_hi[new_k];
+                    id.interval_status[old_k] = id2.interval_status[new_k].clone();
+                    id.interval_nonconverged_fits[old_k] = id2.interval_nonconverged_fits[new_k];
+                    id.interval_max_optimality_gap[old_k] = id2.interval_max_optimality_gap[new_k];
+                }
+                id.families = id2.families.into_iter().map(|mut f| {
+                    f.members = f.members.into_iter().map(|m| kept[m]).collect();
+                    f.representative = kept[f.representative];
+                    f
+                }).collect();
+            } else if cfg.intervals && !pass1_cfg.intervals {
+                id = identify(&lik, &infos, &cfg);
+            }
+        } else if cfg.intervals && !pass1_cfg.intervals {
+            id = identify(&lik, &infos, &cfg);
+        }
+    }
     // R4.2: BIC-penalized same-intron-chain end-profile rescue for singleton annotated loci.
     // On a singleton locus (support = {p}, empty null = pure GraphWalkBackground q), an annotated
     // transcript whose biological 5'/3' ends are shifted (APA or annotation jitter) can lose to q
@@ -1378,7 +1475,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
     // TES in last exon) strictly preserves the intron chain and charges 0.5*ln(N) per shifted end.
     if n_total > 0.0 {
         let active_cands: Vec<usize> = (0..cand_paths.len())
-            .filter(|&i| !infos[i].excluded && id.n_compatible[i] > 0.0)
+            .filter(|&i| !infos[i].excluded && !dropped_ghost[i] && id.n_compatible[i] > 0.0)
             .collect();
         if active_cands.len() == 1 {
             let k = active_cands[0];
@@ -1433,7 +1530,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
         }
     }
     let fit_status=if n_total==0.0 {"no_reads"}
-        else if !infos.iter().enumerate().any(|(i,c)|!c.excluded && id.n_compatible[i]>0.0) {
+        else if !infos.iter().enumerate().any(|(i,c)|!c.excluded && !dropped_ghost[i] && id.n_compatible[i]>0.0) {
             if id.loglik.is_finite(){"no_signal_candidate"}else{"infeasible_background_only"}
         }
         else if !id.loglik.is_finite() {"infeasible"}
@@ -2680,6 +2777,116 @@ fn bounded_locus_map<T: Send>(order: &[usize], jobs: usize, compute: impl Fn(usi
     }).collect()
 }
 
+/// v0.2: Prune redundant and unwitnessed terminal-segment grafts from enumerated or priced
+/// multi-exon candidate pools before mixture fitting and discrete selection.
+///
+/// Drops an unannotated multi-exon path `p` when either:
+/// 1. `p` shares an annotated multi-exon intron chain and explains zero read classes beyond the
+///    annotated transcript(s) of that intron chain (pure trimmed/grafted decoy), or
+/// 2. `p` starts or ends with an `Adjacent` terminal segment that is not touched by any compatible
+///    read class of `p` (unwitnessed terminal-exon graft).
+///
+/// Annotated transcripts and mono-exon paths are always retained.
+pub(crate) fn filter_terminal_grafts(
+    graph: &SpliceGraph,
+    classes: &[isobath_reads::ReadClass],
+    annotated_paths: &[(String, Path)],
+    paths: &mut Vec<Path>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    use isobath_graph::{EdgeKind, SegId};
+    let jxn_sig = |segs: &[SegId]| -> Vec<(SegId, SegId)> {
+        segs.windows(2)
+            .filter(|w| matches!(graph.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })))
+            .map(|w| (w[0], w[1]))
+            .collect()
+    };
+
+    // Index read classes by their first segment for O(|p|) exact compatibility scans (DAG property).
+    let mut classes_by_first: FxHashMap<SegId, Vec<usize>> = FxHashMap::default();
+    for (ci, c) in classes.iter().enumerate() {
+        if let Some(&s0) = c.chain.first() {
+            classes_by_first.entry(s0).or_default().push(ci);
+        }
+    }
+
+    let mut annotated_set: FxHashSet<&Path> = FxHashSet::default();
+    let mut ann_covered_by_ic: FxHashMap<Vec<(SegId, SegId)>, FxHashSet<usize>> = FxHashMap::default();
+    for (_, ap) in annotated_paths {
+        annotated_set.insert(ap);
+        let sig = jxn_sig(&ap.0);
+        if sig.is_empty() {
+            continue;
+        }
+        let cov = ann_covered_by_ic.entry(sig).or_default();
+        for (i, &seg) in ap.0.iter().enumerate() {
+            if let Some(cis) = classes_by_first.get(&seg) {
+                for &ci in cis {
+                    let ch = &classes[ci].chain;
+                    if ap.0.len() - i >= ch.len() && &ap.0[i..i + ch.len()] == ch.as_slice() {
+                        cov.insert(ci);
+                    }
+                }
+            }
+        }
+    }
+
+    paths.retain(|p| {
+        if annotated_set.contains(p) || p.0.len() < 2 {
+            return true;
+        }
+        let sig = jxn_sig(&p.0);
+        if sig.is_empty() {
+            return true;
+        }
+        let ann_cov = ann_covered_by_ic.get(&sig);
+        let first_adj = matches!(graph.edge_kind(p.0[0], p.0[1]), Some(EdgeKind::Adjacent));
+        let last_adj = matches!(
+            graph.edge_kind(p.0[p.0.len() - 2], p.0[p.0.len() - 1]),
+            Some(EdgeKind::Adjacent)
+        );
+        let mut touches_first = false;
+        let mut touches_last = false;
+        let mut adds_overhang = false;
+        for (i, &seg) in p.0.iter().enumerate() {
+            if let Some(cis) = classes_by_first.get(&seg) {
+                for &ci in cis {
+                    let ch = &classes[ci].chain;
+                    if p.0.len() - i >= ch.len() && &p.0[i..i + ch.len()] == ch.as_slice() {
+                        if i == 0 {
+                            touches_first = true;
+                        }
+                        if i + ch.len() == p.0.len() {
+                            touches_last = true;
+                        }
+                        if let Some(cov) = ann_cov {
+                            if !cov.contains(&ci) {
+                                adds_overhang = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ann_cov.is_some() && !adds_overhang {
+            return false;
+        }
+        if (first_adj && !touches_first) || (last_adj && !touches_last) {
+            return false;
+        }
+        true
+    });
+}
+
+/// True iff the locus actually exceeded `--path-cap` and ran column generation (not an
+/// `--candidates observed` / `observed-chain` diagnostic pool row).
+#[inline]
+fn is_over_cap_colgen(colgen_row: Option<&ColgenRow>) -> bool {
+    colgen_row.is_some_and(|r| r.termination != "observed_pool")
+}
+
 /// R4 `--candidates observed-chain`: extend witnessed multi-exon read chains along `Adjacent`
 /// edges only to admitted graph sources/sinks, recovering witnessed isoforms whose reads did not
 /// simultaneously hit both locus-level endpoints without introducing unwitnessed intron chains.
@@ -3201,7 +3408,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             if l.classes.is_empty() {
                 return (calls, layers, (l.spec.id.clone(), l.n_paths, false), None, objs, Vec::new());
             }
-            let paths: Vec<Path> = match enumerated {
+            let mut paths: Vec<Path> = match enumerated {
                 Some(p) => p,
                 None => {
                     let t0 = std::time::Instant::now();
@@ -3316,6 +3523,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     }
                 }
             };
+            if !observed {
+                filter_terminal_grafts(&graph, &l.classes, &l.annotated_paths, &mut paths);
+            }
             timing.n_candidates=paths.len();
             if paths.is_empty() {
                 if a.identify {
@@ -3341,7 +3551,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 .collect();
             let lik = build_lik(&paths);
             let n = lik.total_count();
-            let over_cap = colgen_row.is_some();
+            let over_cap = is_over_cap_colgen(colgen_row.as_ref());
             // Do not multiply pure de novo runs by over_cap_lambda_scale: without an annotated g0
             // scaffold, every isoform is unannotated and a 16x multiplier collapses multi-isoform
             // de novo genes to a single isoform. Guided runs keep exact frozen R4.2 behavior.
@@ -4700,6 +4910,236 @@ mod ont_end_tests {
         let mass_sum = out.mass.reported + out.mass.unreported + out.mass.background + out.mass.unexplained;
         assert!((mass_sum - out.mass.total).abs() < 1e-6, "mass conservation violated: {mass_sum} vs {}", out.mass.total);
     }
+
+    #[test]
+    fn terminal_graft_filter_drops_zero_overhang_and_unwitnessed_adjacent_grafts() {
+        use isobath_graph::{EdgeKind, Segment, SpliceGraph};
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 100 },
+            Segment { id: 1, start: 100, end: 300 },
+            Segment { id: 2, start: 500, end: 700 },
+            Segment { id: 3, start: 550, end: 700 },
+            Segment { id: 4, start: 700, end: 900 },
+        ]);
+        g.add_edge(0, 1, EdgeKind::Adjacent);
+        g.add_edge(1, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(1, 3, EdgeKind::Junction { annotated: false });
+        g.add_edge(2, 4, EdgeKind::Adjacent);
+        g.add_edge(3, 4, EdgeKind::Adjacent);
+        g.add_source(0, true);
+        g.add_source(1, false);
+        g.add_sink(2, true);
+        g.add_sink(3, false);
+        g.add_sink(4, false);
+
+        let mk_class = |chain: Vec<u32>, count: f64| ReadClass {
+            chain, polya: false, count, gstart_q: 0, gend_q: 0, n_reads: count as u32,
+            alts: vec![], err_alts: vec![], junction_error: 0.0,
+            at_start: false, at_end: false, start_off: 0, end_off: 0, termini: vec![],
+        };
+        let classes = vec![
+            mk_class(vec![1, 2], 10.0),
+            mk_class(vec![1, 3], 5.0),
+            mk_class(vec![0, 1, 3], 2.0),
+        ];
+        let ann = Path(vec![0, 1, 2]);
+        let trimmed_ann = Path(vec![1, 2]);
+        let unwitnessed_ann_graft = Path(vec![0, 1, 2, 4]);
+        let unwitnessed_nov_graft = Path(vec![0, 1, 3, 4]);
+        let witnessed_nov = Path(vec![0, 1, 3]);
+        let core_nov = Path(vec![1, 3]);
+        let mono = Path(vec![0, 1]);
+
+        let mut paths = vec![
+            ann.clone(),
+            trimmed_ann.clone(),
+            unwitnessed_ann_graft.clone(),
+            unwitnessed_nov_graft.clone(),
+            witnessed_nov.clone(),
+            core_nov.clone(),
+            mono.clone(),
+        ];
+        filter_terminal_grafts(&g, &classes, &[("ENST_ANN".into(), ann.clone())], &mut paths);
+        assert!(paths.contains(&ann), "annotated transcript must always be retained");
+        assert!(!paths.contains(&trimmed_ann), "zero-overhang trimmed annotated-IC decoy must be dropped");
+        assert!(!paths.contains(&unwitnessed_ann_graft), "unwitnessed adjacent terminal graft on annotated IC must be dropped");
+        assert!(!paths.contains(&unwitnessed_nov_graft), "unwitnessed adjacent terminal graft on novel IC must be dropped");
+        assert!(paths.contains(&witnessed_nov), "novel IC with witnessed adjacent terminal segment must be kept");
+        assert!(paths.contains(&core_nov), "novel IC without adjacent terminal segments must be kept");
+        assert!(paths.contains(&mono), "mono-exon paths must be retained");
+    }
+
+    #[test]
+    fn ghost_refit_rescues_annotated_silenced_by_zero_unique_rejected_novel() {
+        use isobath_graph::{EdgeKind, Segment, SpliceGraph};
+        use isobath_locus::{BuiltLocus, LocusSpec};
+
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 1_500 },
+            Segment { id: 1, start: 2_000, end: 2_200 },
+            Segment { id: 2, start: 3_000, end: 3_300 },
+            Segment { id: 3, start: 4_000, end: 4_300 },
+            Segment { id: 4, start: 5_000, end: 5_300 },
+        ]);
+        g.add_edge(0, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(1, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(2, 3, EdgeKind::Junction { annotated: true });
+        g.add_edge(3, 4, EdgeKind::Junction { annotated: true });
+        g.add_source(0, true);
+        g.add_source(1, true);
+        g.add_sink(4, true);
+
+        let ann = Path(vec![0, 2, 3, 4]);
+        let ghost = Path(vec![1, 2, 3, 4]);
+        let classes = vec![ReadClass {
+            chain: vec![2, 3, 4], polya: true, count: 4.0, gstart_q: 3_010, gend_q: 5_300, n_reads: 4,
+            alts: vec![], err_alts: vec![], junction_error: 0.0,
+            at_start: false, at_end: true, start_off: 10, end_off: 0, termini: vec![],
+        }];
+        let em = EndModel {
+            t5: 0.5, t3: 0.1, polya_sens: 0.9, polya_fp: 0.01,
+            scale5: 1500.0, scale3: 500.0, mixture5: None, case_weights: None, k5: None, k3: None,
+        };
+        let export = g.export();
+        let q = graph_walk_noise(&export, &classes, 1000.0, 0.01).unwrap();
+        let seg_lens = vec![1_500.0, 200.0, 300.0, 300.0, 300.0];
+        let exonic_len: f64 = seg_lens.iter().sum();
+
+        // Confirm raw single-pass identify() leaves BOTH candidates at TIER_NONE because ghost
+        // wins theta=1.0 via shorter 5' truncation distance, then fails its negative novel-prior shift.
+        let lik0 = layer_matrix("graph-walk", &em, &classes, &[ann.clone(), ghost.clone()], &seg_lens, exonic_len, 0.05, &export, Some(&q), None);
+        let infos0 = vec![
+            CandInfo { annotated: true, ..CandInfo::default() },
+            CandInfo { annotated: false, delta_shift: -50.0, ..CandInfo::default() },
+        ];
+        let id0 = isobath_solve::identify(&lik0, &infos0, &IdentifyConfig {
+            delta: 0.5 * 4.0_f64.ln(), annotated_delta_scale: 0.5, intervals: false, ..IdentifyConfig::default()
+        });
+        assert_eq!(id0.tier[0], TIER_NONE, "single-pass identify should have annotated silenced by ghost");
+        assert_eq!(id0.tier[1], TIER_NONE, "single-pass identify should reject ghost via negative prior shift");
+        assert_eq!(id0.n_unique[1], 0.0);
+
+        let locus = BuiltLocus {
+            observation_version: 2,
+            end_overhang_tol: 50,
+            n_end_overhang_corrected: 0,
+            spec: LocusSpec { id: "L_GHOST".into(), chrom: "chr1".into(), start: 0, end: 5_300, strand: '+', transcripts: vec![] },
+            end_support: None, end_refinements: None, graph: export, classes,
+            annotated_paths: vec![("ENST_LONG".into(), ann.clone())],
+            annotated_original_exons: None, n_reads: 4, junction_correction: None,
+            n_unassignable: 0, n_paths: 2.0, end_refine: vec![], phased_junction_pairs: vec![].into(),
+            junction_seq_meta: None, end_seq_meta: None,
+        };
+        let lp = LayerParams {
+            refine_ends: false, measure: "graph-walk", eps: 0.05, delta_mult: 1.0, ebic_gamma: 0.0,
+            end_confirm: false, ratio_star: 1.0, ratio_pa_star: 1.0, snap_window: 50.0,
+            link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
+            interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
+            end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
+            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-6, a0_end: 5.0, end_atom_m: 3,
+            end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
+            catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+        };
+        let out = identify_locus(
+            &locus, &g, &[ann.clone(), ghost.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
+            &lp, &q, None, false, &[0.0, -50.0], 1.0,
+        );
+        let ann_call = out.calls.iter().find(|c| c.annotated_id.as_deref() == Some("ENST_LONG")).unwrap();
+        assert_eq!(ann_call.tier, TIER_IDENTIFIED, "ghost refit must rescue annotated transcript");
+        assert!(ann_call.theta > 0.99 && ann_call.lrt > 0.0, "rescued annotated should carry locus mass");
+        let mass_sum = out.mass.reported + out.mass.unreported + out.mass.background + out.mass.unexplained;
+        assert!((mass_sum - out.mass.total).abs() < 1e-6, "mass conservation violated: {mass_sum} vs {}", out.mass.total);
+    }
+
+    #[test]
+    fn ghost_refit_preserves_rejected_novel_with_unique_read() {
+        use isobath_graph::{EdgeKind, Segment, SpliceGraph};
+        use isobath_locus::{BuiltLocus, LocusSpec};
+
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 10_000 },
+            Segment { id: 1, start: 10_500, end: 10_800 },
+            Segment { id: 2, start: 11_000, end: 11_300 },
+            Segment { id: 3, start: 12_000, end: 12_300 },
+        ]);
+        g.add_edge(0, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(1, 2, EdgeKind::Junction { annotated: false });
+        g.add_edge(2, 3, EdgeKind::Junction { annotated: true });
+        g.add_source(0, true);
+        g.add_source(1, false);
+        g.add_sink(3, true);
+
+        let ann = Path(vec![0, 2, 3]);
+        let novel_with_unique = Path(vec![1, 2, 3]);
+        let classes = vec![
+            ReadClass {
+                chain: vec![2, 3], polya: true, count: 4.0, gstart_q: 11_010, gend_q: 12_300, n_reads: 4,
+                alts: vec![], err_alts: vec![], junction_error: 0.0,
+                at_start: false, at_end: true, start_off: 10, end_off: 0, termini: vec![],
+            },
+            ReadClass {
+                chain: vec![1, 2, 3], polya: true, count: 2.0, gstart_q: 10_500, gend_q: 12_300, n_reads: 2,
+                alts: vec![], err_alts: vec![], junction_error: 0.0,
+                at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+            },
+        ];
+        let em = EndModel {
+            t5: 0.5, t3: 0.1, polya_sens: 0.9, polya_fp: 0.01,
+            scale5: 1000.0, scale3: 500.0, mixture5: None, case_weights: None, k5: None, k3: None,
+        };
+        let export = g.export();
+        let q = graph_walk_noise(&export, &classes, 1000.0, em.polya_rate()).unwrap();
+        let seg_lens = vec![10_000.0, 300.0, 300.0, 300.0];
+        let exonic_len: f64 = seg_lens.iter().sum();
+
+        let locus = BuiltLocus {
+            observation_version: 2, end_overhang_tol: 50, n_end_overhang_corrected: 0,
+            spec: LocusSpec { id: "L_UNIQ".into(), chrom: "chr1".into(), start: 0, end: 12_300, strand: '+', transcripts: vec![] },
+            end_support: None, end_refinements: None, graph: export, classes,
+            annotated_paths: vec![("ENST_LONG".into(), ann.clone())],
+            annotated_original_exons: None, n_reads: 6, junction_correction: None,
+            n_unassignable: 0, n_paths: 2.0, end_refine: vec![], phased_junction_pairs: vec![].into(),
+            junction_seq_meta: None, end_seq_meta: None,
+        };
+        let lp = LayerParams {
+            refine_ends: false, measure: "graph-walk", eps: 0.05, delta_mult: 1.0, ebic_gamma: 0.0,
+            end_confirm: false, ratio_star: 1.0, ratio_pa_star: 1.0, snap_window: 50.0,
+            link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
+            interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
+            end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
+            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-6, a0_end: 5.0, end_atom_m: 3,
+            end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
+            catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+        };
+        let out = identify_locus(
+            &locus, &g, &[ann.clone(), novel_with_unique.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
+            &lp, &q, None, false, &[0.0, -50.0], 1.0,
+        );
+        let nov_call = out.calls.iter().find(|c| c.annotated_id.is_none()).unwrap();
+        assert_eq!(nov_call.tier, TIER_NONE);
+        assert!(nov_call.n_unique >= 1.0 && nov_call.theta > 0.5, "rejected novel with unique reads must remain in model");
+        let mass_sum = out.mass.reported + out.mass.unreported + out.mass.background + out.mass.unexplained;
+        assert!((mass_sum - out.mass.total).abs() < 1e-6, "mass conservation violated: {mass_sum} vs {}", out.mass.total);
+    }
+
+    #[test]
+    fn observed_pool_is_not_over_cap() {
+        let mk = |term: &str| ColgenRow {
+            locus: "L".into(), n_paths: 10.0, n_columns: 2, master_nonconverged: 0,
+            master_max_gap: 0.0, final_master_converged: true, final_master_gap: 0.0,
+            matrix_micros: 0, master_micros: 0, pricing_micros: 0, n_annotated: 1,
+            rounds: 0, pricing_calls: 0, max_states: 0, truncated: false,
+            termination: term.into(), final_gap_valid: false, final_gap: f64::NAN,
+            best_rejected_gain: 0.0, repaired: 0, micros: 0, columns: vec![],
+        };
+        assert!(!is_over_cap_colgen(None));
+        assert!(!is_over_cap_colgen(Some(&mk("observed_pool"))));
+        assert!(is_over_cap_colgen(Some(&mk("converged"))));
+    }
 }
 
 #[cfg(test)]
@@ -4733,14 +5173,14 @@ mod platform_preset_tests {
         assert_eq!(a.alpha_end, 1e-6);
         assert_eq!(a.over_cap_lambda_scale, 1.0);
         assert_eq!(a.catalog_tier, "off");       // R3 phase-6a: catalog tier OFF for PacBio
-        // ont preset: ont-anchored known-chain ends, over-cap 16, k_ont 5, eps 0.10, novel ends graph.
+        // ont preset: ont-anchored known-chain ends, over-cap 4, k_ont 5, eps 0.10, novel ends graph.
         let mut v = base.to_vec(); v.extend(["--platform", "ont"]);
         let a = resolve(&v);
         assert_eq!(a.lambda, "64");
         assert_eq!(a.cell_jitter_alpha, 0.4);
         assert!(!a.refine_ends);
         assert_eq!(a.end_anchor, "ont-anchored");
-        assert_eq!(a.over_cap_lambda_scale, 16.0);
+        assert_eq!(a.over_cap_lambda_scale, 4.0);
         assert_eq!(a.k_ont, 5);
         assert_eq!(a.eps_ont, 0.10);
         assert_eq!(a.candidates, "auto");        // ONT keeps the auto candidate pool
