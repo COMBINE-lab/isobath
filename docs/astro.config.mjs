@@ -2,7 +2,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-// Published to the `gh-pages` branch and served at https://combine-lab.github.io/isobath/
+// Deployed via GitHub Actions Pages and served at https://combine-lab.github.io/isobath/
 // (see .github/workflows/deploy-docs.yml). Links between pages include the `/isobath` base.
 export default defineConfig({
 	site: 'https://combine-lab.github.io',

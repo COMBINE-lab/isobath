@@ -1,10 +1,10 @@
 name: Deploy docs
 
-# Build the Astro + Starlight site in docs/ and publish it to the `gh-pages` branch
-# (served at https://combine-lab.github.io/isobath/). Runs only when the docs
-# sources actually change, and can also be triggered manually from the Actions
-# tab ("Run workflow"). Pull requests that touch the docs build the site without
-# publishing it, so a broken page is caught before merge.
+# Build the Astro + Starlight site in docs/ and deploy it via GitHub Actions
+# Pages (served at https://combine-lab.github.io/isobath/). Runs only when the
+# docs sources actually change, and can also be triggered manually from the
+# Actions tab ("Run workflow"). Pull requests build the site without deploying
+# it, so a broken page is caught before merge.
 on:
   push:
     branches:
@@ -19,14 +19,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
-  group: deploy-docs-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -46,12 +48,29 @@ jobs:
       - name: Build the site
         run: npm run build
 
-      - name: Publish to gh-pages
+      - name: Fetch preprint PDF from release asset
+        run: >-
+          curl -fsSL -o dist/preprint.pdf
+          https://github.com/COMBINE-lab/isobath/releases/download/v0.2.0/isobath-preprint.pdf
+
+      - name: Configure Pages
         if: github.event_name != 'pull_request'
-        uses: peaceiris/actions-gh-pages@v4
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: docs/dist
-          force_orphan: true
-          user_name: "github-actions[bot]"
-          user_email: "41898282+github-actions[bot]@users.noreply.github.com"
+          path: docs/dist
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
