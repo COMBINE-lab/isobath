@@ -429,9 +429,10 @@ fn cohort_bayes_end_redecision(
     }
 }
 
-/// De-duplicate same-intron-chain zero-unique representative siblings within `tol`, conserving
-/// per-sample and pooled reported counts/thetas.
-fn dedup_cohort_calls(calls: &mut [CohortCall], tol: i64) -> FxHashSet<usize> {
+/// De-duplicate same-intron-chain zero-unique representative siblings within `tol`, and absorb
+/// subordinate unannotated same-chain end-variants strictly within `end_min_dist` of an
+/// already-reported annotated transcript, conserving per-sample and pooled reported counts/thetas.
+fn dedup_cohort_calls(calls: &mut [CohortCall], tol: i64, end_min_dist: i64) -> FxHashSet<usize> {
     let mut suppressed: FxHashSet<usize> = FxHashSet::default();
     let mut chains: FxHashMap<Vec<(i64, i64)>, Vec<usize>> = FxHashMap::default();
     for (i, c) in calls.iter().enumerate() {
@@ -457,12 +458,20 @@ fn dedup_cohort_calls(calls: &mut [CohortCall], tol: i64) -> FxHashSet<usize> {
             for &other in group.iter().skip(gi + 1) {
                 if done.contains(&other) { continue; }
                 let (os, oe) = (calls[other].exons[0].0, calls[other].exons.last().unwrap().1);
-                if (ss - os).abs() <= tol && (se - oe).abs() <= tol {
-                    if calls[other].tier == TIER_REPRESENTATIVE && calls[other].n_unique_total < 1.0 {
-                        done.insert(other);
-                        suppressed.insert(other);
-                        merges.push((seed, other));
-                    }
+                let near_positional = (ss - os).abs() <= tol
+                    && (se - oe).abs() <= tol
+                    && calls[other].tier == TIER_REPRESENTATIVE
+                    && calls[other].n_unique_total < 1.0;
+                let near_ann_novel_end = end_min_dist > 0
+                    && calls[seed].annotated_id.is_some()
+                    && calls[other].annotated_id.is_none()
+                    && calls[other].pooled_assigned_reported <= calls[seed].pooled_assigned_reported
+                    && (ss - os).abs() < end_min_dist
+                    && (se - oe).abs() < end_min_dist;
+                if near_positional || near_ann_novel_end {
+                    done.insert(other);
+                    suppressed.insert(other);
+                    merges.push((seed, other));
                 }
             }
         }
@@ -621,7 +630,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
 
     for mut calls in all_calls {
         let suppressed = if a.dedup_end_variants {
-            dedup_cohort_calls(&mut calls, a.end_cluster_tol)
+            dedup_cohort_calls(&mut calls, a.end_cluster_tol, a.end_min_dist.round() as i64)
         } else {
             FxHashSet::default()
         };

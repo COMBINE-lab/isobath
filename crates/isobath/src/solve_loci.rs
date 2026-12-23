@@ -2655,6 +2655,7 @@ pub(crate) fn same_chain_profile_subpaths(
 fn dedup_reported(
     calls: &[LayerCall],
     tol: i64,
+    end_min_dist: i64,
     collapse_denovo_chain: bool,
 ) -> (
     std::collections::HashSet<usize>,
@@ -2730,19 +2731,31 @@ fn dedup_reported(
                     continue;
                 }
                 let (os, oe) = (calls[other].exons[0].0, calls[other].exons.last().unwrap().1);
-                if (ss - os).abs() <= tol && (se - oe).abs() <= tol {
-                    // 08 evidence rule: suppress only a representative-tier positional call with zero
-                    // unique reads. Identified calls, or any call with a unique read, are genuine end
-                    // evidence -> keep (leave undone so it can seed its own cluster of zero-unique reps).
-                    if calls[other].tier == TIER_REPRESENTATIVE && calls[other].n_unique < 1.0 {
-                        done.insert(other);
-                        suppressed.insert(other);
-                        merged_into.insert(other, seed);
-                        let e = extra.entry(seed).or_insert((0.0, 0.0));
-                        e.0 += calls[other].assigned_reads_reported;
-                        e.1 += calls[other].theta_reported;
-                        merged.entry(seed).or_default().push(tid_of(&calls[other].locus, &calls[other].path));
-                    }
+                let near_positional = (ss - os).abs() <= tol
+                    && (se - oe).abs() <= tol
+                    && calls[other].tier == TIER_REPRESENTATIVE
+                    && calls[other].n_unique < 1.0;
+                // v0.2 symmetric end_min_dist guard: mirror the inward fragment rule by also
+                // absorbing a subordinate unannotated same-chain end-variant whose 5' and 3' ends
+                // both lie strictly within `end_min_dist` (default 100 bp) of an already-reported
+                // annotated transcript, conserving 100% of its reported mass onto the annotated
+                // keeper. Requiring `other <= seed` in assigned reads preserves dominant novel
+                // ends when an annotated TSS/TES is itself displaced (empirical end jitter or
+                // genuine promoter/APA shift).
+                let near_ann_novel_end = end_min_dist > 0
+                    && calls[seed].annotated_id.is_some()
+                    && calls[other].annotated_id.is_none()
+                    && calls[other].assigned_reads_reported <= calls[seed].assigned_reads_reported
+                    && (ss - os).abs() < end_min_dist
+                    && (se - oe).abs() < end_min_dist;
+                if near_positional || near_ann_novel_end {
+                    done.insert(other);
+                    suppressed.insert(other);
+                    merged_into.insert(other, seed);
+                    let e = extra.entry(seed).or_insert((0.0, 0.0));
+                    e.0 += calls[other].assigned_reads_reported;
+                    e.1 += calls[other].theta_reported;
+                    merged.entry(seed).or_default().push(tid_of(&calls[other].locus, &calls[other].path));
                 }
             }
         }
@@ -3935,7 +3948,12 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 let mass = &lo.mass;
                 writeln!(mtsv, "{}\t{}\t{}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.10}\t{}\t{:.10}\t{}", mass.locus,mass.lambda,mass.prior,mass.total,mass.reported,mass.unreported,mass.background,mass.unexplained,mass.eps,mass.fit_converged,mass.fit_optimality_gap,mass.nuisance_nonconverged,mass.nuisance_max_gap,mass.fit_status)?;
                 let (dedup_suppressed, dedup_extra, dedup_merged, dedup_merged_into) = if a.dedup_end_variants {
-                    dedup_reported(&lo.calls, a.end_cluster_tol, denovo_run && unannotated_loci.contains(mass.locus.as_str()))
+                    dedup_reported(
+                        &lo.calls,
+                        a.end_cluster_tol,
+                        a.end_min_dist.round() as i64,
+                        denovo_run && unannotated_loci.contains(mass.locus.as_str()),
+                    )
                 } else {
                     (std::collections::HashSet::new(), std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new())
                 };
@@ -4215,7 +4233,7 @@ mod refinement_tests {
             test_call_nu(vec![2, 1], vec![(120, 200), (300, 400)], TIER_REPRESENTATIVE, None, 20.0, 0.20, 0.0),
             test_call_nu(vec![0, 3], vec![(100, 200), (300, 600)], TIER_REPRESENTATIVE, None, 3.0, 0.05, 0.0),
         ];
-        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, false);
+        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, 100, false);
         // B (index 1, positional, n_unique=0) merged into A (index 0); C (index 2, 200 bp away) stands alone.
         assert_eq!(suppressed.iter().copied().collect::<Vec<_>>(), vec![1]);
         assert!(!suppressed.contains(&0) && !suppressed.contains(&2));
@@ -4245,7 +4263,7 @@ mod refinement_tests {
             test_call_nu(vec![0, 1], vec![(100, 200), (300, 400)], TIER_IDENTIFIED, Some("annA"), 30.0, 0.30, 12.0),
             test_call_nu(vec![2, 1], vec![(118, 200), (300, 418)], TIER_IDENTIFIED, Some("annB"), 25.0, 0.25, 9.0),
         ];
-        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, false);
+        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, 100, false);
         assert!(suppressed.is_empty(), "identified/unique variants must not be suppressed");
         assert!(extra.is_empty());
         assert!(merged.is_empty());
@@ -4260,7 +4278,7 @@ mod refinement_tests {
             test_call_nu(vec![0, 1], vec![(100, 200), (300, 400)], TIER_IDENTIFIED, Some("annA"), 40.0, 0.40, 25.0),
             test_call_nu(vec![2, 1], vec![(100, 200), (300, 600)], TIER_REPRESENTATIVE, None, 5.0, 0.05, 0.0),
         ];
-        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, false);
+        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, 100, false);
         assert!(suppressed.is_empty(), "200 bp-distant end variant is outside tolerance");
         assert!(extra.is_empty());
         assert!(merged.is_empty());
@@ -4278,7 +4296,7 @@ mod refinement_tests {
             test_call_nu(vec![0, 1], vec![(100, 200), (300, 400)], TIER_IDENTIFIED, Some("annA"), 40.0, 0.40, 30.0),
             test_call_nu(vec![2, 1], vec![(120, 200), (300, 400)], TIER_REPRESENTATIVE, None, 20.0, 0.20, 0.0),
         ];
-        let (suppressed, extra, _merged, merged_into) = dedup_reported(&calls, 50, false);
+        let (suppressed, extra, _merged, merged_into) = dedup_reported(&calls, 50, 100, false);
         // The suppressed row (1) is still present in the return so the ledger writer keeps its row.
         assert!(suppressed.contains(&1));
         // It points at its keeper (0).
@@ -4288,6 +4306,39 @@ mod refinement_tests {
         assert!((keeper_reported - (40.0 + 20.0)).abs() < 1e-12, "keeper counts.tsv must equal the sum: {keeper_reported}");
         // The suppressed row's OWN full-fit count is untouched (goes to abundance.tsv unchanged).
         assert!((calls[1].assigned_reads - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dedup_absorbs_subordinate_short_outward_novel_extension_within_end_min_dist() {
+        // Annotated call at [100, 400] with 140 reads vs subordinate novel outward extension at
+        // [30, 400] (-70 bp, strictly < 100 bp) with 90 reads (identified, n_unique=20):
+        // must be absorbed onto the annotated keeper with 100% mass conservation.
+        let calls = vec![
+            test_call_nu(vec![0, 1], vec![(100, 200), (300, 400)], TIER_IDENTIFIED, Some("annA"), 140.0, 0.60, 80.0),
+            test_call_nu(vec![2, 1], vec![(30, 200), (300, 400)], TIER_IDENTIFIED, None, 90.0, 0.40, 20.0),
+        ];
+        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, 100, false);
+        assert!(suppressed.contains(&1), "subordinate <end_min_dist novel extension must be absorbed");
+        assert_eq!(merged_into.get(&1).copied(), Some(0));
+        assert!((extra.get(&0).unwrap().0 - 90.0).abs() < 1e-12);
+        assert!((extra.get(&0).unwrap().1 - 0.40).abs() < 1e-12);
+        assert_eq!(merged.get(&0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dedup_preserves_dominant_novel_end_variant_within_end_min_dist() {
+        // When an annotated end is displaced 70 bp from the true TSS/TES, the novel call at the
+        // true end carries more reads than the annotated call (140 vs 40) and must NOT be
+        // suppressed onto the weaker displaced annotated transcript.
+        let calls = vec![
+            test_call_nu(vec![0, 1], vec![(100, 200), (300, 400)], TIER_IDENTIFIED, Some("annA"), 40.0, 0.22, 10.0),
+            test_call_nu(vec![2, 1], vec![(30, 200), (300, 400)], TIER_IDENTIFIED, None, 140.0, 0.78, 90.0),
+        ];
+        let (suppressed, extra, merged, merged_into) = dedup_reported(&calls, 50, 100, false);
+        assert!(suppressed.is_empty(), "dominant novel end variant must be preserved");
+        assert!(extra.is_empty());
+        assert!(merged.is_empty());
+        assert!(merged_into.is_empty());
     }
 
     // R3 phase-6a catalog tier (C5). The promotion rule: an annotated chain in the fitted support
