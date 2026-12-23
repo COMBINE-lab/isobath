@@ -2,6 +2,13 @@
 
 All notable changes to `isobath` are documented in this file.
 
+## 0.2.0 (2026-12-22)
+
+- **Terminal-segment graft pruning**: prune zero-overhang terminal-exon decoys (multi-exon and mono-exon) and unwitnessed terminal-adjacency grafts from path-space candidate pools before likelihood construction, eliminating redundant paths that siphon unique reads from annotated isoforms and substantially accelerating ONT solving.
+- **Clean refit after zero-unique rejected novel candidates**: in reference-guided loci, drop unannotated candidates with zero uniquely compatible reads that fail identification and perform one clean mixture refit on the remaining support, preserving exact mass conservation, optimality certificates, and profile-likelihood intervals.
+- **Subordinate near-annotated end deduplication**: mirror inward fragment suppression by absorbing subordinate unannotated same-chain end-variants strictly within `--end-min-dist` (default 100 bp) of an already-reported annotated transcript (conserving 100% of reported counts/thetas in both single-sample and cohort modes), while preserving dominant shifted ends with greater read support.
+- **Witnessed-chain cap fix & modern ONT complexity-cap tuning**: prevent `--candidates observed-chain` / `observed` from inheriting `--over-cap-lambda-scale`, and tune the contemporary ONT (`--preset ont` / `ont-drna`) over-cap complexity scale from `16` to `4` (keeping `16` for legacy high-truncation ONT and `1` for PacBio).
+
 ## 0.1.1 (2026-12-21)
 
 - **Split library and CLI crates for crates.io**: `isobath` is now a pure Rust library crate (re-exporting the core `isobath-*` subcrates and high-level assembly/cohort/calibration/prior APIs without a global allocator), while `isobath-cli` provides the `isobath` binary with `mimalloc` (`cargo install isobath-cli`).

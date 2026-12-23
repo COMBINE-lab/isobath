@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version = "1.89"
@@ -25,14 +25,14 @@ keywords = ["bioinformatics", "rna-seq", "long-reads", "transcriptome", "isoform
 categories = ["science::bioinformatics"]
 
 [workspace.dependencies]
-isobath-graph = { path = "crates/isobath-graph", version = "0.1.1" }
-isobath-reads = { path = "crates/isobath-reads", version = "0.1.1" }
-isobath-likelihood = { path = "crates/isobath-likelihood", version = "0.1.1" }
-isobath-locus = { path = "crates/isobath-locus", version = "0.1.1" }
-isobath-solve = { path = "crates/isobath-solve", version = "0.1.1" }
-isobath-eval = { path = "crates/isobath-eval", version = "0.1.1" }
-isobath-sim = { path = "crates/isobath-sim", version = "0.1.1" }
-isobath = { path = "crates/isobath", version = "0.1.1" }
+isobath-graph = { path = "crates/isobath-graph", version = "0.2.0" }
+isobath-reads = { path = "crates/isobath-reads", version = "0.2.0" }
+isobath-likelihood = { path = "crates/isobath-likelihood", version = "0.2.0" }
+isobath-locus = { path = "crates/isobath-locus", version = "0.2.0" }
+isobath-solve = { path = "crates/isobath-solve", version = "0.2.0" }
+isobath-eval = { path = "crates/isobath-eval", version = "0.2.0" }
+isobath-sim = { path = "crates/isobath-sim", version = "0.2.0" }
+isobath = { path = "crates/isobath", version = "0.2.0" }
 noodles = { version = "0.116", features = ["bam", "sam", "gtf", "gff", "bgzf", "core", "csi", "fasta"] }
 bstr = "1"
 paraseq = "0.5"

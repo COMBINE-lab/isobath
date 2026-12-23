@@ -568,7 +568,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isobath"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "isobath",
  "mimalloc",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-eval"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "isobath-graph",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-graph"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "petgraph",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-likelihood"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "isobath-graph",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-locus"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "isobath-graph",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-reads"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bstr",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-sim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "isobath-eval",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "isobath-solve"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "isobath-graph",
