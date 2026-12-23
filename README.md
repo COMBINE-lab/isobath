@@ -142,5 +142,4 @@ Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the polic
 
 ## Related repositories
 
-- [`isobath-paper`](https://github.com/COMBINE-lab/isobath-paper) — the manuscript
 - [`isobath-paper-scripts`](https://github.com/COMBINE-lab/isobath-paper-scripts) — scripts and evaluation code to reproduce its results
