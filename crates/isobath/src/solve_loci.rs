@@ -2778,15 +2778,17 @@ fn bounded_locus_map<T: Send>(order: &[usize], jobs: usize, compute: impl Fn(usi
 }
 
 /// v0.2: Prune redundant and unwitnessed terminal-segment grafts from enumerated or priced
-/// multi-exon candidate pools before mixture fitting and discrete selection.
+/// candidate pools before mixture fitting and discrete selection.
 ///
-/// Drops an unannotated multi-exon path `p` when either:
-/// 1. `p` shares an annotated multi-exon intron chain and explains zero read classes beyond the
-///    annotated transcript(s) of that intron chain (pure trimmed/grafted decoy), or
-/// 2. `p` starts or ends with an `Adjacent` terminal segment that is not touched by any compatible
-///    read class of `p` (unwitnessed terminal-exon graft).
+/// Drops an unannotated path `p` when either:
+/// 1. `p` is multi-exon, shares an annotated multi-exon intron chain, and explains zero read
+///    classes beyond the annotated transcript(s) of that intron chain (pure trimmed/grafted decoy),
+/// 2. `p` is mono-exon, overlaps an annotated mono-exon transcript in the locus, and explains zero
+///    read classes beyond the annotated mono-exon transcript(s) of the locus, or
+/// 3. `p` has length >= 2 and starts or ends with an `Adjacent` terminal segment that is not
+///    touched by any compatible read class of `p` (unwitnessed terminal-exon graft).
 ///
-/// Annotated transcripts and mono-exon paths are always retained.
+/// Annotated transcripts are always retained.
 pub(crate) fn filter_terminal_grafts(
     graph: &SpliceGraph,
     classes: &[isobath_reads::ReadClass],
@@ -2814,13 +2816,22 @@ pub(crate) fn filter_terminal_grafts(
 
     let mut annotated_set: FxHashSet<&Path> = FxHashSet::default();
     let mut ann_covered_by_ic: FxHashMap<Vec<(SegId, SegId)>, FxHashSet<usize>> = FxHashMap::default();
+    let mut ann_mono_segs: FxHashSet<SegId> = FxHashSet::default();
+    let mut ann_mono_cov: FxHashSet<usize> = FxHashSet::default();
     for (_, ap) in annotated_paths {
         annotated_set.insert(ap);
         let sig = jxn_sig(&ap.0);
-        if sig.is_empty() {
-            continue;
+        let is_mono = sig.is_empty();
+        if is_mono {
+            for &s in &ap.0 {
+                ann_mono_segs.insert(s);
+            }
         }
-        let cov = ann_covered_by_ic.entry(sig).or_default();
+        let cov = if is_mono {
+            &mut ann_mono_cov
+        } else {
+            ann_covered_by_ic.entry(sig).or_default()
+        };
         for (i, &seg) in ap.0.iter().enumerate() {
             if let Some(cis) = classes_by_first.get(&seg) {
                 for &ci in cis {
@@ -2834,16 +2845,22 @@ pub(crate) fn filter_terminal_grafts(
     }
 
     paths.retain(|p| {
-        if annotated_set.contains(p) || p.0.len() < 2 {
+        if annotated_set.contains(p) || p.0.is_empty() {
             return true;
         }
         let sig = jxn_sig(&p.0);
-        if sig.is_empty() {
-            return true;
-        }
-        let ann_cov = ann_covered_by_ic.get(&sig);
-        let first_adj = matches!(graph.edge_kind(p.0[0], p.0[1]), Some(EdgeKind::Adjacent));
-        let last_adj = matches!(
+        let is_mono = sig.is_empty();
+        let ann_cov: Option<&FxHashSet<usize>> = if is_mono {
+            if !ann_mono_segs.is_empty() && p.0.iter().any(|s| ann_mono_segs.contains(s)) {
+                Some(&ann_mono_cov)
+            } else {
+                None
+            }
+        } else {
+            ann_covered_by_ic.get(&sig)
+        };
+        let first_adj = p.0.len() >= 2 && matches!(graph.edge_kind(p.0[0], p.0[1]), Some(EdgeKind::Adjacent));
+        let last_adj = p.0.len() >= 2 && matches!(
             graph.edge_kind(p.0[p.0.len() - 2], p.0[p.0.len() - 1]),
             Some(EdgeKind::Adjacent)
         );
@@ -4941,6 +4958,7 @@ mod ont_end_tests {
             mk_class(vec![1, 2], 10.0),
             mk_class(vec![1, 3], 5.0),
             mk_class(vec![0, 1, 3], 2.0),
+            mk_class(vec![0, 1], 3.0),
         ];
         let ann = Path(vec![0, 1, 2]);
         let trimmed_ann = Path(vec![1, 2]);
@@ -4948,7 +4966,8 @@ mod ont_end_tests {
         let unwitnessed_nov_graft = Path(vec![0, 1, 3, 4]);
         let witnessed_nov = Path(vec![0, 1, 3]);
         let core_nov = Path(vec![1, 3]);
-        let mono = Path(vec![0, 1]);
+        let mono_witnessed = Path(vec![0, 1]);
+        let mono_unwitnessed = Path(vec![2, 4]);
 
         let mut paths = vec![
             ann.clone(),
@@ -4957,7 +4976,8 @@ mod ont_end_tests {
             unwitnessed_nov_graft.clone(),
             witnessed_nov.clone(),
             core_nov.clone(),
-            mono.clone(),
+            mono_witnessed.clone(),
+            mono_unwitnessed.clone(),
         ];
         filter_terminal_grafts(&g, &classes, &[("ENST_ANN".into(), ann.clone())], &mut paths);
         assert!(paths.contains(&ann), "annotated transcript must always be retained");
@@ -4966,7 +4986,8 @@ mod ont_end_tests {
         assert!(!paths.contains(&unwitnessed_nov_graft), "unwitnessed adjacent terminal graft on novel IC must be dropped");
         assert!(paths.contains(&witnessed_nov), "novel IC with witnessed adjacent terminal segment must be kept");
         assert!(paths.contains(&core_nov), "novel IC without adjacent terminal segments must be kept");
-        assert!(paths.contains(&mono), "mono-exon paths must be retained");
+        assert!(paths.contains(&mono_witnessed), "witnessed novel mono-exon path must be retained");
+        assert!(!paths.contains(&mono_unwitnessed), "unwitnessed adjacent mono-exon graft must be dropped");
     }
 
     #[test]
