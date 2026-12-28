@@ -75,7 +75,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 `isobath` operates on coordinate-sorted genome alignments so you can pair it with any spliced long-read aligner (such as `minimap2`) and compare tools on identical alignments:
 
 - **Aligned reads (`--bam`)**: coordinate-sorted BAM file (with a `.bai` index alongside it).
-- **Reference genome (`--genome`)**: reference FASTA file with a `.fai` index (`samtools faidx genome.fa`).
+- **Reference genome (`--genome`)**: reference FASTA file with a `.fai` index (`samtools faidx genome.fa`). Required by `isobath assemble` and strongly recommended for `isobath build-loci`: `isobath` uses the genome sequence for local read-level splice realignment, micro-exon and clipped terminal-exon rescue, splice-motif and repeat calibration, and 3'-end internal-priming filtering. Without `--genome`, those sequence-aware stages are skipped.
 - **Reference annotation (`--gtf`, optional)**: GTF annotation for reference-guided assembly. Omit `--gtf` to run pure annotation-free (*de novo*) discovery.
 
 Next, see the [usage examples](/isobath/getting-started/usage-examples/).

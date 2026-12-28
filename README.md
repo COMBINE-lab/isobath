@@ -58,7 +58,9 @@ isobath assemble \
 
 ## Usage
 
-Isobath consumes an existing coordinate-sorted BAM and indexed reference genome FASTA (`.fai`), supporting both `XS:A` (Spearfish, STAR, HISAT2, uLTRA) and `ts:A` (minimap2) splice-strand tags.
+Isobath consumes an existing coordinate-sorted BAM and an indexed reference genome FASTA (`-r/--genome` with `.fai`), supporting both `XS:A` (Spearfish, STAR, HISAT2, uLTRA) and `ts:A` (minimap2) splice-strand tags.
+
+> **Important for optimal accuracy:** Always supply the indexed reference genome FASTA (`-r genome.fa`, required by `isobath assemble` and strongly recommended for `isobath build-loci`). `isobath` uses the genome sequence for local read-level splice realignment, micro-exon and clipped terminal-exon rescue, splice-motif and repeat calibration, and upstream-PAS-gated 3'-end internal-priming filtering; omitting `-r` in `build-loci` skips all of these sequence-aware stages.
 
 ### Fast end-to-end alignment with Spearfish
 
@@ -95,8 +97,10 @@ isobath assemble -b reads.bam -g annotation.gtf -r genome.fa -p ont --novel-prio
 
 ### Multi-sample / cross-platform cohort inference
 
+Always pass `-r genome.fa` to `build-loci` so each sample benefits from local splice realignment, terminal-exon rescue, and sequence-aware filtering before cohort merging:
+
 ```sh
-# Build per-sample loci once (using each sample's own platform preset):
+# Build per-sample loci once (using each sample's own platform preset and reference FASTA):
 isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.jsonl.gz -t 16
 isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.jsonl.gz -t 16
 

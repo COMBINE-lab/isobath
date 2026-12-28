@@ -5,6 +5,10 @@ description: Common reference-guided, annotation-free, cohort, and self-training
 
 This page collects ready-to-run commands for the most common `isobath` workflows. For full details on presets and flags, see [Assembly modes and presets](/isobath/guides/assembly-modes/) and [Command-line options](/isobath/reference/command-line/).
 
+:::tip[Always supply an indexed reference FASTA (`-r` / `--genome`)]
+For optimal accuracy, always pass your reference genome FASTA (with a `.fai` index alongside it). `isobath assemble` requires `-r`, and you should also pass `-r` whenever calling `isobath build-loci` directly (for example in multi-sample cohorts): the genome sequence enables local read-level splice realignment, micro-exon and clipped terminal-exon rescue, splice-motif calibration, and 3'-end internal-priming filtering.
+:::
+
 ## 0. Fast alignment with Spearfish (optional)
 
 `isobath` accepts coordinate-sorted BAMs from any spliced long-read aligner supporting `XS:A` ([`spearfish`](https://combine-lab.github.io/spearfish/) `>= 0.5.0`, recommended `>= 0.5.1` for dual `XS:A` + `ts:A` tags; STAR; HISAT2; uLTRA) or `ts:A` (`minimap2`). Using `spearfish map-spliced` in its default `--base-level blocks` mode yields virtually identical `isobath` assemblies to `minimap2` (and identical output to `--base-level affine`) while running ~17–30× faster at alignment (see [Aligning with Spearfish](/isobath/guides/spearfish-alignment/) for full details):

@@ -25,7 +25,7 @@ Recommended single-command entry point: pre-flight validation, locus constructio
 | Option | Default | Description |
 |---|---|---|
 | `-b`, `--bam <PATH>` | *(required)* | Coordinate-sorted genome-aligned long-read BAM. |
-| `-r`, `--genome <PATH>` | *(required)* | Reference genome FASTA (with `.fai` index alongside). |
+| `-r`, `--genome <PATH>` | *(required)* | Indexed reference genome FASTA (with `.fai` alongside). Enables local read-level splice realignment, micro-exon and clipped tail rescue, splice-motif calibration, and PAS-gated 3'-end priming filters. |
 | `-o`, `--out-dir <PATH>` | *(required)* | Output directory publishing `assembly.gtf`, `assembly.counts.tsv`, and `assembly.manifest.json`. |
 | `-p`, `--preset <PRESET>` | *(required)* | Platform preset: `pacbio`, `ont`, or `ont-drna` (aliases `r4-pacbio`, `r4-ont`, `drna`). Explicit flags override preset defaults. |
 | `-g`, `--gtf <PATH>` | *(none)* | Reference GTF annotation. Omit to run pure annotation-free (*de novo*) assembly. |
@@ -55,7 +55,7 @@ Build reusable per-locus splice graphs and quantized physical read classes (`.lo
 | Option | Default | Description |
 |---|---|---|
 | `-b`, `--bam <PATH>` | *(required)* | Coordinate-sorted input BAM. |
-| `-r`, `--genome <PATH>` | *(optional, recommended)* | Reference genome FASTA (with `.fai`). |
+| `-r`, `--genome <PATH>` | *(optional, strongly recommended)* | Indexed reference genome FASTA (with `.fai`). Supplying `-r` is essential for optimal accuracy: it enables local splice realignment, micro-exon and clipped tail rescue, splice-motif calibration, and PAS-gated 3'-end priming filters. |
 | `-o`, `--out <PATH>` | *(required)* | Output loci JSONL path (`.gz` writes gzip-compressed output). |
 | `-g`, `--gtf <PATH>` | *(none)* | Optional reference GTF (omit for *de novo*). |
 | `-p`, `--preset <PRESET>` | *(none)* | Platform preset (`pacbio`, `ont`, `ont-drna`); sets all recommended tolerances, `--end-anchor bayes`, `--seq-meta`, and `--discover-novel-loci`. |
