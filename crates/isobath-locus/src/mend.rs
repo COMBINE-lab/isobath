@@ -148,6 +148,8 @@ pub struct MendOutcome {
     pub stats: MendStats,
 }
 
+type MendChoice = (Vec<(i64, i64)>, Vec<u8>);
+
 impl LocusMender {
     pub fn new(annotated: &[&Transcript]) -> Self {
         let mut ann_set = FxHashSet::default();
@@ -218,7 +220,7 @@ impl LocusMender {
         flank: &IntronFlank,
         genome: &LocusSequence,
         allow_tie: bool,
-    ) -> Option<(Vec<(i64, i64)>, Vec<u8>)> {
+    ) -> Option<MendChoice> {
         if self.ann_set.contains(&(d, a)) || flank.piece.is_empty() || flank.piece.len() > MOST {
             return None;
         }
@@ -255,7 +257,8 @@ impl LocusMender {
         let piece = Piece::new(&flank.piece);
         let raw_dist = *piece.differences(&raw_seq, false).last().unwrap();
 
-        let mut best: Option<((i32, i64, usize), Vec<(i64, i64)>)> = None;
+        type MendCandKey = ((i32, i64, usize), Vec<(i64, i64)>);
+        let mut best: Option<MendCandKey> = None;
         for cand in cands {
             if cand.len() == 1 && cand[0] == (d, a) {
                 continue;
@@ -269,7 +272,7 @@ impl LocusMender {
             let shift = (cand[0].0 - d).abs() + (cand.last().unwrap().1 - a).abs();
             // Prefer lowest edit distance, then smallest total shift, then fewer introns on exact tie.
             let key = (cdist, shift, cand.len());
-            if best.as_ref().map_or(true, |(bk, _)| key < *bk) {
+            if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
                 best = Some((key, cand));
             }
         }
@@ -338,7 +341,7 @@ impl LocusMender {
                 if has_near(d, a) {
                     if let Some((chosen, rts)) = self.mend_one(d, a, &read.intron_flanks[k], genome, allow_tie) {
                         // Ensure no overlap with the previous intron in the reconstructed chain.
-                        let prev_ok = new_introns.last().map_or(true, |prev| chosen[0].0 > prev.1);
+                        let prev_ok = new_introns.last().is_none_or(|prev| chosen[0].0 > prev.1);
                         if prev_ok {
                             changed_introns += 1;
                             if chosen.len() > 1 {
@@ -406,8 +409,8 @@ mod tests {
 
     fn naive_levenshtein(a: &[u8], b: &[u8]) -> i32 {
         let mut dp = vec![vec![0i32; b.len() + 1]; a.len() + 1];
-        for i in 0..=a.len() { dp[i][0] = i as i32; }
-        for j in 0..=b.len() { dp[0][j] = j as i32; }
+        for (i, row) in dp.iter_mut().enumerate().take(a.len() + 1) { row[0] = i as i32; }
+        for (j, cell) in dp[0].iter_mut().enumerate().take(b.len() + 1) { *cell = j as i32; }
         for i in 1..=a.len() {
             for j in 1..=b.len() {
                 let sub = dp[i - 1][j - 1] + i32::from(a[i - 1] != b[j - 1]);

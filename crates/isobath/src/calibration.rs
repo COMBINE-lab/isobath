@@ -20,8 +20,9 @@ pub fn denovo_calibration_path(l: &BuiltLocus, min_reads: usize) -> Option<Path>
         .map(|v| v.iter().map(|m| ((m.from, m.to), m.motif)).collect())
         .unwrap_or_default();
     let mut spliced_total = 0.0f64;
-    let mut class_jxns: Vec<(usize, Vec<(u32, u32)>, f64)> = Vec::new();
-    let mut chain_mass: std::collections::HashMap<Vec<(u32, u32)>, (f64, usize, f64)> = std::collections::HashMap::new();
+    type JxnChain = Vec<(u32, u32)>;
+    let mut class_jxns: Vec<(usize, JxnChain, f64)> = Vec::new();
+    let mut chain_mass: std::collections::HashMap<JxnChain, (f64, usize, f64)> = std::collections::HashMap::new();
     for (ci, c) in l.classes.iter().enumerate() {
         let jxns: Vec<(u32, u32)> = c.chain.windows(2)
             .filter(|w| matches!(graph.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })))
@@ -181,7 +182,7 @@ fn weighted_mode(items: impl Iterator<Item=(u32,f64)>) -> f64 {
 pub enum CalibEndReference { Nearest, Mode, Annotated }
 
 impl CalibEndReference {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "nearest" => Some(Self::Nearest),
             "mode" => Some(Self::Mode),
@@ -434,10 +435,10 @@ mod tests {
 
     #[test]
     fn calib_end_reference_parses_and_roundtrips() {
-        assert_eq!(CalibEndReference::from_str("nearest"), Some(CalibEndReference::Nearest));
-        assert_eq!(CalibEndReference::from_str("mode"), Some(CalibEndReference::Mode));
-        assert_eq!(CalibEndReference::from_str("annotated"), Some(CalibEndReference::Annotated));
-        assert_eq!(CalibEndReference::from_str("nope"), None);
+        assert_eq!(CalibEndReference::parse("nearest"), Some(CalibEndReference::Nearest));
+        assert_eq!(CalibEndReference::parse("mode"), Some(CalibEndReference::Mode));
+        assert_eq!(CalibEndReference::parse("annotated"), Some(CalibEndReference::Annotated));
+        assert_eq!(CalibEndReference::parse("nope"), None);
         assert_eq!(CalibEndReference::Nearest.as_str(), "nearest");
     }
 

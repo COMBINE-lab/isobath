@@ -53,7 +53,7 @@ pub fn check_bam(bam_path: &Path, warn_ts: bool) -> Result<PreflightReport> {
             bam_path.display()
         );
     }
-    let mut reader = bam::io::reader::Builder::default()
+    let mut reader = bam::io::reader::Builder
         .build_from_path(bam_path)
         .with_context(|| format!("failed to open BAM {}", bam_path.display()))?;
     let header = reader

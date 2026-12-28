@@ -413,7 +413,8 @@ pub fn train_self_withholding_prior(
     }
 
     // Deterministic ordering by (locus, introns) before subsampling.
-    let mut items: Vec<((String, Vec<(i64, i64)>), DedupRow)> = dedup.into_iter().collect();
+    type DedupKey = (String, Vec<(i64, i64)>);
+    let mut items: Vec<(DedupKey, DedupRow)> = dedup.into_iter().collect();
     items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let mut pos_rows: Vec<DedupRow> = Vec::new();
@@ -466,15 +467,15 @@ pub fn train_self_withholding_prior(
     let mut y_vec: Vec<u8> = Vec::with_capacity(n_total);
     let mut w_vec: Vec<f64> = Vec::with_capacity(n_total);
     for r in pos_rows {
-        for f in 0..n_feats {
-            x_cols[f].push(r.values[f]);
+        for (col, &val) in x_cols.iter_mut().zip(&r.values) {
+            col.push(val);
         }
         y_vec.push(1);
         w_vec.push(1.0);
     }
     for r in neg_rows {
-        for f in 0..n_feats {
-            x_cols[f].push(r.values[f]);
+        for (col, &val) in x_cols.iter_mut().zip(&r.values) {
+            col.push(val);
         }
         y_vec.push(0);
         w_vec.push(neg_weight);

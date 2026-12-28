@@ -179,6 +179,7 @@ impl FitDesign {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_partitioned_prepared(
     lik: &LikMatrix,
     parts: &[(&[usize], f64)],
@@ -703,6 +704,7 @@ fn removal_is_feasible(lik: &LikMatrix, in_support: &[bool], remove: usize, cfg:
 /// segment to escape chimeric `{A1-B2, B1-A2}` local optima that 1-for-1 swaps cannot cross) is
 /// adapted from **Confluence** (`src/flow/safe_fdsc.rs`, Carlos Guzman,
 /// <https://github.com/allthingsgenome/confluence>, MIT License).
+#[allow(clippy::too_many_arguments)]
 fn local_search(
     lik: &LikMatrix,
     penalties: &[f64],
@@ -1091,6 +1093,7 @@ impl<'a> SelectionCache<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_forced_cached(
     lik: &LikMatrix,
     penalties: &[f64],
@@ -1881,7 +1884,7 @@ mod tests {
         let sel0 = select(&l0, &pen, SelectConfig::default());
         assert!(sel0.loglik.abs() < 1e-6);
         assert_eq!(sel0.support, vec![0]);
-        let sel0z = select(&l0, &vec![0.0; 4], SelectConfig::default());
+        let sel0z = select(&l0, &[0.0; 4], SelectConfig::default());
         assert!(sel0z.loglik.abs() < 1e-6, "unpenalized L0 has a flat optimum");
     }
 
@@ -1932,10 +1935,6 @@ mod tests {
         // Path 1 is forced in because its read is otherwise unexplainable; the artifact model (L2)
         // in Phase 2 supplies the missing alternative explanation. Document the current behaviour.
         assert!(sel.support.contains(&1));
-    }
-
-    fn novelty(annotated: bool, nj: u32, ne: u32) -> isobath_graph::PathNovelty {
-        isobath_graph::PathNovelty { novel_junctions: nj, novel_ends: ne, fully_annotated: annotated, annotated_transcript: annotated }
     }
 
     #[test]

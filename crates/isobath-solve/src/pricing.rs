@@ -92,7 +92,7 @@ impl PricingGraph {
     }
 
     /// Enable consecutive-junction phasing on this pricing graph.
-    pub fn set_phased_pairs(&mut self, pairs: &[((SegId, SegId), (SegId, SegId))]) {
+    pub fn set_phased_pairs(&mut self, pairs: &[isobath_graph::JxnPair]) {
         let n_jxns = self.jxn_id_map.len();
         let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_jxns];
         for &(j1, j2) in pairs {
@@ -161,7 +161,7 @@ impl PricingCtx {
     }
 
     /// Restrict pricing to pairwise-phased consecutive junction pairs.
-    pub fn with_phased_pairs(mut self, pairs: &[((SegId, SegId), (SegId, SegId))]) -> Self {
+    pub fn with_phased_pairs(mut self, pairs: &[isobath_graph::JxnPair]) -> Self {
         self.graph.set_phased_pairs(pairs);
         self
     }
@@ -313,7 +313,8 @@ pub fn price_k_result(ctx: &PricingCtx, w: &[f64], cfg: PriceConfig, k: usize) -
     let (s5, s3) = (ctx.sigma5, ctx.sigma3);
     let mut arena: Vec<St> = Vec::new();
     // Per node: Pareto-pruned states keyed by (q, beta, j, last_jxn).
-    let mut at: Vec<FxHashMap<(u32, bool, u32, u32), Vec<u32>>> = vec![FxHashMap::default(); g.n_nodes];
+    type StateBucket = FxHashMap<(u32, bool, u32, u32), Vec<u32>>;
+    let mut at: Vec<StateBucket> = vec![FxHashMap::default(); g.n_nodes];
     let mut truncated = false;
     // Endpoint-bin/poly(A) variants of one chain share all path-dependent factors. Aggregate
     // their weighted coefficients once per oracle call, not once per visited DP state.
@@ -512,7 +513,7 @@ fn prune(idxs: &mut Vec<u32>, arena: &[St], em: &EndModel) {
     let positive_atom = em.joint_cases().aa > 0.0;
     for &i in idxs.iter() {
         let s = &arena[i as usize];
-        if !positive_atom && !(em.joint_normalizer(s.l) > 0.0) {
+        if !positive_atom && em.joint_normalizer(s.l) <= 0.0 {
             kept.push(i);
             continue;
         }

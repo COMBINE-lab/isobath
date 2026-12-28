@@ -122,7 +122,7 @@ pub(crate) fn correct_with_motifs(
     for (&source,&source_count) in &counts {
         if source_count<2 || annotated.contains(&source) {continue;}
         eligible+=1;
-        let src_is_canon = motif_cache.as_ref().map_or(false, |mc| mc.get(&source).copied().unwrap_or(4) <= 2);
+        let src_is_canon = motif_cache.as_ref().is_some_and(|mc| mc.get(&source).copied().unwrap_or(4) <= 2);
         let req_ratio = match motif_gate {
             Some((_, _, cr)) if src_is_canon => cr,
             _ => ratio,
@@ -141,7 +141,7 @@ pub(crate) fn correct_with_motifs(
             }
             let displacement=target.0.abs_diff(source.0)+target.1.abs_diff(source.1);
             let rank=(n,is_annotated,Reverse(displacement),Reverse(target.0),Reverse(target.1));
-            if best.as_ref().map_or(true,|(old,_)|rank>*old) {best=Some((rank,target));}
+            if best.as_ref().is_none_or(|(old,_)|rank>*old) {best=Some((rank,target));}
         }
         if let Some((rank,target))=best {
             mappings.push(JunctionCorrectionMapping {source,target,source_raw_reads:source_count,target_raw_reads:rank.0,target_annotated:rank.1,
@@ -248,8 +248,8 @@ mod tests {
         for strand in ['+','-'] {
             let tx=isobath_reads::io::Transcript {id:"known".into(),gene:"g".into(),chrom:"chr".into(),strand,exons:vec![(0,100),(200,500)]};
             let mut reads=Vec::new();add(&mut reads,(102,202),2,strand=='-');add(&mut reads,(100,200),10,strand=='-');
-            let refs:Vec<_>=reads.iter().collect();let spec=crate::cluster_loci(&[tx.clone()]).remove(0);
-            let off=crate::build_locus(&spec,&[tx.clone()],&refs,&crate::LocusParams::default(),None);
+            let refs:Vec<_>=reads.iter().collect();let spec=crate::cluster_loci(std::slice::from_ref(&tx)).remove(0);
+            let off=crate::build_locus(&spec,std::slice::from_ref(&tx),&refs,&crate::LocusParams::default(),None);
             assert!(off.junction_correction.is_none());
             assert!(!serde_json::to_string(&off).unwrap().contains("junction_correction"));
             let on=crate::build_locus(&spec,&[tx],&refs,&crate::LocusParams {junction_correction_tol:5,..Default::default()},None);

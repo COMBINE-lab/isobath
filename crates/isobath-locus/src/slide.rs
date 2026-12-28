@@ -6,6 +6,7 @@
 //! produces the *identical read sequence* when the shifted bases match:
 //!   * shift right by `k > 0` is valid iff `genome[d+i] == genome[a+i]` for all `0 <= i < k`;
 //!   * shift left by `k < 0` is valid iff `genome[d-1-i] == genome[a-1-i]` for all `0 <= i < -k`.
+//!
 //! Such shifts are not distinct splice events. If an annotated intron lies within the slide range of
 //! a raw read intron, we adopt the annotated coordinates before any independent site snapping, so
 //! that the aligner's arbitrary placement does not masquerade as a novel junction.

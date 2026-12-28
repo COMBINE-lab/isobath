@@ -184,6 +184,7 @@ impl AlignedRead {
     ///    transcript (`+`), a left poly(T) clip a reverse-strand transcript (`-`); if both or neither
     ///    are present the poly(A) evidence is ambiguous and this step yields nothing;
     /// 3. else, only for a `forward`-oriented library, the read's own alignment orientation.
+    ///
     /// Returns `None` (unknown) when no step resolves the strand.
     pub fn resolved_strand(&self, ts_is_relative_to_read: bool, forward_orientation: bool) -> Option<char> {
         if let Some(st) = self.strand(ts_is_relative_to_read) {
@@ -279,7 +280,7 @@ pub fn read_bam_with_threads(path: &FsPath, min_mapq: u8, polya: PolyAParams, th
 
 /// Reference sequence names of a BAM, without reading any alignments.
 pub fn bam_chroms(path: &FsPath) -> Result<Vec<String>> {
-    let mut reader = bam::io::reader::Builder::default().build_from_path(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = bam::io::reader::Builder.build_from_path(path).with_context(|| format!("open {}", path.display()))?;
     let header = reader.read_header()?;
     Ok(header.reference_sequences().keys().map(|k| k.to_str_lossy().into_owned()).collect())
 }
@@ -436,9 +437,11 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
     Ok((chroms, BamReadStats { skipped_total:n_skipped,skipped_zero_reference_blocks:n_zero_reference }))
 }
 
+type AlignmentGeometry = (Vec<(i64, i64)>, usize, usize);
+
 /// CIGAR clips are in reference orientation. Hard clipping can enclose a soft
 /// clip at either end and consumes no stored sequence bases.
-fn alignment_geometry(ops: &[Op], start: i64) -> Result<(Vec<(i64, i64)>, usize, usize)> {
+fn alignment_geometry(ops: &[Op], start: i64) -> Result<AlignmentGeometry> {
     let left_index = ops.iter().position(|op| op.kind() != Kind::HardClip);
     let right_index = ops.iter().rposition(|op| op.kind() != Kind::HardClip);
     let (mut clip_left, mut clip_right) = (0, 0);
@@ -538,12 +541,12 @@ fn extract_intron_flanks(ops: &[Op], start: i64, seq: &[u8]) -> Vec<IntronFlank>
         let target_r = acceptor + WIDE;
         let mut right_clean = 0usize;
         let mut still_clean_r = true;
-        for j in (op_idx + 1)..ops.len() {
+        for op in &ops[(op_idx + 1)..] {
             if cx >= target_r {
                 break;
             }
-            let len = ops[j].len();
-            match ops[j].kind() {
+            let len = op.len();
+            match op.kind() {
                 Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
                     if still_clean_r {
                         right_clean = (right_clean + len).min(RIGHT_CAP);
@@ -676,7 +679,7 @@ mod ingestion_tests {
         // soft clip. Right clip = 20 A's (the 3' poly(A) tail) then 60 bp of non-A adapter.
         let p = PolyAParams::default(); // min_clip 8, min_frac 0.8
         let mut clip = vec![b'A'; 20];
-        clip.extend(std::iter::repeat(b'C').take(60));
+        clip.extend(std::iter::repeat_n(b'C', 60));
         // Regression case: the OLD whole-soft-clip rule tested all 80 bases, 20/80 = 0.25 < 0.8, so
         // it missed this genuine tail. (This is exactly the ONT failure the change fixes.)
         let whole_frac = clip.iter().filter(|&&b| b == b'A').count() as f64 / clip.len() as f64;
@@ -686,13 +689,13 @@ mod ingestion_tests {
         let window: Vec<u8> = clip.iter().copied().take(KEEP).collect();
         assert!(polya_evidence(&window, b'A', &p), "adjacent poly(A) tail must be flagged");
         // An adapter-only window carries no poly(A) evidence.
-        let adapter: Vec<u8> = std::iter::repeat(b'C').take(KEEP).collect();
+        let adapter: Vec<u8> = std::iter::repeat_n(b'C', KEEP).collect();
         assert!(!polya_evidence(&adapter, b'A', &p));
         // Poly(T) on a left window, diluted by downstream non-T bases, is flagged for T.
-        let left: Vec<u8> = std::iter::repeat(b'T').take(12).chain(std::iter::repeat(b'G').take(18)).collect();
+        let left: Vec<u8> = std::iter::repeat_n(b'T', 12).chain(std::iter::repeat_n(b'G', 18)).collect();
         assert!(polya_evidence(&left, b'T', &p));
         // A run shorter than min_clip is not evidence.
-        let short: Vec<u8> = std::iter::repeat(b'A').take(5).chain(std::iter::repeat(b'C').take(25)).collect();
+        let short: Vec<u8> = std::iter::repeat_n(b'A', 5).chain(std::iter::repeat_n(b'C', 25)).collect();
         assert!(!polya_evidence(&short, b'A', &p));
     }
 
@@ -781,7 +784,7 @@ mod ingestion_tests {
             }
             let bytes=writer.into_inner();
             let mut out=Vec::new();
-            read_alignments(bam::io::Reader::from(bytes.as_slice()),min_mapq,PolyAParams::default(),&mut |r| {out.push(r);Ok(())}).unwrap().1;
+            read_alignments(bam::io::Reader::from(bytes.as_slice()),min_mapq,PolyAParams::default(),&mut |r| {out.push(r);Ok(())}).unwrap();
             out
         };
         // Default: keep both primaries (one at MAPQ 0), exclude the secondary and supplementary.

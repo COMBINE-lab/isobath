@@ -332,7 +332,7 @@ impl Args {
             ("ambig-shift",self.ambig_shift),("min-terminal-overlap",self.min_terminal_overlap),
             ("end-splice-tol",self.end_splice_tol),("clip-site-tol",self.clip_site_tol),
             ("annot-snap-tol",self.annot_snap_tol),("min-intron",self.min_intron)] {
-            anyhow::ensure!(value >= 0 && value <= i64::MAX / 4, "--{name} must be nonnegative and at most {}", i64::MAX / 4);
+            anyhow::ensure!((0..=i64::MAX / 4).contains(&value), "--{name} must be nonnegative and at most {}", i64::MAX / 4);
         }
         anyhow::ensure!(self.bg_span > self.bg_exclude, "--bg-span must exceed --bg-exclude");
         anyhow::ensure!(self.end_window > 0,"--end-window must be positive");
@@ -351,7 +351,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     }
     let t0 = std::time::Instant::now();
     let discover_novel_loci = a.discover_novel_loci || a.gtf.is_none();
-    let mut transcripts = match &a.gtf {
+    let transcripts = match &a.gtf {
         Some(gtf_path) => {
             let mut ts = read_gtf(gtf_path).context("read gtf")?;
             for t in &ts {
@@ -791,7 +791,6 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
 
 #[cfg(test)]
 mod correction_cli_tests {
-    use super::*;
     use clap::Parser;
     #[test]
     fn correction_numeric_contract_is_shared_by_build_and_assemble() {

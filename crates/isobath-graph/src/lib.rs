@@ -13,6 +13,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 pub type SegId = u32;
+pub type JxnEdge = (SegId, SegId);
+pub type JxnPair = (JxnEdge, JxnEdge);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Segment {
@@ -25,6 +27,10 @@ pub struct Segment {
 impl Segment {
     pub fn len(&self) -> i64 {
         self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() <= 0
     }
 }
 
@@ -282,8 +288,8 @@ impl SpliceGraph {
 
     /// Whether `path` satisfies the consecutive-junction phasing constraint `allowed`.
     /// 0-intron and 1-intron paths have no consecutive junction pairs and are always valid.
-    pub fn is_path_phased(&self, path: &Path, allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>) -> bool {
-        let mut prev: Option<(SegId, SegId)> = None;
+    pub fn is_path_phased(&self, path: &Path, allowed: &FxHashSet<JxnPair>) -> bool {
+        let mut prev: Option<JxnEdge> = None;
         for w in path.0.windows(2) {
             if matches!(self.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })) {
                 let cur = (w[0], w[1]);
@@ -299,10 +305,10 @@ impl SpliceGraph {
     }
 
     /// Number of pairwise-phased source-to-sink paths, computed by exact DP over `(node, last_jxn)`.
-    pub fn count_paths_phased(&self, allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>) -> f64 {
+    pub fn count_paths_phased(&self, allowed: &FxHashSet<JxnPair>) -> f64 {
         let order = self.topo();
         let n = self.g.node_count();
-        let mut dp: Vec<FxHashMap<Option<(SegId, SegId)>, f64>> = vec![FxHashMap::default(); n];
+        let mut dp: Vec<FxHashMap<Option<JxnEdge>, f64>> = vec![FxHashMap::default(); n];
         for &s in self.sources.keys() {
             *dp[s.index()].entry(None).or_insert(0.0) += 1.0;
         }
@@ -345,7 +351,7 @@ impl SpliceGraph {
     pub fn enumerate_paths_phased(
         &self,
         cap: usize,
-        allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>,
+        allowed: &FxHashSet<JxnPair>,
     ) -> Option<Vec<Path>> {
         if self.count_paths_phased(allowed) > cap as f64 {
             return None;
@@ -364,8 +370,8 @@ impl SpliceGraph {
     fn dfs_phased(
         &self,
         n: NodeIndex,
-        prev_jxn: Option<(SegId, SegId)>,
-        allowed: &FxHashSet<((SegId, SegId), (SegId, SegId))>,
+        prev_jxn: Option<JxnEdge>,
+        allowed: &FxHashSet<JxnPair>,
         stack: &mut Vec<SegId>,
         out: &mut Vec<Path>,
     ) {

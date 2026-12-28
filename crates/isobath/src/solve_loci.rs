@@ -442,7 +442,7 @@ impl Args {
     }
 
     fn calib_reference(&self) -> anyhow::Result<crate::calibration::CalibEndReference> {
-        crate::calibration::CalibEndReference::from_str(&self.calib_end_reference)
+        crate::calibration::CalibEndReference::parse(&self.calib_end_reference)
             .ok_or_else(|| anyhow::anyhow!("--calib-end-reference must be one of nearest, mode, annotated"))
     }
 
@@ -781,6 +781,7 @@ fn n_distinct_chains(classes: &[ReadClass]) -> usize {
 }
 
 /// Likelihood matrix of the identification layer over `paths`.
+#[allow(clippy::too_many_arguments)]
 fn layer_matrix(measure: &str, em: &EndModel, classes: &[ReadClass], paths: &[Path], seg_lens: &[f64], exonic_len: f64, eps: f64, graph: &GraphExport, cached_q: Option<&[f64]>, channel:Option<&CellJitterChannel>) -> LikMatrix {
     let lik = match channel {Some(channel)=>LikMatrix::build_with_channel(&LikelihoodModel::L1(*em), classes, paths, &|s|seg_lens[s as usize],channel),None=>LikMatrix::build(&LikelihoodModel::L1(*em), classes, paths, &|s| seg_lens[s as usize])};
     let polya: Vec<bool> = classes.iter().map(|c| c.polya).collect();
@@ -949,7 +950,7 @@ fn refine_from_reads(exons: &mut [(i64, i64)], path: &Path, records: &[isobath_l
         if endpoint!=Some(&r.target) || r.chain.is_empty() || !path.0.windows(r.chain.len()).any(|w|w==r.chain) { continue; }
         let best=if r.is_start==forward {&mut best_lo} else {&mut best_hi};
         // Stable tie break keeps endpoint output independent of metadata ordering.
-        if best.map_or(true,|(n,v)|r.n_reads>n || (r.n_reads==n && r.raw_quantile<v)) {
+        if best.is_none_or(|(n,v)|r.n_reads>n || (r.n_reads==n && r.raw_quantile<v)) {
             *best=Some((r.n_reads,r.raw_quantile));
         }
     }
@@ -1138,11 +1139,8 @@ struct LayerParams<'a> {
     annotated_unique_read: bool,
     // R3 phase-4 read-anchored end model (E2/E3/E4).
     end_anchor: bool,
-    kappa_end: f64,
-    alpha_end: f64,
     a0_end: f64,
     end_atom_m: u32,
-    end_atom_frac: f64,
     end_cell_tol: i64,
     // R3 phase-5 ONT end model (N1-N5). `ont_anchored` selects it; the others are its parameters.
     ont_anchored: bool,
@@ -1166,7 +1164,6 @@ struct LayerParams<'a> {
     bayes_novel_read_anchored: bool,
     bayes_adaptive_target: bool,
     bayes_phat: Option<&'a BayesPhat>,
-    pas_priors: bool,
 }
 
 struct MassRow {
@@ -1325,13 +1322,12 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
         let mut containers: Vec<usize> = Vec::new();
         let mut fragment_of: Option<(usize, u32)> = None;
         if !annotated && (novel_ends_of_p[0] || novel_ends_of_p[1]) {
-            for g in 0..cand_paths.len() {
+            for (g, gp) in cand_paths.iter().enumerate() {
                 if g == k {
                     continue;
                 }
-                let Some(idx) = cand_paths[g].find_chain(&p.0) else { continue };
+                let Some(idx) = gp.find_chain(&p.0) else { continue };
                 containers.push(g);
-                let gp = cand_paths[g];
                 let sites = splice_sites(gp);
                 let mut internal = 0u32;
                 let mut unconf = 0u32;
@@ -1511,7 +1507,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                             continue;
                         };
                         let prof_lrt = raw_lrt - (n_shifted as f64) * end_bic;
-                        if best.map_or(true, |(_, bl)| prof_lrt > bl) {
+                        if best.is_none_or(|(_, bl)| prof_lrt > bl) {
                             best = Some((m, prof_lrt));
                         }
                     }
@@ -1610,7 +1606,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
     }
     // R3 phase-4: read-anchored end re-decision (E2/E3/E4). No-op under --end-anchor legacy.
     if lp.end_anchor {
-        read_anchored_end_redecision(l, graph, em, n_total, lp.eps, lp, false, &mut out.calls);
+        read_anchored_end_redecision(l, graph, lp, false, &mut out.calls);
     }
     // R3 phase-5: ONT end re-decision (N1-N4) on RAW assigned read termini. Only under
     // --end-anchor ont-anchored; a separate, platform-specific rule from the PacBio path above.
@@ -1622,7 +1618,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
     // read-anchored per-call rule (default) or graph-derived (`--bayes-novel-ends graph`).
     if lp.bayes {
         if lp.bayes_novel_read_anchored {
-            read_anchored_end_redecision(l, graph, em, n_total, lp.eps, lp, true, &mut out.calls);
+            read_anchored_end_redecision(l, graph, lp, true, &mut out.calls);
         }
         bayes_end_redecision(l, graph, lp, &mut out.calls);
     }
@@ -1708,8 +1704,8 @@ fn apply_catalog_tier_evidence(
     let is_jxn = |u: isobath_graph::SegId, v: isobath_graph::SegId| {
         matches!(graph.edge_kind(u, v), Some(EdgeKind::Junction { .. }))
     };
-    let mut jxn_reads: FxHashMap<(isobath_graph::SegId, isobath_graph::SegId), f64> = FxHashMap::default();
-    let mut pair_reads: FxHashMap<((isobath_graph::SegId, isobath_graph::SegId), (isobath_graph::SegId, isobath_graph::SegId)), f64> = FxHashMap::default();
+    let mut jxn_reads: FxHashMap<isobath_graph::JxnEdge, f64> = FxHashMap::default();
+    let mut pair_reads: FxHashMap<isobath_graph::JxnPair, f64> = FxHashMap::default();
     for c in &l.classes {
         let jxns: Vec<(isobath_graph::SegId, isobath_graph::SegId)> = c
             .chain
@@ -1769,79 +1765,6 @@ fn apply_catalog_tier_evidence(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// R3 phase-4 read-anchored end model (E2/E3/E4). Helpers: ln_gamma (Lanczos) and the regularized
-// lower incomplete gamma P(a,x), used for the Poisson upper tail P(Poisson(lam) >= k) = P(k, lam).
-// ---------------------------------------------------------------------------------------------
-fn ln_gamma(x: f64) -> f64 {
-    const G: [f64; 8] = [
-        676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,
-        12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
-    ];
-    if x < 0.5 {
-        // Reflection formula.
-        std::f64::consts::PI.ln() - (std::f64::consts::PI * x).sin().ln() - ln_gamma(1.0 - x)
-    } else {
-        let x = x - 1.0;
-        let mut a = 0.99999999999980993;
-        let t = x + 7.5;
-        for (i, &g) in G.iter().enumerate() {
-            a += g / (x + (i as f64) + 1.0);
-        }
-        0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
-    }
-}
-
-/// Regularized lower incomplete gamma P(a, x) = gamma(a, x) / Gamma(a). Numerical-Recipes gser/gcf.
-fn gammp(a: f64, x: f64) -> f64 {
-    if x <= 0.0 || a <= 0.0 {
-        return if x <= 0.0 { 0.0 } else { 1.0 };
-    }
-    let gln = ln_gamma(a);
-    if x < a + 1.0 {
-        // Series representation.
-        let mut ap = a;
-        let mut sum = 1.0 / a;
-        let mut del = sum;
-        for _ in 0..300 {
-            ap += 1.0;
-            del *= x / ap;
-            sum += del;
-            if del.abs() < sum.abs() * 1e-14 {
-                break;
-            }
-        }
-        sum * (-x + a * x.ln() - gln).exp()
-    } else {
-        // Continued fraction for Q(a,x) = 1 - P(a,x).
-        let fpmin = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / fpmin;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..300 {
-            let an = -(i as f64) * ((i as f64) - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < fpmin { d = fpmin; }
-            c = b + an / c;
-            if c.abs() < fpmin { c = fpmin; }
-            d = 1.0 / d;
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-14 { break; }
-        }
-        1.0 - (-x + a * x.ln() - gln).exp() * h
-    }
-}
-
-/// P(Poisson(lam) >= k) for continuous k >= 0.
-fn poisson_upper_tail(k: f64, lam: f64) -> f64 {
-    if k <= 0.0 { return 1.0; }
-    if lam <= 0.0 { return 0.0; }
-    gammp(k, lam).clamp(0.0, 1.0)
-}
-
 /// Genomic introns (donor, acceptor) of a segment path, from segment coordinates (gap detection).
 pub(crate) fn seg_path_introns(path: &[SegId], seg_lo: &FxHashMap<SegId, (i64, i64)>) -> Vec<(i64, i64)> {
     let mut iv: Vec<(i64, i64)> = path.iter().filter_map(|s| seg_lo.get(s).copied()).collect();
@@ -1862,14 +1785,6 @@ pub(crate) fn is_contig_sub(sub: &[(i64, i64)], sup: &[(i64, i64)]) -> bool {
     sup.windows(sub.len()).any(|w| w == sub)
 }
 
-/// R3 phase-4 E2/E3/E4: re-decide the ends of every already-reported chain from the reads assigned to
-/// it, with the annotation as a prior. Chain existence, pricing and the fit are untouched. Operates on
-/// the finished `calls` of one locus/operating point: for each intron chain that is reported
-/// (identified or representative), it selects which of the chain's already-generated end-variant paths
-/// (A5(c) x A3(c)) to report — promoting the read-anchored variant(s) that pass the gate and demoting
-/// the annotated-end variant when a clearly read-supported end wins — preserving the chain's reported
-/// mass. Only runs under --end-anchor read-anchored (legacy leaves `calls` untouched: bit-identical).
-#[allow(clippy::too_many_arguments)]
 /// Accumulated genomic read-ends of one chain: pos -> (weight, polyA weight), plus totals.
 struct ChainEnds {
     left: FxHashMap<i64, (f64, f64)>,
@@ -1886,9 +1801,9 @@ impl ChainEnds {
     fn right_near(&self, p: i64, tol: i64) -> f64 { Self::near(&self.right, p, tol) }
 }
 
-/// One candidate end atom on a side: (pos, pileup incl. a0 prior for annotated, is_annotated, has_read).
+/// One candidate end atom on a side: (pos, pileup incl. a0 prior for annotated, has_read).
 #[derive(Clone, Copy)]
-struct EndAtom { pos: i64, pileup: f64, has_read: bool, annotated: bool }
+struct EndAtom { pos: i64, pileup: f64, has_read: bool }
 
 /// Collapse a single-linkage cluster of read-end cells to (mode position, total weight, polyA weight).
 fn collapse_cluster(cells: &[(i64, f64, f64)]) -> (i64, f64, f64) {
@@ -1915,46 +1830,14 @@ fn build_atoms(read_clusters: &[(i64, f64, f64)], ann: &[i64], tol: i64, a0: f64
     }
     for &ap in ann {
         let r = ann_read.get(&ap).copied().unwrap_or(0.0);
-        atoms.push(EndAtom { pos: ap, pileup: r + a0, has_read: r >= 1.0, annotated: true });
+        atoms.push(EndAtom { pos: ap, pileup: r + a0, has_read: r >= 1.0 });
     }
     for (i, &(pos, w, _pa)) in read_clusters.iter().enumerate() {
         if !used[i] {
-            atoms.push(EndAtom { pos, pileup: w, has_read: w >= 1.0, annotated: false });
+            atoms.push(EndAtom { pos, pileup: w, has_read: w >= 1.0 });
         }
     }
     atoms
-}
-
-/// Select which end atoms of a side to report. The reference (outermost atom with pile-up >= m) is the
-/// full-length end and is always kept; every other atom is an APA alternate reported only if it passes
-/// the E3 gate (Poisson upper tail < alpha against the fitted truncation expectation, holds >= frac of
-/// the side's assigned end mass and >= m reads) AND its Poisson likelihood gain covers rho_end (E2).
-#[allow(clippy::too_many_arguments)]
-fn select_side_atoms(atoms: &[EndAtom], is_left: bool, ref_pos: i64, total: f64, n_chain: f64, m_side: f64,
-    em: &EndModel, eps: f64, win: f64, rho_end: f64, alpha: f64, frac: f64, m: f64, is_start: bool) -> Vec<i64> {
-    if atoms.is_empty() { return Vec::new(); }
-    let mut selected: Vec<i64> = vec![ref_pos];
-    let mut alt: Vec<(i64, f64)> = Vec::new();
-    for a in atoms {
-        if a.pos == ref_pos { continue; }
-        if !a.has_read { continue; }
-        let offset = (a.pos - ref_pos).abs() as f64;
-        if offset < 1.0 { continue; }
-        let mass = joint_truncation_window(em, is_start, offset - win / 2.0, offset + win / 2.0, total);
-        let exp = (1.0 - eps) * n_chain * mass;
-        let nk = a.pileup;
-        let p = poisson_upper_tail(nk, exp);
-        let lrt = if exp > 1e-12 && nk > 0.0 { nk * (nk / exp).ln() - (nk - exp) } else if nk > 0.0 { nk * 30.0 } else { 0.0 };
-        let pass = p < alpha && nk >= frac * m_side && nk >= m && lrt >= rho_end;
-        if pass { alt.push((a.pos, nk)); }
-    }
-    // Keep the strongest alternates (bound proliferation), farthest atoms first by pile-up.
-    let _ = is_left;
-    alt.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    for (pos, _) in alt.into_iter().take(2) {
-        if selected.iter().all(|&s| (s - pos).abs() > 1) { selected.push(pos); }
-    }
-    selected
 }
 
 /// R3 phase-4 E2/E3/E4: re-decide the ends of every already-reported chain from the reads assigned to
@@ -1964,16 +1847,17 @@ fn select_side_atoms(atoms: &[EndAtom], is_left: bool, ref_pos: i64, total: f64,
 /// report — promoting the read-anchored variant(s) that pass the gate and demoting the annotated-end
 /// variant when a clearly read-supported end wins — preserving the chain's reported mass. Only runs
 /// under --end-anchor read-anchored (legacy leaves `calls` untouched: bit-identical to r2dev_16).
-#[allow(clippy::too_many_arguments)]
-fn read_anchored_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, em: &EndModel, n_total: f64,
-    eps: f64, lp: &LayerParams, novel_only: bool, calls: &mut Vec<LayerCall>) {
+fn read_anchored_end_redecision(
+    l: &BuiltLocus,
+    graph: &SpliceGraph,
+    lp: &LayerParams,
+    novel_only: bool,
+    calls: &mut [LayerCall],
+) {
     let forward = l.spec.strand == '+';
     let tol = lp.end_cell_tol;
     let a0 = lp.a0_end;
     let m = lp.end_atom_m as f64;
-    let frac = lp.end_atom_frac;
-    let win = lp.snap_window;
-    let rho_end = lp.kappa_end * 0.5 * n_total.max(std::f64::consts::E).ln();
     let seg_lo: FxHashMap<SegId, (i64, i64)> = l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
     let reported_tier = |t: u8| t == TIER_IDENTIFIED || t == TIER_REPRESENTATIVE;
 
@@ -2038,8 +1922,7 @@ fn read_anchored_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, em: &EndMod
     let sum_intron: i64 = 0; // placeholder, per-chain below
     let _ = sum_intron;
 
-    for cidx in 0..chain_rep.len() {
-        let k = &chain_rep[cidx].0;
+    for (cidx, (k, _)) in chain_rep.iter().enumerate() {
         let idxs = &groups[k];
         let Some(e) = acc.get(&cidx) else { continue };
         if e.n <= 0.0 { continue; }
@@ -2177,7 +2060,7 @@ fn ont_decide(terms: &[OntTerm], ann: Option<i64>, is_three_prime: bool, outward
 /// pricing and the fixed-support fit are untouched; same-chain duplicates are merged by dedup_reported
 /// at report time; abundance is untouched. Only runs under --end-anchor ont-anchored.
 #[allow(clippy::too_many_arguments)]
-fn ont_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, _eps_layer: f64, lp: &LayerParams, calls: &mut Vec<LayerCall>) {
+fn ont_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, _eps_layer: f64, lp: &LayerParams, calls: &mut [LayerCall]) {
     let forward = l.spec.strand == '+';
     let tol = lp.end_cell_tol;   // 50-bp scorer cell (corroboration + jitter tolerance)
     let win = lp.end_cell_tol;   // 50-bp support window
@@ -2225,8 +2108,7 @@ fn ont_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, _eps_layer: f64, lp: 
         }
     }
 
-    for cidx in 0..chain_rep.len() {
-        let k = &chain_rep[cidx].0;
+    for (cidx, (k, _)) in chain_rep.iter().enumerate() {
         let idxs = groups[k].clone();
         let empty: Vec<OntTerm> = Vec::new();
         let lt = left.get(&cidx).unwrap_or(&empty);
@@ -2300,7 +2182,7 @@ impl BayesPhat {
         raw.clamp(1e-6, 1.0 - 1e-6)
     }
 }
-fn accumulate_bayes_phat_annot(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
+pub(crate) fn accumulate_bayes_phat_annot(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
     let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
     if l.annotated_paths.is_empty() {
         return acc;
@@ -2336,7 +2218,8 @@ fn accumulate_bayes_phat_annot(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2]
         }
         let ann_left = ex[0].0;
         let ann_right = ex.last().unwrap().1;
-        let sides: [(usize, &Vec<(i64, f64)>, i64); 2] = if forward {
+        type SideTermRef<'a> = (usize, &'a [(i64, f64)], i64);
+        let sides: [SideTermRef<'_>; 2] = if forward {
             [(0, &left, ann_left), (1, &right, ann_right)]
         } else {
             [(0, &right, ann_right), (1, &left, ann_left)]
@@ -2353,7 +2236,7 @@ fn accumulate_bayes_phat_annot(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2]
     acc
 }
 
-fn accumulate_bayes_phat_denovo(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
+pub(crate) fn accumulate_bayes_phat_denovo(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
     let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
     let Some(ap) = crate::calibration::denovo_calibration_path(l, 20) else { return acc; };
     let graph = SpliceGraph::from_export(&l.graph);
@@ -2407,7 +2290,7 @@ fn accumulate_bayes_phat_denovo(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2
     acc
 }
 
-fn merge_bayes_counts(mut a: [[(f64, f64); 5]; 2], b: [[(f64, f64); 5]; 2]) -> [[(f64, f64); 5]; 2] {
+pub(crate) fn merge_bayes_counts(mut a: [[(f64, f64); 5]; 2], b: [[(f64, f64); 5]; 2]) -> [[(f64, f64); 5]; 2] {
     for s in 0..2 {
         for bi in 0..5 {
             a[s][bi].0 += b[s][bi].0;
@@ -2417,7 +2300,7 @@ fn merge_bayes_counts(mut a: [[(f64, f64); 5]; 2], b: [[(f64, f64); 5]; 2]) -> [
     a
 }
 
-fn finalize_bayes_phat(mut counts: [[(f64, f64); 5]; 2], denovo_counts: [[(f64, f64); 5]; 2]) -> BayesPhat {
+pub(crate) fn finalize_bayes_phat(mut counts: [[(f64, f64); 5]; 2], denovo_counts: [[(f64, f64); 5]; 2]) -> BayesPhat {
     let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| counts[s][b].1)).sum();
     if annot_den < 200.0 {
         counts = merge_bayes_counts(counts, denovo_counts);
@@ -2435,6 +2318,7 @@ fn finalize_bayes_phat(mut counts: [[(f64, f64); 5]; 2], denovo_counts: [[(f64, 
 /// reads whose intron chain is a contiguous sub-chain of the annotated chain and that reach its terminal
 /// exon on a side; if that annotated end is corroborated (≥1 such terminus within `tol`), add the
 /// terminus counts (numerator within `tol`, denominator all) to the side's length bin.
+#[cfg(test)]
 pub(crate) fn estimate_bayes_phat(loci: &[BuiltLocus], tol: i64) -> BayesPhat {
     let zero = [[(0.0f64, 0.0f64); 5]; 2];
     let counts = loci.par_iter().map(|l| accumulate_bayes_phat_annot(l, tol)).reduce(|| zero, merge_bayes_counts);
@@ -2467,6 +2351,7 @@ pub(crate) fn bayes_select_target(terms: &[OntTerm], outward_hi: bool, plateau: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64, adaptive: bool, b3_seq_logodds: Option<&dyn Fn(i64) -> f64>) -> Option<i64> {
     if terms.is_empty() { return None; }
     let plateau: f64 = terms.iter().map(|t| t.w).sum();
@@ -2486,6 +2371,7 @@ fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win
     }
 }
 
+#[cfg(test)]
 fn bayes_decide(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64) -> Option<i64> {
     bayes_decide_ext(terms, ann, outward_hi, tol, win, pi, phat, false, None)
 }
@@ -2493,7 +2379,7 @@ fn bayes_decide(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i6
 /// chain's ends, per side independently, from the raw assigned termini (theta-split), using the run's
 /// self-calibrated p̂ and prior π. Novel chains are skipped (handled by the read-anchored novel pass or
 /// left graph-derived per `--bayes-novel-ends`). Abundance/chain/fit untouched; dedup at report time.
-fn bayes_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, lp: &LayerParams, calls: &mut Vec<LayerCall>) {
+fn bayes_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, lp: &LayerParams, calls: &mut [LayerCall]) {
     let forward = l.spec.strand == '+';
     let tol = lp.end_cell_tol;
     let win = lp.end_cell_tol;
@@ -2536,8 +2422,7 @@ fn bayes_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, lp: &LayerParams, c
         }
     }
 
-    for cidx in 0..chain_rep.len() {
-        let k = &chain_rep[cidx].0;
+    for (cidx, (k, _)) in chain_rep.iter().enumerate() {
         let idxs = groups[k].clone();
         let empty: Vec<OntTerm> = Vec::new();
         let lt = left.get(&cidx).unwrap_or(&empty);
@@ -2674,17 +2559,19 @@ pub(crate) fn same_chain_profile_subpaths(
     res
 }
 
+type DedupResult = (
+    std::collections::HashSet<usize>,
+    std::collections::HashMap<usize, (f64, f64)>,
+    std::collections::HashMap<usize, Vec<String>>,
+    std::collections::HashMap<usize, usize>,
+);
+
 fn dedup_reported(
     calls: &[LayerCall],
     tol: i64,
     end_min_dist: i64,
     collapse_denovo_chain: bool,
-) -> (
-    std::collections::HashSet<usize>,
-    std::collections::HashMap<usize, (f64, f64)>,
-    std::collections::HashMap<usize, Vec<String>>,
-    std::collections::HashMap<usize, usize>,
-) {
+) -> DedupResult {
     use std::collections::{HashMap, HashSet};
     let mut suppressed: HashSet<usize> = HashSet::new();
     let mut extra: HashMap<usize, (f64, f64)> = HashMap::new();
@@ -2971,7 +2858,8 @@ pub(crate) fn seed_observed_chains(
         }
     }
     // Group read classes by exact multi-exon intron chain, keeping total count and outermost segments.
-    let mut by_sig: FxHashMap<Vec<(isobath_graph::SegId, isobath_graph::SegId)>, (f64, Vec<isobath_graph::SegId>)> = FxHashMap::default();
+    type JxnSig = Vec<isobath_graph::JxnEdge>;
+    let mut by_sig: FxHashMap<JxnSig, (f64, Vec<isobath_graph::SegId>)> = FxHashMap::default();
     for c in classes {
         if c.chain.len() < 2 { continue; }
         let sig = jxn_sig(&c.chain);
@@ -3030,7 +2918,7 @@ pub(crate) fn seed_observed_chains(
     };
 
     let mut seed_set: FxHashSet<Path> = seed.iter().cloned().collect();
-    let mut base_chains: Vec<(Vec<(isobath_graph::SegId, isobath_graph::SegId)>, f64, Vec<isobath_graph::SegId>)> = Vec::new();
+    let mut base_chains: Vec<(JxnSig, f64, Vec<isobath_graph::SegId>)> = Vec::new();
     for (sig, (cnt, chain)) in items {
         if sig.len() >= 2 && base_chains.len() < 128 {
             base_chains.push((sig.clone(), cnt, chain.clone()));
@@ -3060,13 +2948,13 @@ pub(crate) fn seed_observed_chains(
         let mut n_added = 0usize;
         for _round in 0..MAX_ROUNDS {
             if n_added >= MAX_BRIDGES { break; }
-            let mut by_prefix2: FxHashMap<((isobath_graph::SegId, isobath_graph::SegId), (isobath_graph::SegId, isobath_graph::SegId)), Vec<usize>> = FxHashMap::default();
+            let mut by_prefix2: FxHashMap<isobath_graph::JxnPair, Vec<usize>> = FxHashMap::default();
             for (bi, (bsig, _, _)) in base_chains.iter().enumerate() {
                 if bsig.len() >= 2 {
                     by_prefix2.entry((bsig[0], bsig[1])).or_default().push(bi);
                 }
             }
-            let mut candidates: FxHashMap<Vec<(isobath_graph::SegId, isobath_graph::SegId)>, (f64, Vec<isobath_graph::SegId>)> = FxHashMap::default();
+            let mut candidates: FxHashMap<JxnSig, (f64, Vec<isobath_graph::SegId>)> = FxHashMap::default();
             for (ai, (asig, acnt, achain)) in base_chains.iter().enumerate() {
                 let alen = asig.len();
                 if alen < 2 { continue; }
@@ -3350,20 +3238,20 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let mut txt = String::from("# R3 phase-7 self-calibrated end-completeness p_hat (B1-corroborated annotated ends)\n");
             txt.push_str(&format!("end_prior_err_pi\t{}\n", a.end_prior_err));
             txt.push_str("side\tlen_bin\tnum_within_50bp\tdenom_terminal_exon_reads\tphat\n");
-            for s in 0..2 {
-                for b in 0..5 {
+            for (s, side_label) in side_labels.iter().enumerate() {
+                for (b, bin_label) in bin_labels.iter().enumerate() {
                     let (num, den) = ph.counts[s][b];
                     let p = if den >= 1.0 { num / den } else { ph.pooled[s] };
-                    txt.push_str(&format!("{}\t{}\t{:.1}\t{:.1}\t{:.6}\n", side_labels[s], bin_labels[b], num, den, p));
+                    txt.push_str(&format!("{side_label}\t{bin_label}\t{num:.1}\t{den:.1}\t{p:.6}\n"));
                 }
-                txt.push_str(&format!("{}\tpooled\t-\t-\t{:.6}\n", side_labels[s], ph.pooled[s]));
+                txt.push_str(&format!("{side_label}\tpooled\t-\t-\t{:.6}\n", ph.pooled[s]));
             }
             std::fs::write(format!("{}.bayes_phat.txt", a.out.display()), txt)?;
             tracing::info!(pi=a.end_prior_err, phat5_pooled=ph.pooled[0], phat3_pooled=ph.pooled[1], "bayes end model: self-calibrated p_hat");
         }
         Some(ph)
     } else { None };
-    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", kappa_end: a.kappa_end, alpha_end: a.alpha_end, a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_atom_frac: a.end_atom_frac, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref(), pas_priors: a.pas_priors };
+    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref() };
 
     let lambdas = crate::validation::list("lambda",&a.lambda,false)?;
     let mut priors: Vec<(String, f64, f64)> = if a.include_free { vec![("free".to_string(), 1.0, 0.0)] } else { Vec::new() };
@@ -3498,9 +3386,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         format!("{}.lambda{}.{}.gtf", a.out.display(), key.0, key.1)
     };
     let open_gtf = |gtfs: &mut std::collections::BTreeMap<(String, String), BufWriter<File>>, key: (String, String)| -> anyhow::Result<()> {
-        if !gtfs.contains_key(&key) {
-            let f = File::create(gtf_path_for(&key))?;
-            gtfs.insert(key, BufWriter::new(f));
+        if let std::collections::btree_map::Entry::Vacant(e) = gtfs.entry(key) {
+            let f = File::create(gtf_path_for(e.key()))?;
+            e.insert(BufWriter::new(f));
         }
         Ok(())
     };
@@ -3591,7 +3479,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let heavy_indices: FxHashSet<usize> = heavy_loci.iter().map(|(_, idx, _)| *idx).collect();
 
     enum WorkItem {
-        Heavy(usize, BuiltLocus),
+        Heavy(usize, Box<BuiltLocus>),
         Raw(usize, String),
     }
     struct DoneItem {
@@ -3624,7 +3512,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     std::thread::scope(|scope| -> anyhow::Result<()> {
         let reader_handle = scope.spawn(move || -> anyhow::Result<()> {
             for (_, idx, locus) in heavy_loci {
-                if tx_work.send(WorkItem::Heavy(idx, locus)).is_err() {
+                if tx_work.send(WorkItem::Heavy(idx, Box::new(locus))).is_err() {
                     return Ok(());
                 }
             }
@@ -3639,10 +3527,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 if n == 0 {
                     break;
                 }
-                if !heavy_indices.contains(&idx) {
-                    if tx_work.send(WorkItem::Raw(idx, line)).is_err() {
-                        break;
-                    }
+                if !heavy_indices.contains(&idx) && tx_work.send(WorkItem::Raw(idx, line)).is_err() {
+                    break;
                 }
                 idx += 1;
             }
@@ -3972,7 +3858,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 }
             };
             // R4 WS2: build pairwise-phased consecutive-junction set when --phase-junction-pairs is enabled.
-            let phased_allowed: Option<FxHashSet<((isobath_graph::SegId, isobath_graph::SegId), (isobath_graph::SegId, isobath_graph::SegId))>> = if a.phase_junction_pairs {
+            let phased_allowed: Option<FxHashSet<isobath_graph::JxnPair>> = if a.phase_junction_pairs {
                 let mut set = FxHashSet::default();
                 if let Some(ref pairs) = l.phased_junction_pairs {
                     for &(u1, v1, u2, v2, cnt, is_ann) in pairs {
@@ -3988,7 +3874,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                         let jxns: Vec<_> = ap.0.windows(2).filter(|w| is_jxn(w[0], w[1])).map(|w| (w[0], w[1])).collect();
                         for pw in jxns.windows(2) { set.insert((pw[0], pw[1])); }
                     }
-                    let mut pcnt: FxHashMap<((isobath_graph::SegId, isobath_graph::SegId), (isobath_graph::SegId, isobath_graph::SegId)), f64> = FxHashMap::default();
+                    let mut pcnt: FxHashMap<isobath_graph::JxnPair, f64> = FxHashMap::default();
                     for c in &l.classes {
                         let jxns: Vec<_> = c.chain.windows(2).filter(|w| is_jxn(w[0], w[1])).map(|w| (w[0], w[1])).collect();
                         for pw in jxns.windows(2) { *pcnt.entry((pw[0], pw[1])).or_insert(0.0) += c.count; }
@@ -4352,7 +4238,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             solve_pb_ref.inc(1);
             let columns = result.4.iter().map(|r| r.n_candidates).max().unwrap_or(0);
             tracing::debug!(locus=%l.spec.id,classes=l.classes.len(),columns,seconds=timer.elapsed().as_secs_f64(),"locus solve completed");
-            if done % 1000 == 0 || done == n_total_loci { tracing::info!(completed=done,total=n_total_loci,elapsed_seconds=t_solve.elapsed().as_secs_f64(),"locus solve progress"); }
+            if done.is_multiple_of(1000) || done == n_total_loci { tracing::info!(completed=done,total=n_total_loci,elapsed_seconds=t_solve.elapsed().as_secs_f64(),"locus solve progress"); }
             if timing.total_micros >= 30_000_000 {
                 tracing::info!(locus=%l.spec.id,classes=l.classes.len(),graph_paths=l.n_paths,columns=timing.n_candidates,
                     total_seconds=timing.total_micros as f64/1e6,candidate_seconds=timing.candidate_generation_micros as f64/1e6,
@@ -4381,7 +4267,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                         Err(_) => break,
                     };
                     let out = match item {
-                        WorkItem::Heavy(idx, locus) => solve_one_ref(idx, locus),
+                        WorkItem::Heavy(idx, locus) => solve_one_ref(idx, *locus),
                         WorkItem::Raw(idx, raw) => serde_json::from_str::<BuiltLocus>(&raw)
                             .with_context(|| format!("{}:{}: invalid locus JSON", loci_path_ref.display(), idx + 1))
                             .and_then(|locus| solve_one_ref(idx, locus)),
@@ -4761,64 +4647,6 @@ mod refinement_tests {
 mod end_anchor_tests {
     use super::*;
 
-    fn em() -> EndModel {
-        EndModel { t5: 0.5, t3: 0.5, polya_sens: 0.85, polya_fp: 0.02, scale5: 100.0, scale3: 100.0,
-            mixture5: None, case_weights: None, k5: None, k3: None }
-    }
-
-    // E3 helper: the Poisson upper tail behaves as a significance.
-    #[test]
-    fn e3_poisson_upper_tail_is_a_significance() {
-        assert!((poisson_upper_tail(0.0, 5.0) - 1.0).abs() < 1e-12);
-        assert_eq!(poisson_upper_tail(5.0, 0.0), 0.0);          // a pile-up against zero expectation is fully significant
-        assert!(poisson_upper_tail(10.0, 2.0) < 1e-3);          // 10 reads where 2 expected: significant
-        assert!(poisson_upper_tail(2.0, 2.0) > 0.1);            // at expectation: not significant
-        // Monotone: more observed reads at a fixed expectation is at least as significant.
-        assert!(poisson_upper_tail(20.0, 2.0) <= poisson_upper_tail(10.0, 2.0));
-    }
-
-    // E3 gate: an interior atom far above the truncation expectation is admitted; one that only meets
-    // the truncation expectation, or holds too small a share of the side mass, or too few reads, is not.
-    #[test]
-    fn e3_gate_admits_supported_interior_end_only() {
-        let em = em();
-        let refp = 1000i64;
-        let mk = |atoms: Vec<EndAtom>, pileup_side_mass: f64, m: f64| {
-            select_side_atoms(&atoms, false, refp, 1000.0, 100.0, pileup_side_mass, &em, 0.0, 100.0,
-                /*rho_end*/ 1.0, /*alpha*/ 1e-3, /*frac*/ 0.02, m, /*is_start*/ false)
-        };
-        let refa = EndAtom { pos: refp, pileup: 100.0, has_read: true, annotated: false };
-        // Strong interior atom at offset 500: passes.
-        let strong = EndAtom { pos: 500, pileup: 60.0, has_read: true, annotated: false };
-        let sel = mk(vec![refa, strong], 100.0, 3.0);
-        assert!(sel.contains(&500) && sel.contains(&refp), "strong interior end admitted: {sel:?}");
-        // Same atom but it holds too little of the side mass (frac gate): rejected.
-        let sel = mk(vec![refa, strong], 10_000.0, 3.0);
-        assert_eq!(sel, vec![refp], "frac gate rejects a small-share end: {sel:?}");
-        // Too few reads (m gate): rejected.
-        let weak = EndAtom { pos: 500, pileup: 2.0, has_read: true, annotated: false };
-        let sel = mk(vec![refa, weak], 100.0, 3.0);
-        assert_eq!(sel, vec![refp], "m gate rejects a 2-read end: {sel:?}");
-    }
-
-    // E2 penalty accounting: rho_end scales as kappa*0.5*ln(N), and an interior atom whose Poisson
-    // likelihood gain is below rho_end is rejected while the same atom passes under a smaller penalty.
-    #[test]
-    fn e2_end_penalty_gates_on_poisson_likelihood_gain() {
-        let em = em();
-        let refp = 1000i64;
-        let atoms = vec![EndAtom { pos: refp, pileup: 100.0, has_read: true, annotated: false },
-                         EndAtom { pos: 500, pileup: 60.0, has_read: true, annotated: false }];
-        let sel_cheap = select_side_atoms(&atoms, false, refp, 1000.0, 100.0, 100.0, &em, 0.0, 100.0, 1.0, 1e-3, 0.02, 3.0, false);
-        assert!(sel_cheap.contains(&500), "cheap end penalty admits the alternate: {sel_cheap:?}");
-        let sel_dear = select_side_atoms(&atoms, false, refp, 1000.0, 100.0, 100.0, &em, 0.0, 100.0, 1e12, 1e-3, 0.02, 3.0, false);
-        assert_eq!(sel_dear, vec![refp], "a prohibitive end penalty rejects the alternate: {sel_dear:?}");
-        // rho scaling: kappa*0.5*ln(N).
-        let rho = |kappa: f64, n: f64| kappa * 0.5 * n.max(std::f64::consts::E).ln();
-        assert!((rho(2.0, 800.0) - 2.0 * 0.5 * (800.0f64).ln()).abs() < 1e-12);
-        assert!(rho(4.0, 800.0) > rho(1.0, 800.0));
-    }
-
     // E3 annotation-as-prior: a read cluster within tol of an annotated end merges into the annotated
     // position (a snap for the graph atom set) and the annotated end carries the a0-read prior; a read
     // cluster far from any annotated end stays its own non-annotated atom with no prior.
@@ -4923,12 +4751,11 @@ mod ont_end_tests {
             link_min_reads: 0.0, end_min_polya: 0.0, min_unique: 0.0, intervals: false,
             interval_delta: 0.0, min_share: 0.0, novel_min_theta: 0.0, end_min_dist: 0.0,
             end_splice_tol: 0, annotated_delta_scale: 1.0, annotated_unique_read: true,
-            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-3, a0_end: 5.0, end_atom_m: 3,
-            end_atom_frac: 0.02, end_cell_tol: 50,
+            end_anchor: false, a0_end: 5.0, end_atom_m: 3, end_cell_tol: 50,
             ont_anchored: true, k_ont: 3, eps_ont: 0.05, k_pa: 3,
             ont_novel_ends_anchored: true,
             catalog_tier: false, catalog_evidence: false, catalog_min_count: 2.0, catalog_min_theta: 0.0,
-            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None, pas_priors: false,
+            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None,
         }
     }
 
@@ -4946,11 +4773,12 @@ mod ont_end_tests {
         g.add_source(0, true); g.add_sink(1, true);
         g.add_edge(0, 1, EdgeKind::Junction { annotated: true });
         let export = g.export();
-        let mut classes: Vec<ReadClass> = Vec::new();
-        // Three full-length reads: 5' terminus at 50 (beyond the annotation at 200), 3' at 500.
-        classes.push(ReadClass { chain: vec![0, 1], polya: true, count: 3.0, gstart_q: 50, gend_q: 500,
-            n_reads: 3, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true,
-            start_off: 0, end_off: 0, termini: vec![(50, 500), (52, 500), (48, 500)] });
+        let classes: Vec<ReadClass> = vec![
+            // Three full-length reads: 5' terminus at 50 (beyond the annotation at 200), 3' at 500.
+            ReadClass { chain: vec![0, 1], polya: true, count: 3.0, gstart_q: 50, gend_q: 500,
+                n_reads: 3, alts: vec![], err_alts: vec![], junction_error: 0.0, at_start: true, at_end: true,
+                start_off: 0, end_off: 0, termini: vec![(50, 500), (52, 500), (48, 500)] },
+        ];
         let l = BuiltLocus {
             observation_version: 2, end_overhang_tol: 0, n_end_overhang_corrected: 0,
             junction_correction: None,
@@ -5273,7 +5101,7 @@ mod ont_end_tests {
         let seg_lens: Vec<f64> = vec![2478.0, 1787.0, 1129.0];
         let full_path = Path(vec![0, 1, 2]);
         // Confirm baseline fixed-end identify() drops it with negative LRT!
-        let lik0 = layer_matrix("graph-walk", &em, &classes, &[full_path.clone()], &seg_lens, 5394.0, 0.196, &export, Some(&q), None);
+        let lik0 = layer_matrix("graph-walk", &em, &classes, std::slice::from_ref(&full_path), &seg_lens, 5394.0, 0.196, &export, Some(&q), None);
         let id0 = isobath_solve::identify(&lik0, &[CandInfo { annotated: true, ..CandInfo::default() }], &IdentifyConfig { delta: 0.5 * 22.0_f64.ln(), annotated_delta_scale: 0.5, intervals: false, ..IdentifyConfig::default() });
         assert_eq!(id0.tier[0], TIER_NONE, "baseline rigid-end identify should drop APA-shifted mono-exon");
         assert!(id0.lrt[0] < 0.0, "baseline LRT should be negative, got {}", id0.lrt[0]);
@@ -5305,14 +5133,14 @@ mod ont_end_tests {
             link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
             interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
             end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
-            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-6, a0_end: 5.0, end_atom_m: 3,
-            end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            end_anchor: false, a0_end: 5.0, end_atom_m: 3,
+            end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
         };
         let out = identify_locus(
-            &locus, &g, &[full_path.clone()], &[0], 64.0, "g0", &em, &seg_lens, 5394.0,
+            &locus, &g, std::slice::from_ref(&full_path), &[0], 64.0, "g0", &em, &seg_lens, 5394.0,
             &lp, &q, None, false, &[], 0.0,
         );
         assert_eq!(out.calls.len(), 1);
@@ -5451,11 +5279,11 @@ mod ont_end_tests {
             link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
             interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
             end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
-            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-6, a0_end: 5.0, end_atom_m: 3,
-            end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            end_anchor: false, a0_end: 5.0, end_atom_m: 3,
+            end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), ghost.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
@@ -5524,11 +5352,11 @@ mod ont_end_tests {
             link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
             interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
             end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
-            end_anchor: false, kappa_end: 2.0, alpha_end: 1e-6, a0_end: 5.0, end_atom_m: 3,
-            end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            end_anchor: false, a0_end: 5.0, end_atom_m: 3,
+            end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), novel_with_unique.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,

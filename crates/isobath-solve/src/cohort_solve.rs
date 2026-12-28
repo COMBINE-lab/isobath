@@ -117,6 +117,7 @@ fn cohort_fit_with_compat(
 
 /// Refit only samples where `changed_paths` have positive compatibility; unaffected samples
 /// reuse their exact `prev` fit verbatim with zero work.
+#[allow(clippy::too_many_arguments)]
 fn cohort_fit_incremental(
     liks: &[&LikMatrix],
     compats: &[Vec<f64>],
@@ -204,8 +205,8 @@ fn pooled_mass(liks: &[&LikMatrix], fits: &[Fit], np: usize) -> Vec<f64> {
     for (lik, f) in liks.iter().zip(fits) {
         let n = lik.total_count();
         if n <= 0.0 { continue; }
-        for p in 0..np {
-            mass[p] += n * f.theta[p];
+        for (m, &th) in mass.iter_mut().zip(&f.theta) {
+            *m += n * th;
         }
     }
     mass
@@ -249,6 +250,7 @@ fn cohort_greedy_cover(liks: &[&LikMatrix], cfg: EmConfig, seed: Option<usize>) 
     support
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cohort_local_search(
     liks: &[&LikMatrix],
     compats: &[Vec<f64>],
@@ -906,7 +908,7 @@ pub fn cohort_identify(
     for lik in liks {
         if lik.total_count() == 0.0 { continue; }
         let u = lik.unique_counts(&active);
-        for p in 0..np { out.n_unique_total[p] += u[p]; }
+        for (dst, &val) in out.n_unique_total.iter_mut().zip(&u) { *dst += val; }
     }
     let delta = cfg.delta + if cfg.ebic_gamma > 0.0 { cfg.ebic_gamma * (support.len() as f64).ln() } else { 0.0 };
     out.delta = delta;
@@ -925,9 +927,9 @@ pub fn cohort_identify(
             sum_sample_reads += nk;
             let (assigned, bg, _unexp) = posterior_read_counts(lik, &sf.theta, sf.eps);
             out.sample_background_reads[k] = bg;
-            for p in 0..np {
+            for (p, &a) in assigned.iter().enumerate() {
                 out.pooled_theta[p] += nk * sf.theta[p];
-                out.pooled_assigned_reads[p] += assigned[p];
+                out.pooled_assigned_reads[p] += a;
             }
             out.sample_assigned_reads[k] = assigned;
         }
@@ -963,7 +965,7 @@ pub fn cohort_identify(
     for &p in &support {
         let (d, per_s) = cohort_drop_lrt(&[p]);
         out.lrt[p] = d;
-        for k in 0..k_samples { out.sample_lrt[k][p] = per_s[k]; }
+        for (row, &val) in out.sample_lrt.iter_mut().zip(&per_s) { row[p] = val; }
         // Novel abundance floor: pass if EITHER pooled theta OR any individual sample's theta clears it
         // (so a real condition-specific isoform expressed in 1 of K samples is never suppressed by K).
         let max_sample_theta = (0..k_samples).map(|k| out.sample_theta[k][p]).fold(0.0_f64, f64::max);

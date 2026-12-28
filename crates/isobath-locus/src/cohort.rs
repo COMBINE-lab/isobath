@@ -22,9 +22,9 @@ pub struct CohortLocus {
     /// Union of annotated paths representable in the unified graph.
     pub annotated_paths: Vec<(String, Path)>,
     /// Union of original micro-intron-collapsed annotated exons, if any.
-    pub annotated_original_exons: Option<Vec<(String, Vec<(i64, i64)>)>>,
+    pub annotated_original_exons: Option<crate::AnnotatedOriginalExons>,
     /// Union of consecutive-junction phasing pairs `(u1, v1, u2, v2, total_reads, annotated)`.
-    pub phased_junction_pairs: Vec<(SegId, SegId, SegId, SegId, u32, bool)>,
+    pub phased_junction_pairs: Vec<crate::PhasedJunctionPair>,
     /// Union of sequence-aware junction metadata (if present in any sample).
     pub junction_seq_meta: Option<Vec<JunctionSeqMeta>>,
     /// Union of 3' downstream A-richness metadata (if present in any sample).
@@ -348,6 +348,89 @@ pub fn merge_cohort_locus(n_samples: usize, members: &[(usize, &BuiltLocus)]) ->
     }
 }
 
+/// Lightweight locus metadata for two-pass streaming cohort grouping.
+#[derive(Clone, Debug)]
+pub struct CohortLocusStub {
+    pub sample_idx: usize,
+    pub line_idx: usize,
+    pub id: String,
+    pub chrom: String,
+    pub strand: char,
+    pub start: i64,
+    pub end: i64,
+    pub is_novel: bool,
+}
+
+/// Deterministic cohort group plan produced from `CohortLocusStub` metadata alone.
+#[derive(Clone, Debug)]
+pub struct PlannedCohortGroup {
+    pub group_id: usize,
+    /// When `Some(nl_idx)`, rename merged locus id to `CNL{nl_idx}_{chrom}_{strand}_{start}_{end}`.
+    pub novel_idx: Option<usize>,
+    /// Exact `(sample_idx, line_idx)` member list in canonical `group_cohort_loci` order.
+    pub members: Vec<(usize, usize)>,
+}
+
+/// Plan deterministic cohort locus groups from lightweight per-sample metadata without holding
+/// full `BuiltLocus` structs in RAM. Produces the exact same grouping, canonical order, member
+/// order, and `CNL` indices as `group_cohort_loci`.
+pub fn plan_cohort_groups(stubs: &[CohortLocusStub]) -> Vec<PlannedCohortGroup> {
+    let mut by_id: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+    let mut novel_by_cs: FxHashMap<(&str, char), Vec<&CohortLocusStub>> = FxHashMap::default();
+    for st in stubs {
+        if st.is_novel {
+            novel_by_cs.entry((st.chrom.as_str(), st.strand)).or_default().push(st);
+        } else {
+            by_id.entry(st.id.as_str()).or_default().push((st.sample_idx, st.line_idx));
+        }
+    }
+    let mut out = Vec::with_capacity(by_id.len());
+    let mut ids: Vec<&str> = by_id.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let members = by_id.remove(id).unwrap();
+        let group_id = out.len();
+        out.push(PlannedCohortGroup { group_id, novel_idx: None, members });
+    }
+    let mut cs_keys: Vec<(&str, char)> = novel_by_cs.keys().copied().collect();
+    cs_keys.sort_unstable();
+    let mut nl_idx = 0usize;
+    for key in cs_keys {
+        let mut items = novel_by_cs.remove(&key).unwrap();
+        items.sort_by_key(|st| (st.start, st.end));
+        let mut cur_end = i64::MIN;
+        let mut cluster: Vec<(usize, usize)> = Vec::new();
+        let mut seen_samples: FxHashSet<usize> = FxHashSet::default();
+        for item in items {
+            if !cluster.is_empty() && item.start >= cur_end {
+                let group_id = out.len();
+                out.push(PlannedCohortGroup {
+                    group_id,
+                    novel_idx: Some(nl_idx),
+                    members: std::mem::take(&mut cluster),
+                });
+                nl_idx += 1;
+                seen_samples.clear();
+                cur_end = i64::MIN;
+            }
+            if seen_samples.insert(item.sample_idx) {
+                cur_end = cur_end.max(item.end);
+                cluster.push((item.sample_idx, item.line_idx));
+            }
+        }
+        if !cluster.is_empty() {
+            let group_id = out.len();
+            out.push(PlannedCohortGroup {
+                group_id,
+                novel_idx: Some(nl_idx),
+                members: cluster,
+            });
+            nl_idx += 1;
+        }
+    }
+    out
+}
+
 /// Group per-sample built loci across `n_samples` cohorts:
 /// - Annotated loci match by exact `spec.id`.
 /// - De novo novel loci (`spec.transcripts.is_empty()`) cluster by `(chrom, strand)` span overlap.
@@ -444,14 +527,14 @@ mod tests {
         let txs = vec![tx("t1", '+', vec![(100, 300), (500, 700)])];
         let loci = cluster_loci(&txs);
         // Sample 0 has a novel 5' start at 200 (splits exon 1 into [100,200) and [200,300)).
-        let r0 = vec![
+        let r0 = [
             mk_read(vec![(100, 300), (500, 700)], true),
             mk_read(vec![(200, 300), (500, 700)], true),
             mk_read(vec![(200, 300), (500, 700)], true),
             mk_read(vec![(200, 300), (500, 700)], true),
         ];
         // Sample 1 has only the full-length annotated transcript + a novel splice junction (300->600).
-        let r1 = vec![
+        let r1 = [
             mk_read(vec![(100, 300), (500, 700)], true),
             mk_read(vec![(100, 300), (600, 700)], true),
             mk_read(vec![(100, 300), (600, 700)], true),
@@ -468,5 +551,62 @@ mod tests {
         assert_eq!(merged.annotated_paths[0].1, Path(vec![0, 1, 2, 3]));
         assert!(ug.contains_path(&Path(vec![1, 2, 3])), "sample 0 novel start path valid in union graph");
         assert!(ug.contains_path(&Path(vec![0, 1, 3])), "sample 1 novel splice path valid in union graph");
+    }
+
+    #[test]
+    fn plan_cohort_groups_matches_group_cohort_loci_identically() {
+        let txs = vec![
+            tx("t1", '+', vec![(100, 300), (500, 700)]),
+            tx("t2", '+', vec![(2000, 2200), (2400, 2600)]),
+        ];
+        let loci = cluster_loci(&txs);
+        let r_a = vec![mk_read(vec![(100, 300), (500, 700)], true); 3];
+        let r_b = vec![mk_read(vec![(2000, 2200), (2400, 2600)], true); 3];
+        let p = LocusParams::default();
+        let b0_a = build_locus(&loci[0], &txs, &r_a.iter().collect::<Vec<_>>(), &p, None);
+        let b0_b = build_locus(&loci[1], &txs, &r_b.iter().collect::<Vec<_>>(), &p, None);
+        let b1_a = build_locus(&loci[0], &txs, &r_a.iter().collect::<Vec<_>>(), &p, None);
+
+        // Add overlapping & disjoint novel loci across 2 samples + a same-sample overlapping duplicate.
+        let nl0 = LocusSpec { id: "NL0".into(), chrom: "chr1".into(), strand: '+', start: 5000, end: 5500, transcripts: vec![] };
+        let nl0_dup = LocusSpec { id: "NL1".into(), chrom: "chr1".into(), strand: '+', start: 5200, end: 5600, transcripts: vec![] };
+        let nl1 = LocusSpec { id: "NL0".into(), chrom: "chr1".into(), strand: '+', start: 5100, end: 5700, transcripts: vec![] };
+        let nl2 = LocusSpec { id: "NL1".into(), chrom: "chr1".into(), strand: '-', start: 8000, end: 8500, transcripts: vec![] };
+        let rn = vec![mk_read(vec![(5000, 5200), (5300, 5500)], true); 2];
+        let bn0 = build_locus(&nl0, &[], &rn.iter().collect::<Vec<_>>(), &p, None);
+        let bn0_dup = build_locus(&nl0_dup, &[], &rn.iter().collect::<Vec<_>>(), &p, None);
+        let bn1 = build_locus(&nl1, &[], &rn.iter().collect::<Vec<_>>(), &p, None);
+        let bn2 = build_locus(&nl2, &[], &rn.iter().collect::<Vec<_>>(), &p, None);
+
+        let sample_loci = vec![vec![b0_b, bn0, b0_a, bn0_dup], vec![bn2, b1_a, bn1]];
+        let expected = group_cohort_loci(&sample_loci);
+
+        let mut stubs = Vec::new();
+        for (si, loci) in sample_loci.iter().enumerate() {
+            for (li, l) in loci.iter().enumerate() {
+                stubs.push(CohortLocusStub {
+                    sample_idx: si,
+                    line_idx: li,
+                    id: l.spec.id.clone(),
+                    chrom: l.spec.chrom.clone(),
+                    strand: l.spec.strand,
+                    start: l.spec.start,
+                    end: l.spec.end,
+                    is_novel: l.spec.transcripts.is_empty(),
+                });
+            }
+        }
+        let plan = plan_cohort_groups(&stubs);
+        assert_eq!(plan.len(), expected.len());
+        for (g, exp) in plan.iter().zip(expected.iter()) {
+            let refs: Vec<(usize, &BuiltLocus)> = g.members.iter().map(|&(si, li)| (si, &sample_loci[si][li])).collect();
+            let mut merged = merge_cohort_locus(sample_loci.len(), &refs);
+            if let Some(nl_idx) = g.novel_idx {
+                merged.spec.id = format!("CNL{}_{}_{}_{}_{}", nl_idx, merged.spec.chrom, merged.spec.strand, merged.spec.start, merged.spec.end);
+            }
+            assert_eq!(merged.spec.id, exp.spec.id);
+            assert_eq!(merged.graph.segments, exp.graph.segments);
+            assert_eq!(merged.sample_present, exp.sample_present);
+        }
     }
 }

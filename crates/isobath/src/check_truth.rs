@@ -56,7 +56,8 @@ pub fn run(a:Args)->anyhow::Result<serde_json::Value> {
             && t.exons.windows(2).all(|w|w[0].1<w[1].0),"truth transcript {} has invalid strand or exon coordinates",t.id);
     }
     // Prefix maxima make the interval search valid even for nested/overlapping supplied loci.
-    let mut index:FxHashMap<(String,char),Vec<(i64,i64,usize)>>=FxHashMap::default();
+    type LocusSpanIndex = FxHashMap<(String, char), Vec<(i64, i64, usize)>>;
+    let mut index: LocusSpanIndex = FxHashMap::default();
     for (i,l) in loci.iter().enumerate() {index.entry((l.spec.chrom.clone(),l.spec.strand)).or_default().push((l.spec.start,l.spec.end,i));}
     let index:FxHashMap<_,_>=index.into_iter().map(|(key,mut spans)| {
         spans.sort_unstable();let mut maximum=0;let prefix:Vec<i64>=spans.iter().map(|x|{maximum=maximum.max(x.1);maximum}).collect();

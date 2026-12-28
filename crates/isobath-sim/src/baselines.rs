@@ -52,6 +52,7 @@ pub fn greedy(lik_l0: &LikMatrix, min_support: f64) -> Vec<usize> {
 /// Candidate-first: candidates are the annotated paths plus every read chain that is itself a
 /// complete source-to-sink path in the graph ("full-length reads define isoforms"); EM under
 /// `model`; iteratively drop candidates below `min_fraction` (Bambu / IsoQuant / LRAA-filter-like).
+#[allow(clippy::too_many_arguments)]
 pub fn candidate_first(
     classes: &[ReadClass],
     paths: &[Path],

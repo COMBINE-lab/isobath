@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn input_mutation_and_concurrent_prefix_ownership_are_rejected() {
         let f=Fixture::new();let output=f.0.join("result");let input=f.0.join("input");fs::write(&input,b"abc").unwrap();
-        let mut tx=Transaction::new(&output,true,false,json!({})).unwrap();tx.record_inputs(&[input.clone()]).unwrap();
+        let mut tx=Transaction::new(&output,true,false,json!({})).unwrap();tx.record_inputs(std::slice::from_ref(&input)).unwrap();
         assert!(Transaction::new(&output,true,true,json!({})).is_err());
         let stage=append(&tx.stage_prefix(),".gtf");
         assert!(tx.execute(||{fs::write(&stage,b"output")?;fs::write(&input,b"changed input")?;Ok(json!({}))}).is_err());
@@ -423,7 +423,7 @@ mod tests {
         fs::write(&input,b"abc").unwrap();
         let original_meta=fs::metadata(&input).unwrap();
         let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();
-        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(&[input.clone()],true).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(std::slice::from_ref(&input),true).unwrap();
         tx.execute(||{fs::write(&stage,b"old")?;Ok(json!({}))}).unwrap();
         let old_manifest=fs::read(append(&output,".manifest.json")).unwrap();
         let manifest:Value=serde_json::from_slice(&old_manifest).unwrap();
@@ -431,7 +431,7 @@ mod tests {
         assert!(manifest["timing_seconds"]["input_verification"].as_f64().unwrap()>=0.0);
 
         let mut tx=Transaction::new(&output,false,true,json!({})).unwrap();
-        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(&[input.clone()],true).unwrap();
+        let stage=tx.stage_file(&output).unwrap();tx.record_inputs_with_checksum(std::slice::from_ref(&input),true).unwrap();
         let staging_dir=tx.stage.clone();
         let error=tx.execute(||{
             fs::write(&stage,b"new")?;fs::write(&input,b"xyz")?;

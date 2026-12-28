@@ -5,7 +5,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use isobath_graph::{EdgeKind, GraphExport, Path, SegId, Segment, SpliceGraph};
 use isobath_reads::io::{AlignedRead, Transcript};
-use isobath_reads::{collapse, collapse_cells, collapse_cells_ext, ReadClass, ReadObs};
+use isobath_reads::{collapse, collapse_cells_ext, ReadClass, ReadObs};
+
+pub type ExonCoords = Vec<(i64, i64)>;
+pub type AnnotatedOriginalExons = Vec<(String, ExonCoords)>;
+pub type PhasedJunctionPair = (SegId, SegId, SegId, SegId, u32, bool);
 
 mod junction_correction;
 pub mod cohort;
@@ -470,7 +474,7 @@ pub struct BuiltLocus {
     /// removed) for graph construction, the original annotated exon coordinates, so output can emit
     /// them verbatim. None (and omitted) when no micro-intron collapse applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotated_original_exons: Option<Vec<(String, Vec<(i64, i64)>)>>,
+    pub annotated_original_exons: Option<AnnotatedOriginalExons>,
     pub n_reads: usize,
     pub n_unassignable: usize,
     pub n_paths: f64,
@@ -489,7 +493,7 @@ pub struct BuiltLocus {
     /// R4: consecutive junction pairs `(u1, v1, u2, v2, read_support, annotated)` co-observed in
     /// reads or annotated transcripts (present when built with --seq-meta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phased_junction_pairs: Option<Vec<(SegId, SegId, SegId, SegId, u32, bool)>>,
+    pub phased_junction_pairs: Option<Vec<PhasedJunctionPair>>,
 }
 
 impl BuiltLocus {
@@ -671,7 +675,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         original_annotated.iter().map(|t| Transcript { exons: slide::collapse_short_introns(&t.exons, p.min_intron), ..(*t).clone() }).collect()
     } else { Vec::new() };
     let annotated: Vec<&Transcript> = if p.min_intron > 0 { collapsed_store.iter().collect() } else { original_annotated.clone() };
-    let annotated_original_exons: Option<Vec<(String, Vec<(i64, i64)>)>> = if p.min_intron > 0 {
+    let annotated_original_exons: Option<AnnotatedOriginalExons> = if p.min_intron > 0 {
         Some(original_annotated.iter().zip(&collapsed_store)
             .filter(|(o, c)| o.exons != c.exons)
             .map(|(o, _)| (o.id.clone(), o.exons.clone()))
@@ -1147,7 +1151,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             let hi = pts.iter().map(|x| x.0).max().unwrap();
             let covered = start_positions.iter().any(|&pos| {
                 pos >= lo - p.end_snap_tol && pos <= hi + p.end_snap_tol
-                    && key.map_or(true, |bnd| if forward { pos < bnd } else { pos > bnd })
+                    && key.is_none_or(|bnd| if forward { pos < bnd } else { pos > bnd })
             });
             if !covered {
                 if let Some(pos) = pick_fallback_end(pts, !forward, false) {
@@ -1169,7 +1173,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             let hi = pts.iter().map(|x| x.0).max().unwrap();
             let covered = end_positions.iter().any(|&pos| {
                 pos >= lo - p.end_snap_tol && pos <= hi + p.end_snap_tol
-                    && key.map_or(true, |bnd| if forward { pos > bnd } else { pos < bnd })
+                    && key.is_none_or(|bnd| if forward { pos > bnd } else { pos < bnd })
             });
             if !covered {
                 if let Some(pos) = pick_fallback_end(pts, forward, true) {
@@ -1562,7 +1566,8 @@ pub fn assign_reads<'a>(loci: &[LocusSpec], chroms: &[String], reads: &'a [Align
     // Keyed by reference index rather than name: the read loop runs once per alignment, and cloning
     // a chromosome name there costs an allocation per read.
     let chrom_id: FxHashMap<&str, usize> = chroms.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
-    let mut by_key: FxHashMap<(usize, char), Vec<(i64, i64, usize)>> = FxHashMap::default();
+    type SpanByStrand = FxHashMap<(usize, char), Vec<(i64, i64, usize)>>;
+    let mut by_key: SpanByStrand = FxHashMap::default();
     for (i, l) in loci.iter().enumerate() {
         let Some(&ci) = chrom_id.get(l.chrom.as_str()) else { continue };
         by_key.entry((ci, l.strand)).or_default().push((l.start, l.end, i));
@@ -1711,7 +1716,7 @@ mod tests {
         assert_eq!(assigned[plus_i].len(), 0, "none leak to the sense multi-exon locus");
         // Build the mono-exon locus; its annotated path must be a single segment that is both an
         // (annotated) source and an (annotated) sink, and the reads must be compatible with it.
-        let refs: Vec<&AlignedRead> = assigned[mono_i].iter().copied().collect();
+        let refs: Vec<&AlignedRead> = assigned[mono_i].to_vec();
         let built = build_locus(&loci[mono_i], &txs, &refs, &LocusParams::default(), None);
         let (_, path) = built.annotated_paths.iter().find(|(id, _)| id == "mono").expect("mono annotated path present");
         assert_eq!(path.first(), path.last(), "mono-exon path is a single segment");
@@ -1990,8 +1995,8 @@ mod tests {
         seq[50] = b'G'; seq[51] = b'T'; seq[98] = b'A'; seq[99] = b'G';
         seq[120] = b'G'; seq[121] = b'C'; seq[168] = b'A'; seq[169] = b'G';
         seq[170] = b'A'; seq[171] = b'A'; seq[188] = b'T'; seq[189] = b'T';
-        for i in 210..220 { seq[i] = b'A'; }
-        for i in 222..227 { seq[i] = b'A'; }
+        seq[210..220].fill(b'A');
+        seq[222..227].fill(b'A');
         let g = LocusSequence { start: 0, seq };
         assert_eq!(classify_splice_motif(&g, 50, 100, true), 0); // GT-AG
         assert_eq!(classify_splice_motif(&g, 120, 170, true), 1); // GC-AG
@@ -2006,7 +2011,7 @@ mod tests {
         seqm[120] = b'C'; seqm[121] = b'T'; seqm[168] = b'G'; seqm[169] = b'C';
         seqm[170] = b'G'; seqm[171] = b'T'; seqm[198] = b'A'; seqm[199] = b'T';
         // Downstream of 3' end at pos3=30 on '-' strand is coords 10..30 (target = 'T').
-        for i in 18..30 { seqm[i] = b'T'; }
+        seqm[18..30].fill(b'T');
         let gm = LocusSequence { start: 0, seq: seqm };
         assert_eq!(classify_splice_motif(&gm, 50, 100, false), 0);
         assert_eq!(classify_splice_motif(&gm, 120, 170, false), 1);
@@ -2028,7 +2033,7 @@ mod tests {
         let mut seq = vec![b'C'; 700];
         seq[200] = b'G'; seq[201] = b'T'; seq[298] = b'A'; seq[299] = b'G';
         seq[400] = b'G'; seq[401] = b'T'; seq[498] = b'A'; seq[499] = b'G';
-        for i in 600..612 { seq[i] = b'A'; }
+        seq[600..612].fill(b'A');
         let g = LocusSequence { start: 0, seq };
         let on = build_locus(&loci[0], &txs, &refs, &LocusParams { seq_meta: true, ..LocusParams::default() }, Some(&g));
         let jmeta = on.junction_seq_meta.as_ref().unwrap();
@@ -2045,7 +2050,7 @@ mod tests {
     #[test]
     fn pas_hexamer_and_upstream_gated_atract_work_on_both_strands() {
         let mut seq = vec![b'C'; 200];
-        for i in 100..107 { seq[i] = b'A'; }
+        seq[100..107].fill(b'A');
         let g = LocusSequence { start: 0, seq: seq.clone() };
         let (pas, atract) = measure_pas_and_atract(&g, 100, true);
         assert_eq!(pas, 0.0);
@@ -2059,7 +2064,7 @@ mod tests {
         assert!(!atract);
 
         let mut seq_minus = vec![b'G'; 200];
-        for i in 90..97 { seq_minus[i] = b'T'; }
+        seq_minus[90..97].fill(b'T');
         let g_m0 = LocusSequence { start: 0, seq: seq_minus.clone() };
         assert_eq!(measure_pas_and_atract(&g_m0, 100, false), (0.0, true));
         seq_minus[120..126].copy_from_slice(b"TTTAAT");

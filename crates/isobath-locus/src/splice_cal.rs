@@ -40,10 +40,7 @@ pub fn alike_score(g: &LocusSequence, donor: i64, acceptor: i64) -> u8 {
             } else {
                 (donor - 1 - i, acceptor - 1 - i)
             };
-            let matched = match (g.base(p1), g.base(p2)) {
-                (Some(a), Some(b)) if a != b'N' && a == b => true,
-                _ => false,
-            };
+            let matched = matches!((g.base(p1), g.base(p2)), (Some(a), Some(b)) if a != b'N' && a == b);
             s += if matched { 1 } else { -2 };
             if s > best {
                 best = s;
@@ -218,10 +215,12 @@ fn local_flanking_depth(reads: &[&AlignedRead], donor: i64, acceptor: i64) -> f6
     (lbases.max(rbases) as f64) / (WIN as f64)
 }
 
+pub type MendedRightsRow = Vec<Option<(u8, bool)>>;
+
 /// Perform sequence-aware, motif- and flanking-match-gated splice-junction calibration on a locus.
 pub fn calibrate_locus_junctions(
     reads: &[&AlignedRead],
-    mended_rights: Option<&[Vec<Option<(u8, bool)>>]>,
+    mended_rights: Option<&[MendedRightsRow]>,
     ann_junctions: &FxHashSet<(i64, i64)>,
     genome: &LocusSequence,
     forward: bool,
@@ -306,8 +305,10 @@ pub fn calibrate_locus_junctions(
         // Find nearest stronger canonical/annotated sibling within SIBLING_NEAR (128 bp),
         // prioritizing shared-site siblings and count / distance (WEFT Slips::relate).
         let begin = ordered.partition_point(|&(j, _)| j.0 < src.0.saturating_sub(SIBLING_NEAR));
-        let mut best_close: Option<((bool, u32, Reverse<u64>), (i64, i64), u64, u64, u32)> = None;
-        let mut best_parent_128: Option<(f64, (i64, i64), u32, u64, u64)> = None;
+        type CloseSibling = ((bool, u32, Reverse<u64>), (i64, i64), u64, u64, u32);
+        type ParentSibling = (f64, (i64, i64), u32, u64, u64);
+        let mut best_close: Option<CloseSibling> = None;
+        let mut best_parent_128: Option<ParentSibling> = None;
         for (jidx, &(tgt, ref tev)) in ordered[begin..].iter().enumerate() {
             let abs_idx = begin + jidx;
             if tgt.0 > src.0.saturating_add(SIBLING_NEAR) {
@@ -327,13 +328,13 @@ pub fn calibrate_locus_junctions(
             let shared = dd == 0 || da == 0;
             let max_d = dd.max(da).max(1);
             let w = (tev.count as f64 / max_d as f64) * if shared { 2.0 } else { 1.0 };
-            if best_parent_128.as_ref().map_or(true, |b| w > b.0) {
+            if best_parent_128.as_ref().is_none_or(|b| w > b.0) {
                 best_parent_128 = Some((w, tgt, tev.count, dd, da));
             }
             let tol = if ev.is_noncanonical() { cal.noncanon_slip_tol } else { cal.canon_slip_tol } as u64;
             if dd <= tol && da <= tol {
                 let key = (tev.annotated, tev.count, Reverse(dd + da));
-                if best_close.as_ref().map_or(true, |b| key > b.0) {
+                if best_close.as_ref().is_none_or(|b| key > b.0) {
                     best_close = Some((key, tgt, dd, da, tev.count));
                 }
             }
