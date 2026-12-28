@@ -199,6 +199,25 @@ pub struct Args {
     /// Maximum genomic gap (bp) between consecutive unassigned reads merged into one unannotated locus.
     #[arg(long, default_value_t = 0, help_heading = "Advanced tuning")]
     pub novel_locus_gap: i64,
+    /// v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue
+    /// (adapted from WEFT `mend.hpp`, MIT License).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
+    pub mend_junctions: bool,
+    /// v0.3: sequence-aware splice-junction calibration (flanking match bases, microhomology,
+    /// sibling-slip denoising; adapted from WEFT `likeness.hpp`/`slips.hpp`, MIT License).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
+    pub splice_cal: bool,
+    /// v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns
+    /// (adapted from WEFT `tails.hpp`, MIT License).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
+    pub rescue_tails: bool,
+    /// v0.3: admit fallback boundary ends for guided spliced novel terminal exons with >= 2 unclipped reads.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
+    pub novel_terminal_end_fallback: bool,
+    /// v0.3: minimum fraction of reads with MAPQ > 0 required to emit an unannotated novel locus in
+    /// guided mode (0.0 disables; suppresses paralog multi-mapper echoes, inspired by WEFT `doubt`).
+    #[arg(long, default_value_t = 0.0, help_heading = "Advanced tuning")]
+    pub novel_locus_min_mapq_frac: f64,
 }
 
 impl Args {
@@ -233,12 +252,23 @@ impl Args {
                 self.junction_correction_ratio = 5.0;
             }
             if !given("annot_snap_tol") {
-                self.annot_snap_tol = if p.is_ont() { 10 } else { 2 };
+                self.annot_snap_tol = if p.is_modern() {
+                    0
+                } else if p.is_ont() {
+                    10
+                } else {
+                    2
+                };
             }
             if p.is_modern() {
                 if !given("end_anchor") { self.end_anchor = "bayes".into(); }
                 if !given("seq_meta") { self.seq_meta = true; }
                 if !given("discover_novel_loci") { self.discover_novel_loci = true; }
+                if !given("mend_junctions") { self.mend_junctions = true; }
+                if !given("splice_cal") { self.splice_cal = true; }
+                if !given("rescue_tails") { self.rescue_tails = true; }
+                if !given("novel_terminal_end_fallback") { self.novel_terminal_end_fallback = true; }
+                if !given("novel_locus_min_mapq_frac") { self.novel_locus_min_mapq_frac = 0.5; }
                 if self.gtf.is_none() && !given("min_novel_locus_reads") {
                     self.min_novel_locus_reads = 2;
                 }
@@ -289,7 +319,8 @@ impl Args {
         choice("bayes-graph", &self.bayes_graph, &["read-anchored", "legacy"])?;
         anyhow::ensure!(self.end_atom_m >= 1, "--end-atom-m must be at least one");
         for (name,value) in [("min-junction-frac",self.min_junction_frac),("min-start-frac",self.min_start_frac),
-            ("min-polya-frac",self.min_polya_frac),("min-end-frac",self.min_end_frac),("junction-error",self.junction_error)] {
+            ("min-polya-frac",self.min_polya_frac),("min-end-frac",self.min_end_frac),("junction-error",self.junction_error),
+            ("novel-locus-min-mapq-frac",self.novel_locus_min_mapq_frac)] {
             number(name,value,0.0,1.0)?;
         }
         number("min-peak-enrichment",self.min_peak_enrichment,0.0,f64::MAX)?;
@@ -301,7 +332,7 @@ impl Args {
             ("ambig-shift",self.ambig_shift),("min-terminal-overlap",self.min_terminal_overlap),
             ("end-splice-tol",self.end_splice_tol),("clip-site-tol",self.clip_site_tol),
             ("annot-snap-tol",self.annot_snap_tol),("min-intron",self.min_intron)] {
-            anyhow::ensure!(value >= 0 && value <= i64::MAX / 4, "--{name} must be nonnegative and at most {}", i64::MAX / 4);
+            anyhow::ensure!((0..=i64::MAX / 4).contains(&value), "--{name} must be nonnegative and at most {}", i64::MAX / 4);
         }
         anyhow::ensure!(self.bg_span > self.bg_exclude, "--bg-span must exceed --bg-exclude");
         anyhow::ensure!(self.end_window > 0,"--end-window must be positive");
@@ -320,7 +351,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     }
     let t0 = std::time::Instant::now();
     let discover_novel_loci = a.discover_novel_loci || a.gtf.is_none();
-    let mut transcripts = match &a.gtf {
+    let transcripts = match &a.gtf {
         Some(gtf_path) => {
             let mut ts = read_gtf(gtf_path).context("read gtf")?;
             for t in &ts {
@@ -379,6 +410,10 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
         bayes_graph: a.bayes_graph.clone(),
         seq_meta: a.seq_meta,
         denovo_boundary_fallback: a.gtf.is_none(),
+        mend_junctions: a.mend_junctions,
+        splice_cal: a.splice_cal,
+        rescue_tails: a.rescue_tails,
+        novel_terminal_end_fallback: a.novel_terminal_end_fallback,
     };
 
     // Coordinate sweep. The BAM is sorted and loci on one strand are disjoint intervals, so an
@@ -446,16 +481,32 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
 
     let mut correction_totals=[0usize;8];
     let mut total_mapq0=0usize;
-    let seq_pad: i64 = if a.seq_meta { 25 } else { 0 };
+    let seq_pad: i64 = if a.mend_junctions || a.splice_cal || a.rescue_tails {
+        64
+    } else if a.seq_meta {
+        25
+    } else {
+        0
+    };
     macro_rules! fetch_seq {
-        ($spec:expr) => {{
+        ($spec:expr, $reads:expr) => {{
             let spec: &LocusSpec = $spec;
+            let reads: &[AlignedRead] = $reads;
             match genome_reader.as_mut() {
                 Some(reader) => {
-                    let q_start = (spec.start - seq_pad).max(0);
+                    let (mut env_s, mut env_e) = (spec.start, spec.end);
+                    if a.mend_junctions || a.splice_cal || a.rescue_tails {
+                        const MAX_FLANK_EXT: i64 = 100_000;
+                        for r in reads {
+                            let (rs, re) = r.span();
+                            if rs < env_s { env_s = rs.max(spec.start - MAX_FLANK_EXT); }
+                            if re > env_e { env_e = re.min(spec.end + MAX_FLANK_EXT); }
+                        }
+                    }
+                    let q_start = (env_s - seq_pad).max(0);
                     let q_end = match contig_lens.get(&spec.chrom) {
-                        Some(&clen) => (spec.end + seq_pad).min(clen),
-                        None => spec.end,
+                        Some(&clen) => (env_e + seq_pad).min(clen),
+                        None => env_e,
                     };
                     let s = noodles::core::Position::try_from((q_start + 1) as usize).unwrap();
                     let e = noodles::core::Position::try_from(q_end as usize).unwrap();
@@ -532,9 +583,9 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                 if reads.len() < a.min_reads {
                     continue;
                 }
-                let sq = fetch_seq!(&loci[li]);
+                let sq = fetch_seq!(&loci[li], &reads);
                 batch.push((loci[li].clone(), reads, sq));
-                if batch.len() >= 256 {
+                if batch.len() >= 64 {
                     flush_batch!();
                 }
             }
@@ -546,7 +597,16 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             if let Some((ns, ne, nreads)) = novel_active.remove(&$key) {
                 let n_spliced = nreads.iter().filter(|r| r.blocks.len() > 1).count();
                 let n_pa = nreads.iter().filter(|r| if $key.1 == '+' { r.polya_right } else { r.polya_left }).count();
-                let pass = nreads.len() >= a.min_novel_locus_reads
+                let mapq_ok = if a.gtf.is_some() && a.novel_locus_min_mapq_frac > 0.0 {
+                    let n_mq = nreads.iter().filter(|r| r.mapq > 0).count();
+                    let n_mq_spliced = nreads.iter().filter(|r| r.mapq > 0 && r.blocks.len() > 1).count();
+                    (n_mq as f64) >= a.novel_locus_min_mapq_frac * (nreads.len() as f64)
+                        && (n_mq_spliced >= a.min_novel_locus_spliced || (a.min_novel_locus_spliced == 0 && n_mq >= 3))
+                } else {
+                    true
+                };
+                let pass = mapq_ok
+                    && nreads.len() >= a.min_novel_locus_reads
                     && nreads.len() >= a.min_reads
                     && (n_spliced >= a.min_novel_locus_spliced || (a.min_novel_locus_spliced == 0 && n_pa >= 3));
                 if pass {
@@ -561,9 +621,9 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     };
                     n_novel_loci_built += 1;
                     n_novel_assigned += nreads.len();
-                    let sq = fetch_seq!(&spec);
+                    let sq = fetch_seq!(&spec, &nreads);
                     batch.push((spec, nreads, sq));
-                    if batch.len() >= 256 {
+                    if batch.len() >= 64 {
                         flush_batch!();
                     }
                 }
@@ -731,7 +791,6 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
 
 #[cfg(test)]
 mod correction_cli_tests {
-    use super::*;
     use clap::Parser;
     #[test]
     fn correction_numeric_contract_is_shared_by_build_and_assemble() {
@@ -766,9 +825,35 @@ mod platform_preset_tests {
         let (name, sub) = m.subcommand().unwrap();
         assert_eq!(name, "build-loci");
         let given = |f: &str| sub.value_source(f) == Some(clap::parser::ValueSource::CommandLine);
-        if let crate::Cmd::BuildLoci(a) = &mut cli.cmd { a.apply_platform(&given); }
+        if let crate::Cmd::BuildLoci(a) = &mut cli.cmd { a.apply_preset_and_platform(&given); }
         let crate::Cmd::BuildLoci(a) = cli.cmd else { unreachable!() };
         a
+    }
+
+    #[test]
+    fn modern_presets_enable_v03_splice_calibration_and_allow_overrides() {
+        let base = ["isobath", "build-loci", "--bam", "r.bam", "--gtf", "a.gtf",
+            "--out", "o.jsonl", "--stats", "s.tsv"];
+        for p in ["pacbio", "ont", "ont-drna"] {
+            let mut v = base.to_vec();
+            v.extend(["--preset", p]);
+            let a = resolve(&v);
+            assert_eq!(a.annot_snap_tol, 0);
+            assert!(a.mend_junctions);
+            assert!(a.splice_cal);
+            assert!(a.rescue_tails);
+            assert!(a.novel_terminal_end_fallback);
+            assert!((a.novel_locus_min_mapq_frac - 0.5).abs() < 1e-12);
+        }
+        let mut v = base.to_vec();
+        v.extend(["--preset", "ont", "--mend-junctions", "false", "--splice-cal", "false",
+            "--rescue-tails", "false", "--annot-snap-tol", "10", "--novel-locus-min-mapq-frac", "0.0"]);
+        let a = resolve(&v);
+        assert_eq!(a.annot_snap_tol, 10);
+        assert!(!a.mend_junctions);
+        assert!(!a.splice_cal);
+        assert!(!a.rescue_tails);
+        assert_eq!(a.novel_locus_min_mapq_frac, 0.0);
     }
 
     #[test]

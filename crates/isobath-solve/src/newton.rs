@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn sparse_proposal_matches_dense_cholesky_with_two_mass_constraints() {
         let (lik,_) = planted_problem(12,0.05);
-        let theta = vec![1.0/12.0;12];
+        let theta = [1.0/12.0;12];
         let mut columns = vec![Vec::new();12];
         for (r,row) in lik.mat.outer_iterator().enumerate() { for (p,&l) in row.iter() { columns[p].push((r,l)); } }
         let y: Vec<f64> = lik.mat.outer_iterator().enumerate().map(|(r,row)|

@@ -78,7 +78,7 @@ fn bin_feature(col: &[f64], max_bins: usize) -> BinnedFeature {
             let pos = (q * finite.len()) / max_b;
             let idx = pos.min(finite.len() - 1);
             let v = finite[idx];
-            if thrs.last().map_or(true, |&prev| v > prev) {
+            if thrs.last().is_none_or(|&prev| v > prev) {
                 thrs.push(v);
             }
         }
@@ -219,7 +219,7 @@ fn find_best_split_for_node(
                     h_right: hr,
                     c_right: cr,
                 };
-                if best.as_ref().map_or(true, |cur| cand.better_than(cur)) {
+                if best.as_ref().is_none_or(|cur| cand.better_than(cur)) {
                     best = Some(cand);
                 }
             }
@@ -237,7 +237,7 @@ fn find_best_split_for_node(
         let mut best: Option<BestSplit> = None;
         for fi in 0..features.len() {
             if let Some(cand) = eval_feat(fi) {
-                if best.as_ref().map_or(true, |cur| cand.better_than(cur)) {
+                if best.as_ref().is_none_or(|cur| cand.better_than(cur)) {
                     best = Some(cand);
                 }
             }
@@ -517,8 +517,8 @@ mod tests {
         let f0 = vec![1.0; n]; // constant -> no splits possible
         let mut y = vec![0u8; n];
         let mut w = vec![1.0; n];
-        for i in 0..20 { y[i] = 1; } // 20 pos (w=1), 180 neg (w=5 -> effective neg=900)
-        for i in 20..n { w[i] = 5.0; }
+        y[..20].fill(1); // 20 pos (w=1), 180 neg (w=5 -> effective neg=900)
+        w[20..n].fill(5.0);
         let cfg = GbdtTrainConfig { max_iter: 10, ..GbdtTrainConfig::default() };
         let m = train_gbdt_binary(&[f0], &y, &w, &cfg).unwrap();
         let expected_lo = (20.0f64 / 900.0f64).ln();

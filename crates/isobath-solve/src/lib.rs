@@ -179,6 +179,7 @@ impl FitDesign {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_partitioned_prepared(
     lik: &LikMatrix,
     parts: &[(&[usize], f64)],
@@ -695,8 +696,25 @@ fn removal_is_feasible(lik: &LikMatrix, in_support: &[bool], remove: usize, cfg:
 }
 
 /// One local search from a given feasible support: backward elimination (first improvement in
-/// ascending θ order) alternating with gradient-screened forward additions until stable.
-fn local_search(lik: &LikMatrix, penalties: &[f64], cfg: SelectConfig, mut support: Vec<usize>, init: &[f64], forced: &[bool], design: Option<&FitDesign>) -> Selection {
+/// ascending θ order) alternating with gradient-screened forward additions, 1-for-1 swaps, and
+/// (when `paths` is supplied) 2-for-2 bubble-crossover swaps until stable.
+///
+/// # Attribution
+/// The 2-for-2 bubble-crossover swap move (recombining two active paths at a shared interior
+/// segment to escape chimeric `{A1-B2, B1-A2}` local optima that 1-for-1 swaps cannot cross) is
+/// adapted from **Confluence** (`src/flow/safe_fdsc.rs`, Carlos Guzman,
+/// <https://github.com/allthingsgenome/confluence>, MIT License).
+#[allow(clippy::too_many_arguments)]
+fn local_search(
+    lik: &LikMatrix,
+    penalties: &[f64],
+    cfg: SelectConfig,
+    mut support: Vec<usize>,
+    init: &[f64],
+    forced: &[bool],
+    design: Option<&FitDesign>,
+    paths: Option<&[isobath_graph::Path]>,
+) -> Selection {
     let search_nonconverged = std::cell::Cell::new(0usize);
     let search_max_gap = std::cell::Cell::new(0.0_f64);
     let search_bound_decisions = std::cell::Cell::new(0usize);
@@ -870,6 +888,94 @@ fn local_search(lik: &LikMatrix, penalties: &[f64], cfg: SelectConfig, mut suppo
                 }
             }
         }
+        // 2-for-2 bubble-crossover swaps (adapted from Confluence `safe_fdsc.rs`, MIT License):
+        // escape chimeric `{A1-B2, B1-A2}` local optima when 1-for-1 swaps stall.
+        if !changed && support.len() >= 2 && support.len() <= 12 {
+            if let Some(all_paths) = paths {
+                let mut supported_flag = vec![false; np];
+                for &p in &supported {
+                    supported_flag[p] = true;
+                }
+                let path_idx: rustc_hash::FxHashMap<&[isobath_graph::SegId], usize> = all_paths
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| supported_flag[i])
+                    .map(|(i, p)| (p.0.as_slice(), i))
+                    .collect();
+                let mut tested: rustc_hash::FxHashSet<(usize, usize, usize, usize)> = Default::default();
+                let mut evals = 0usize;
+                const MAX_CROSSOVER_EVALS: usize = 16;
+                let mut buf1 = Vec::new();
+                let mut buf2 = Vec::new();
+                'swap22: for pos_a in 0..support.len() {
+                    let pa_idx = support[pos_a];
+                    let pa = &all_paths[pa_idx].0;
+                    if pa.len() < 3 { continue; }
+                    for pos_b in (pos_a + 1)..support.len() {
+                        let pb_idx = support[pos_b];
+                        let pb = &all_paths[pb_idx].0;
+                        if pb.len() < 3 { continue; }
+                        for ia in 1..pa.len() - 1 {
+                            let v = pa[ia];
+                            for ib in 1..pb.len() - 1 {
+                                if pb[ib] != v { continue; }
+                                if evals >= MAX_CROSSOVER_EVALS {
+                                    break 'swap22;
+                                }
+                                buf1.clear();
+                                buf1.extend_from_slice(&pa[..=ia]);
+                                buf1.extend_from_slice(&pb[ib + 1..]);
+                                buf2.clear();
+                                buf2.extend_from_slice(&pb[..=ib]);
+                                buf2.extend_from_slice(&pa[ia + 1..]);
+                                let (Some(&u1), Some(&u2)) = (
+                                    path_idx.get(buf1.as_slice()),
+                                    path_idx.get(buf2.as_slice()),
+                                ) else {
+                                    continue;
+                                };
+                                if u1 == u2 || in_support[u1] || in_support[u2] {
+                                    continue;
+                                }
+                                let (c_lo, c_hi) = if u1 < u2 { (u1, u2) } else { (u2, u1) };
+                                if !tested.insert((pa_idx.min(pb_idx), pa_idx.max(pb_idx), c_lo, c_hi)) {
+                                    continue;
+                                }
+                                evals += 1;
+                                let mut trial: Vec<usize> = support
+                                    .iter()
+                                    .copied()
+                                    .filter(|&x| x != pa_idx && x != pb_idx)
+                                    .collect();
+                                trial.push(c_lo);
+                                trial.push(c_hi);
+                                let mut init = fit.theta.clone();
+                                let share = 0.5 * (fit.theta[pa_idx] + fit.theta[pb_idx]).max(0.05);
+                                init[pa_idx] = 0.0;
+                                init[pb_idx] = 0.0;
+                                init[c_lo] = share;
+                                init[c_hi] = share;
+                                let Some(f) = screen_fit(&trial, &init, best, fit.eps) else { continue; };
+                                if penalized_of(&f, &trial, penalties) > best + 1e-9 {
+                                    let f = checked_fit(lik, &trial, Some(&f.theta), cfg.em, Some(f.eps));
+                                    if penalized_of(&f, &trial, penalties) > best + 1e-9 {
+                                        best = penalized_of(&f, &trial, penalties);
+                                        fit = f;
+                                        in_support[pa_idx] = false;
+                                        in_support[pb_idx] = false;
+                                        in_support[c_lo] = true;
+                                        in_support[c_hi] = true;
+                                        support = trial;
+                                        changed = true;
+                                        break 'swap22;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !changed {
             break;
         }
@@ -966,15 +1072,28 @@ impl<'a> SelectionCache<'a> {
     /// fit's nonconvergence is counted only on the first call, while its gap
     /// remains part of every dependent search's diagnostic maximum.
     pub fn select_forced(&mut self, penalties: &[f64], cfg: SelectConfig, forced_paths: &[usize]) -> Selection {
+        self.select_forced_with_paths(penalties, cfg, forced_paths, None)
+    }
+
+    /// Like [`Self::select_forced`], also enabling 2-for-2 bubble-crossover swap refinement when
+    /// `paths` is supplied (adapted from Confluence `safe_fdsc.rs`, MIT License).
+    pub fn select_forced_with_paths(
+        &mut self,
+        penalties: &[f64],
+        cfg: SelectConfig,
+        forced_paths: &[usize],
+        paths: Option<&[isobath_graph::Path]>,
+    ) -> Selection {
         assert_eq!(cfg.em, self.em, "selection cache requires the original EmConfig");
         let count_initial = !self.used;
         self.used = true;
-        let mut selected = select_forced_cached(self.lik, penalties, cfg, forced_paths, &self.supported, &self.full, count_initial, self.design.as_ref());
+        let mut selected = select_forced_cached(self.lik, penalties, cfg, forced_paths, &self.supported, &self.full, count_initial, self.design.as_ref(), paths);
         selected.initial_fit_reused = !count_initial;
         selected
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_forced_cached(
     lik: &LikMatrix,
     penalties: &[f64],
@@ -984,6 +1103,7 @@ fn select_forced_cached(
     full: &Fit,
     count_initial: bool,
     design: Option<&FitDesign>,
+    paths: Option<&[isobath_graph::Path]>,
 ) -> Selection {
     let np = lik.n_paths();
     let mut forced = vec![false; np];
@@ -1018,12 +1138,12 @@ fn select_forced_cached(
             in_dense[p] = true;
         }
     }
-    let a = local_search(lik, penalties, cfg, dense, &full.theta, &forced, design);
+    let a = local_search(lik, penalties, cfg, dense, &full.theta, &forced, design, paths);
 
     // Sparse start.
     let sparse = greedy_cover(lik, background, background.then_some(order[0]));
     let uniform: Vec<f64> = vec![1.0; np];
-    let b = local_search(lik, penalties, cfg, sparse, &uniform, &forced, design);
+    let b = local_search(lik, penalties, cfg, sparse, &uniform, &forced, design, paths);
 
     let bound_decisions = a.search_bound_decisions + b.search_bound_decisions;
     let nonconverged = a.search_nonconverged + b.search_nonconverged + usize::from(count_initial && !full.converged);
@@ -1764,7 +1884,7 @@ mod tests {
         let sel0 = select(&l0, &pen, SelectConfig::default());
         assert!(sel0.loglik.abs() < 1e-6);
         assert_eq!(sel0.support, vec![0]);
-        let sel0z = select(&l0, &vec![0.0; 4], SelectConfig::default());
+        let sel0z = select(&l0, &[0.0; 4], SelectConfig::default());
         assert!(sel0z.loglik.abs() < 1e-6, "unpenalized L0 has a flat optimum");
     }
 
@@ -1815,10 +1935,6 @@ mod tests {
         // Path 1 is forced in because its read is otherwise unexplainable; the artifact model (L2)
         // in Phase 2 supplies the missing alternative explanation. Document the current behaviour.
         assert!(sel.support.contains(&1));
-    }
-
-    fn novelty(annotated: bool, nj: u32, ne: u32) -> isobath_graph::PathNovelty {
-        isobath_graph::PathNovelty { novel_junctions: nj, novel_ends: ne, fully_annotated: annotated, annotated_transcript: annotated }
     }
 
     #[test]
@@ -2273,8 +2389,8 @@ mod tests {
             }
         }}
         let cfg=SelectConfig::default();
-        let plain=local_search(&lik,&[5.0;3],cfg,vec![0,1,2],&[1.0;3],&[false;3],None);
-        let cached=local_search(&lik,&[5.0;3],cfg,vec![0,1,2],&[1.0;3],&[false;3],Some(&design));
+        let plain=local_search(&lik,&[5.0;3],cfg,vec![0,1,2],&[1.0;3],&[false;3],None,None);
+        let cached=local_search(&lik,&[5.0;3],cfg,vec![0,1,2],&[1.0;3],&[false;3],Some(&design),None);
         assert_eq!(plain.support,cached.support);
         assert_eq!(plain.theta,cached.theta);
         assert_eq!(plain.penalized,cached.penalized);
@@ -2434,5 +2550,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crossover_2for2_swap_escapes_chimeric_local_optimum() {
+        // Double-bubble graph sharing interior bridge segment 2:
+        //   True paths:     P0 = [0, 2, 3], P1 = [1, 2, 4]
+        //   Chimeric paths: P2 = [0, 2, 4], P3 = [1, 2, 3]
+        // Unphased reads (covering left bubble 0/1 or right bubble 3/4) explain equally well with
+        // {P0, P1} or {P2, P3}, while spanning reads strongly favor {P0, P1}. When starting from
+        // the chimeric trap {P2, P3} with high per-path penalty (so adding a 3rd path fails and
+        // swapping 1-for-1 loses coverage of one side), only a 2-for-2 crossover swap reaches {P0, P1}!
+        let paths = vec![
+            isobath_graph::Path(vec![0, 2, 3]),
+            isobath_graph::Path(vec![1, 2, 4]),
+            isobath_graph::Path(vec![0, 2, 4]),
+            isobath_graph::Path(vec![1, 2, 3]),
+        ];
+        // Rows:
+        //   0: left-0 only (P0, P2), count 100
+        //   1: left-1 only (P1, P3), count 100
+        //   2: right-3 only (P0, P3), count 100
+        //   3: right-4 only (P1, P2), count 100
+        //   4: spanning [0,2,3] (P0 only), count 6
+        //   5: spanning [1,2,4] (P1 only), count 6
+        let lik = dense_likelihood(
+            &[
+                &[0.5, 0.0, 0.5, 0.0],
+                &[0.0, 0.5, 0.0, 0.5],
+                &[0.5, 0.0, 0.0, 0.5],
+                &[0.0, 0.5, 0.5, 0.0],
+                &[0.2, 0.0, 0.0, 0.0],
+                &[0.0, 0.2, 0.0, 0.0],
+            ],
+            &[100.0, 100.0, 100.0, 100.0, 6.0, 6.0],
+            &[1e-4, 1e-4, 1e-4, 1e-4, 1e-4, 1e-4],
+            0.01,
+        );
+        // Large penalty (80 nats each) prevents 3-path intermediate {P2, P3, P0} (which only gains ~25 nats
+        // from the 6 spanning reads of P0 < 80), while replacing {P2, P3} -> {P0, P1} gains ~50 nats at
+        // zero extra penalty cost!
+        let penalties = [80.0, 80.0, 80.0, 80.0];
+        let cfg = SelectConfig::default();
+        let forced = [false; 4];
+        let init = [0.0, 0.0, 0.5, 0.5];
+        let no_22 = local_search(&lik, &penalties, cfg, vec![2, 3], &init, &forced, None, None);
+        let with_22 = local_search(&lik, &penalties, cfg, vec![2, 3], &init, &forced, None, Some(&paths));
+        assert_eq!(no_22.support, vec![2, 3], "1-for-1 swaps alone must remain trapped at chimeric {{2, 3}}");
+        assert_eq!(with_22.support, vec![0, 1], "2-for-2 crossover swap must escape to true {{0, 1}}");
+        assert!(with_22.penalized > no_22.penalized + 30.0);
     }
 }

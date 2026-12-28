@@ -110,6 +110,7 @@ pub fn thread_allocation(total: usize, build: bool) -> (usize, usize) {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Cmd {
     /// Assemble and quantify transcripts from a BAM file (recommended entry point).
     Assemble(assemble::Args),

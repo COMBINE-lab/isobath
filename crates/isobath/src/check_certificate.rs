@@ -55,7 +55,7 @@ pub fn run(a:Args)->Result<Value> {
             let ctx=match channel.as_ref() {Some(ch)=>PricingCtx::new_with_channel(&l.graph,&l.classes,&em,ch),None=>PricingCtx::new(&l.graph,&l.classes,&em)};
             let cfg=PriceConfig{lambda_j:a.lambda_junction,state_budget:a.state_budget,..Default::default()};
             let mut columns=vec![vec![0.0;lik.n_classes()];paths.len()];
-            for c in 0..lik.n_classes() {for (p,v) in lik.mat.outer_view(c).unwrap().iter() {columns[p][c]=*v;}}
+            for (c, row) in lik.mat.outer_iterator().enumerate() {for (p, &v) in row.iter() {columns[p][c] = v;}}
             let ann:Vec<_>=l.annotated_paths.iter().filter_map(|(_,p)|paths.iter().position(|q|q==p)).collect();
             let settings:Vec<_>=[("annotated_active_set",ann),("full_active_set",lik.supported_paths())].into_iter().filter(|(_,s)|!s.is_empty()).collect();
             ensure!(!settings.is_empty(),"no active signal candidates for a current-fit bound");

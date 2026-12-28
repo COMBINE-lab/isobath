@@ -127,7 +127,7 @@ fn synthetic_catalog() -> Vec<SynthTx> {
 fn write_genome_and_fai(dir: &Path, catalog: &[SynthTx]) -> Result<(PathBuf, Vec<u8>)> {
     // Deterministic pseudo-random ACGT background avoiding accidental poly(A) runs.
     let mut seq = Vec::with_capacity(GENOME_LEN);
-    let bases = [b'A', b'C', b'G', b'T'];
+    let bases = *b"ACGT";
     let mut state: u64 = 0x5150_BA74_D0C7_0001;
     for _ in 0..GENOME_LEN {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -206,7 +206,7 @@ fn build_read_record(
 
     if polya && strand == '-' {
         ops.push(Op::new(Kind::SoftClip, tail_len));
-        seq.extend(std::iter::repeat(b'T').take(tail_len));
+        seq.extend(std::iter::repeat_n(b'T', tail_len));
     }
 
     for (i, &(s, e)) in exons.iter().enumerate() {
@@ -220,7 +220,7 @@ fn build_read_record(
 
     if polya && strand == '+' {
         ops.push(Op::new(Kind::SoftClip, tail_len));
-        seq.extend(std::iter::repeat(b'A').take(tail_len));
+        seq.extend(std::iter::repeat_n(b'A', tail_len));
     }
 
     let flags = if strand == '-' {
@@ -477,6 +477,13 @@ pub fn run(
             junction_correction_ratio: None,
             annot_snap_tol: None,
             refine_ends: None,
+            mend_junctions: None,
+            splice_cal: None,
+            rescue_tails: None,
+            novel_terminal_end_fallback: None,
+            novel_locus_min_mapq_frac: None,
+            over_cap_lambda_scale: None,
+            pas_priors: None,
         };
         crate::assemble::run(args, false, false, total_threads, invocation.clone())
             .with_context(|| format!("doctor check failed: {label}"))?;

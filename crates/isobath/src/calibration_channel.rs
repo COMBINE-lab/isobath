@@ -358,12 +358,12 @@ pub fn fit_joint_channel(
     let mut train: Vec<_> = chosen
         .iter()
         .copied()
-        .filter(|l| hash(&l.spec.id) % 5 != 0)
+        .filter(|l| !hash(&l.spec.id).is_multiple_of(5))
         .collect();
     let mut test: Vec<_> = chosen
         .iter()
         .copied()
-        .filter(|l| hash(&l.spec.id) % 5 == 0)
+        .filter(|l| hash(&l.spec.id).is_multiple_of(5))
         .collect();
     let mut alphas = cfg.alphas.clone();
     alphas.sort_by(f64::total_cmp);
@@ -555,7 +555,7 @@ mod tests {
         let lik = LikMatrix::build_with_channel(
             &LikelihoodModel::L1(m),
             &classes,
-            &[p.clone()],
+            std::slice::from_ref(&p),
             &|s| if s == 1 { 1. } else { 20. },
             &h,
         );
@@ -729,7 +729,7 @@ mod tests {
         let mut loci: Vec<_> = (0..12)
             .map(|i| fixture(format!("calibration_{i}")))
             .collect();
-        assert!(loci.iter().any(|l| hash(&l.spec.id) % 5 == 0));
+        assert!(loci.iter().any(|l| hash(&l.spec.id).is_multiple_of(5)));
         let cfg = ChannelCalibrationConfig {
             alphas: vec![0., 0.4, 0.8],
             background_eps: 0.02,
@@ -745,7 +745,7 @@ mod tests {
         );
         assert!(first.identity_incompatible_read_mass > first.channel1_incompatible_read_mass);
         for l in &mut loci {
-            if hash(&l.spec.id) % 5 == 0 {
+            if hash(&l.spec.id).is_multiple_of(5) {
                 for c in &mut l.classes {
                     if c.polya {
                         c.count *= 0.2;

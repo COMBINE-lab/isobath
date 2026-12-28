@@ -107,10 +107,10 @@ mod tests {
         let expected_atom=model.joint_cases().aa/sampler.retained_probability();
         assert!((atoms as f64-n as f64*expected_atom).abs()<6.0*(n as f64*expected_atom*(1.0-expected_atom)).sqrt()+10.0);
         let mut sum=0.0;
-        for i in 0..4 {for j in 0..4 {for pa in 0..2 {
+        for (i, row) in counts.iter().enumerate() {for (j, col) in row.iter().enumerate() {for (pa, &cnt) in col.iter().enumerate() {
             let probability=model.prob(&[0.0],total,0,0,(i*20+10) as f64,(j*20+10) as f64,pa==1,false,false);
             sum+=probability;let expected=n as f64*probability;
-            assert!((counts[i][j][pa] as f64-expected).abs()<6.0*(expected*(1.0-probability)).sqrt()+10.0,"cell {i} {j} {pa}: {} vs {expected}",counts[i][j][pa]);
+            assert!((cnt as f64-expected).abs()<6.0*(expected*(1.0-probability)).sqrt()+10.0,"cell {i} {j} {pa}: {cnt} vs {expected}");
         }}}
         assert!((sum-1.0).abs()<1e-12);
         }

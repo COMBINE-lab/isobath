@@ -15,10 +15,10 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use isobath_graph::{EdgeKind, Path, SegId, SpliceGraph};
 use isobath_likelihood::{graph_walk_noise, CellJitterChannel, EndModel, LikMatrix, LikelihoodModel};
-use isobath_locus::cohort::{group_cohort_loci, CohortLocus};
+use isobath_locus::cohort::{merge_cohort_locus, plan_cohort_groups, CohortLocus, CohortLocusStub, PlannedCohortGroup};
 use isobath_locus::BuiltLocus;
 use isobath_reads::ReadClass;
-use isobath_solve::cohort_solve::{cohort_identify, cohort_select};
+use isobath_solve::cohort_solve::{apply_replicate_map_em, cohort_identify, cohort_select_with_paths};
 use isobath_solve::colgen::{generate_columns, ColgenConfig};
 use isobath_solve::pricing::{PriceConfig, PricingCtx};
 use isobath_solve::{
@@ -26,8 +26,9 @@ use isobath_solve::{
     TIER_REPRESENTATIVE,
 };
 use crate::solve_loci::{
-    bayes_select_target, calibrate_end_null, end_stats, estimate_bayes_phat,
-    estimate_end_model_with, estimate_noise_eps, intron_chain, is_contig_sub, path_to_exons,
+    accumulate_bayes_phat_annot, accumulate_bayes_phat_denovo, bayes_select_target,
+    calibrate_end_null, end_stats, estimate_end_model_with, estimate_noise_eps,
+    finalize_bayes_phat, intron_chain, is_contig_sub, merge_bayes_counts, path_to_exons,
     seed_observed_chains, seg_path_introns, tid_of, BayesPhat, OntTerm,
 };
 
@@ -135,6 +136,11 @@ pub struct Args {
     pub end_ratio_floor: f64,
     #[arg(long, default_value_t = 20.0)]
     pub end_ratio_max_calibrated: f64,
+    /// Affinity-gated Dirichlet-MAP EM replicate coupling strength (pseudo-reads at r=1.0; 0 = off).
+    /// Strictly zero coupling when junction-expression or within-locus PSI correlation <= 0.85,
+    /// protecting differential transcript usage across tissues (adapted from Confluence `irls.rs`, MIT License).
+    #[arg(long, default_value_t = 0.0)]
+    pub replicate_coupling: f64,
 }
 
 impl Args {
@@ -225,12 +231,14 @@ impl Args {
         number("novel-min-theta", self.novel_min_theta, 0.0, 1.0)?;
         number("min-unique", self.min_unique, 0.0, f64::MAX)?;
         number("catalog-min-count", self.catalog_min_count, 0.0, f64::MAX)?;
+        number("replicate-coupling", self.replicate_coupling, 0.0, f64::MAX)?;
         Ok(())
     }
 }
 
 struct SampleCalib {
     name: String,
+    n_loci: usize,
     em: EndModel,
     used_em: usize,
     eps: f64,
@@ -238,6 +246,55 @@ struct SampleCalib {
     bayes_phat: BayesPhat,
     ratio_star: f64,
     ratio_pa_star: f64,
+}
+
+#[derive(Clone)]
+struct LocusJxnSummary {
+    spliced_reads: f64,
+    jxns: Vec<((i64, i64), f64)>,
+}
+
+fn extract_locus_jxn_summary(l: &BuiltLocus) -> Option<LocusJxnSummary> {
+    if l.classes.is_empty() || l.graph.segments.is_empty() {
+        return None;
+    }
+    let mut seg_coords: FxHashMap<SegId, (i64, i64)> = FxHashMap::default();
+    for s in &l.graph.segments {
+        seg_coords.insert(s.id, (s.start, s.end));
+    }
+    let jxn_edges: FxHashSet<(SegId, SegId)> = l
+        .graph
+        .edges
+        .iter()
+        .filter_map(|&(u, v, k)| matches!(k, EdgeKind::Junction { .. }).then_some((u, v)))
+        .collect();
+    if jxn_edges.is_empty() {
+        return None;
+    }
+    let forward = l.spec.strand == '+';
+    let mut by_jxn: FxHashMap<(i64, i64), f64> = FxHashMap::default();
+    let mut spliced_reads = 0.0f64;
+    for c in &l.classes {
+        let mut any_j = false;
+        for w in c.chain.windows(2) {
+            if jxn_edges.contains(&(w[0], w[1])) {
+                any_j = true;
+                if let (Some(&(s0, e0)), Some(&(s1, e1))) = (seg_coords.get(&w[0]), seg_coords.get(&w[1])) {
+                    let key = if forward { (e0, s1) } else { (e1, s0) };
+                    *by_jxn.entry(key).or_insert(0.0) += c.count;
+                }
+            }
+        }
+        if any_j {
+            spliced_reads += c.count;
+        }
+    }
+    if by_jxn.is_empty() {
+        return None;
+    }
+    let mut jxns: Vec<((i64, i64), f64)> = by_jxn.into_iter().collect();
+    jxns.sort_unstable_by_key(|&(k, _)| k);
+    Some(LocusJxnSummary { spliced_reads, jxns })
 }
 
 #[derive(Clone)]
@@ -262,13 +319,6 @@ struct CohortCall {
     sample_theta_reported: Vec<f64>,
     novel_junctions: u32,
     novel_ends: u32,
-}
-
-fn read_sample_loci(path: &std::path::Path) -> anyhow::Result<Vec<BuiltLocus>> {
-    let loci = crate::validation::read_loci(path, true)?;
-    anyhow::ensure!(loci.iter().all(|l| l.observation_version == 2),
-        "{}: solve-cohort requires observation_version=2 loci", path.display());
-    Ok(loci)
 }
 
 /// Pooled-odds Bayesian end re-decision across $K$ samples for a `CohortLocus`.
@@ -297,15 +347,16 @@ fn cohort_bayes_end_redecision(
         if k.is_empty() { continue; }
         groups.entry(k).or_default().push(i);
     }
-    let mut chain_rep: Vec<(Vec<(i64, i64)>, Vec<f64>)> = Vec::new();
+    type ChainRepEntry = (Vec<(i64, i64)>, Vec<f64>);
+    let mut chain_rep: Vec<ChainRepEntry> = Vec::new();
     for (k, idxs) in &groups {
         let mut ts = vec![0.0; k_samples];
         let mut any = false;
         for &i in idxs {
             if reported_tier(calls[i].tier) {
                 any = true;
-                for s in 0..k_samples {
-                    ts[s] += calls[i].sample_theta_reported[s].max(0.0);
+                for (dst, &v) in ts.iter_mut().zip(&calls[i].sample_theta_reported) {
+                    *dst += v.max(0.0);
                 }
             }
         }
@@ -385,8 +436,7 @@ fn cohort_bayes_end_redecision(
     };
 
     let empty_slice: &[OntTerm] = &[];
-    for cidx in 0..chain_rep.len() {
-        let k = &chain_rep[cidx].0;
+    for (cidx, (k, _)) in chain_rep.iter().enumerate() {
         let idxs = &groups[k];
         let lt: Vec<&[OntTerm]> = (0..k_samples).map(|s| left_by_sample[s].get(&cidx).map(|v| v.as_slice()).unwrap_or(empty_slice)).collect();
         let rt: Vec<&[OntTerm]> = (0..k_samples).map(|s| right_by_sample[s].get(&cidx).map(|v| v.as_slice()).unwrap_or(empty_slice)).collect();
@@ -495,50 +545,176 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let loci_paths = a.loci_paths()?;
     let k_samples = loci_paths.len();
     let sample_names = a.sample_names(k_samples, &loci_paths)?;
+    let need_affinity = a.replicate_coupling > 0.0 && k_samples >= 2;
 
-    // 1. Load and independently calibrate each sample in parallel.
-    let loaded: Vec<(Vec<BuiltLocus>, SampleCalib)> = loci_paths
-        .par_iter()
-        .enumerate()
-        .map(|(k, path)| -> anyhow::Result<(Vec<BuiltLocus>, SampleCalib)> {
-            let loci = read_sample_loci(path)?;
-            let (mut em, used_em) = estimate_end_model_with(&loci, a.em_min_reads, "exp", crate::calibration::CalibEndReference::Mode);
-            if used_em < 5 {
-                tracing::warn!(sample=%sample_names[k], used_em, "few single-isoform loci; falling back to default EndModel");
-                em = EndModel::default();
+    // 1. Pass 1: stream each sample sequentially (chunk-parallel inside each sample) to calibrate
+    //    EndModel, eps, BayesPhat, and end-confirmation null while retaining only lightweight
+    //    `CohortLocusStub` metadata (+ optional junction summaries when `--replicate-coupling > 0`).
+    //    Peak Pass 1 memory is O(1) in K samples instead of O(K * full transcriptome).
+    let cal_sp = crate::ui::spinner("Calibrating cohort samples");
+    let mut calibs: Vec<SampleCalib> = Vec::with_capacity(k_samples);
+    let mut all_stubs: Vec<CohortLocusStub> = Vec::new();
+    let mut sample_n_lines: Vec<usize> = vec![0; k_samples];
+    let mut sample_jxn_summaries: Vec<FxHashMap<usize, LocusJxnSummary>> = if need_affinity {
+        (0..k_samples).map(|_| FxHashMap::default()).collect()
+    } else {
+        Vec::new()
+    };
+
+    for (k, path) in loci_paths.iter().enumerate() {
+        cal_sp.set_message(format!("{}/{}: {}...", k + 1, k_samples, sample_names[k]));
+        let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+        let zero_bayes = [[(0.0f64, 0.0f64); 5]; 2];
+        let mut bayes_annot = zero_bayes;
+        let mut bayes_denovo = zero_bayes;
+        let mut annot_calib_loci: Vec<BuiltLocus> = Vec::new();
+        let mut denovo_calib_loci: Vec<BuiltLocus> = Vec::new();
+        let mut n_loci = 0usize;
+
+        crate::validation::for_each_loci_chunk(path, true, true, 1024, |start_idx, chunk| {
+            let ba = chunk
+                .par_iter()
+                .map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol))
+                .reduce(|| zero_bayes, merge_bayes_counts);
+            bayes_annot = merge_bayes_counts(bayes_annot, ba);
+            let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
+            if annot_den < 200.0 {
+                let bd = chunk
+                    .par_iter()
+                    .map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol))
+                    .reduce(|| zero_bayes, merge_bayes_counts);
+                bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
             }
-            em.validate_joint().map_err(anyhow::Error::msg)?;
-            let (eps, used_eps) = estimate_noise_eps(&loci, a.em_min_reads);
-            let bayes_phat = estimate_bayes_phat(&loci, a.end_cluster_tol);
-            let end_confirm_on = a.end_confirm != "none";
-            let (rc, rpa, _, _) = if end_confirm_on {
-                calibrate_end_null(&loci, a.em_min_reads, &em, eps, a.snap_window, a.end_alpha)
-            } else {
-                (f64::NAN, f64::NAN, 0, 0)
-            };
-            let degen = |q: f64| !q.is_finite() || q > a.end_ratio_max_calibrated;
-            let ratio_star = if end_confirm_on && degen(rc) { a.end_ratio_floor } else { rc.max(a.end_ratio_floor) };
-            let ratio_pa_star = if end_confirm_on && degen(rpa) { a.end_ratio_floor } else { rpa.max(a.end_ratio_floor) };
-            tracing::info!(
-                sample=%sample_names[k], loci=loci.len(), used_em, eps,
-                t5=em.t5, t3=em.t3, phat5=bayes_phat.pooled[0], phat3=bayes_phat.pooled[1],
-                ratio_star, ratio_pa_star,
-                "sample calibrated"
-            );
-            Ok((loci, SampleCalib { name: sample_names[k].clone(), em, used_em, eps, used_eps, bayes_phat, ratio_star, ratio_pa_star }))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let (sample_loci, calibs): (Vec<Vec<BuiltLocus>>, Vec<SampleCalib>) = loaded.into_iter().unzip();
+            if need_affinity {
+                let chunk_jxns: Vec<Option<LocusJxnSummary>> = chunk
+                    .par_iter()
+                    .map(extract_locus_jxn_summary)
+                    .collect();
+                for (offset, summary) in chunk_jxns.into_iter().enumerate() {
+                    if let Some(s) = summary {
+                        sample_jxn_summaries[k].insert(start_idx + offset, s);
+                    }
+                }
+            }
+            for (offset, mut l) in chunk.into_iter().enumerate() {
+                let line_idx = start_idx + offset;
+                anyhow::ensure!(
+                    seen_ids.insert(l.spec.id.clone()),
+                    "{}:{}: duplicate locus id {}",
+                    path.display(),
+                    line_idx + 1,
+                    l.spec.id
+                );
+                anyhow::ensure!(
+                    l.observation_version == 2,
+                    "{}: solve-cohort requires observation_version=2 loci",
+                    path.display()
+                );
+                n_loci += 1;
+                all_stubs.push(CohortLocusStub {
+                    sample_idx: k,
+                    line_idx,
+                    id: l.spec.id.clone(),
+                    chrom: l.spec.chrom.clone(),
+                    strand: l.spec.strand,
+                    start: l.spec.start,
+                    end: l.spec.end,
+                    is_novel: l.spec.transcripts.is_empty(),
+                });
+                if l.annotated_paths.len() == 1 && l.n_reads >= a.em_min_reads {
+                    l.end_refinements = None;
+                    l.phased_junction_pairs = None;
+                    l.junction_seq_meta = None;
+                    l.end_seq_meta = None;
+                    for c in &mut l.classes {
+                        c.termini = Vec::new();
+                    }
+                    annot_calib_loci.push(l);
+                    if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI && !denovo_calib_loci.is_empty() {
+                        denovo_calib_loci.clear();
+                        denovo_calib_loci.shrink_to_fit();
+                    }
+                } else if annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+                    && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
+                {
+                    l.end_refinements = None;
+                    l.phased_junction_pairs = None;
+                    l.end_seq_meta = None;
+                    for c in &mut l.classes {
+                        c.termini = Vec::new();
+                    }
+                    denovo_calib_loci.push(l);
+                }
+            }
+            Ok(())
+        })?;
+        drop(seen_ids);
+        sample_n_lines[k] = n_loci;
+
+        let calib_loci: Vec<BuiltLocus> = if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI {
+            drop(denovo_calib_loci);
+            annot_calib_loci
+        } else {
+            annot_calib_loci.extend(denovo_calib_loci);
+            annot_calib_loci
+        };
+
+        let (mut em, used_em) = estimate_end_model_with(&calib_loci, a.em_min_reads, "exp", crate::calibration::CalibEndReference::Mode);
+        if used_em < 5 {
+            tracing::warn!(sample=%sample_names[k], used_em, "few single-isoform loci; falling back to default EndModel");
+            em = EndModel::default();
+        }
+        em.validate_joint().map_err(anyhow::Error::msg)?;
+        let (eps, used_eps) = estimate_noise_eps(&calib_loci, a.em_min_reads);
+        let bayes_phat = finalize_bayes_phat(bayes_annot, bayes_denovo);
+        let end_confirm_on = a.end_confirm != "none";
+        let (rc, rpa, _, _) = if end_confirm_on {
+            calibrate_end_null(&calib_loci, a.em_min_reads, &em, eps, a.snap_window, a.end_alpha)
+        } else {
+            (f64::NAN, f64::NAN, 0, 0)
+        };
+        drop(calib_loci);
+
+        let degen = |q: f64| !q.is_finite() || q > a.end_ratio_max_calibrated;
+        let ratio_star = if end_confirm_on && degen(rc) { a.end_ratio_floor } else { rc.max(a.end_ratio_floor) };
+        let ratio_pa_star = if end_confirm_on && degen(rpa) { a.end_ratio_floor } else { rpa.max(a.end_ratio_floor) };
+        tracing::info!(
+            sample=%sample_names[k], loci=n_loci, used_em, eps,
+            t5=em.t5, t3=em.t3, phat5=bayes_phat.pooled[0], phat3=bayes_phat.pooled[1],
+            ratio_star, ratio_pa_star,
+            "sample calibrated (streaming)"
+        );
+        calibs.push(SampleCalib {
+            name: sample_names[k].clone(),
+            n_loci,
+            em,
+            used_em,
+            eps,
+            used_eps,
+            bayes_phat,
+            ratio_star,
+            ratio_pa_star,
+        });
+    }
+    cal_sp.finish_and_clear();
+    crate::ui::step_done(
+        "Calibrated cohort samples",
+        &format!(
+            "{} samples ({})",
+            k_samples,
+            crate::ui::fmt_secs(t_start.elapsed().as_secs_f64())
+        ),
+    );
 
     // Write calibration summary.
     {
         let mut cw = BufWriter::new(File::create(format!("{}.calibration.tsv", a.out.display()))?);
         writeln!(cw, "sample\tn_loci\tused_em\tt5\tt3\tscale5\tscale3\tpolya_sens\tpolya_fp\teps\tused_eps\tphat5_pooled\tphat3_pooled")?;
-        for (k, c) in calibs.iter().enumerate() {
+        for c in &calibs {
             writeln!(
                 cw,
                 "{}\t{}\t{}\t{:.6}\t{:.6}\t{:.2}\t{:.2}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{:.6}",
-                c.name, sample_loci[k].len(), c.used_em, c.em.t5, c.em.t3, c.em.scale5, c.em.scale3,
+                c.name, c.n_loci, c.used_em, c.em.t5, c.em.t3, c.em.scale5, c.em.scale3,
                 c.em.polya_sens, c.em.polya_fp, c.eps, c.used_eps, c.bayes_phat.pooled[0], c.bayes_phat.pooled[1]
             )?;
         }
@@ -557,55 +733,73 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     };
     let novel_prior_shift = if a.novel_prior_identify_shift { 1.0 } else { 0.0 };
 
-    // 2. Merge per-sample loci into unified CohortLocus graphs.
-    let t_merge = std::time::Instant::now();
-    let merge_sp = crate::ui::spinner("Merging cohort graphs");
-    merge_sp.set_message(format!("{k_samples} samples..."));
-    let cohort_loci = group_cohort_loci(&sample_loci);
-    drop(sample_loci);
-    merge_sp.finish_and_clear();
+    // 2. Plan deterministic cohort groups from lightweight stubs (tiny RAM, identical to `group_cohort_loci`).
+    let t_plan = std::time::Instant::now();
+    let plan = plan_cohort_groups(&all_stubs);
+    let total_loci = plan.len();
+
+    // Assign chromosome appearance rank and per-line genomic coordinates for K-way lockstep streaming.
+    let mut chrom_rank: FxHashMap<String, usize> = FxHashMap::default();
+    let mut sample_coords: Vec<Vec<(usize, i64, i64)>> = sample_n_lines
+        .iter()
+        .map(|&n| vec![(usize::MAX, i64::MAX, i64::MAX); n])
+        .collect();
+    for st in &all_stubs {
+        let next_r = chrom_rank.len();
+        let cr = *chrom_rank.entry(st.chrom.clone()).or_insert(next_r);
+        sample_coords[st.sample_idx][st.line_idx] = (cr, st.end, st.start);
+    }
+    drop(all_stubs);
+    drop(chrom_rank);
+
+    let mut line_to_slot: Vec<Vec<Option<(usize, usize)>>> = sample_n_lines
+        .iter()
+        .map(|&n| vec![None; n])
+        .collect();
+    for g in &plan {
+        for (slot, &(si, li)) in g.members.iter().enumerate() {
+            line_to_slot[si][li] = Some((g.group_id, slot));
+        }
+    }
+
     crate::ui::step_done(
-        "Merged cohort graphs",
+        "Planned cohort groups",
         &format!(
             "{} unified loci across {} samples ({})",
-            crate::ui::fmt_int(cohort_loci.len() as u64),
+            crate::ui::fmt_int(total_loci as u64),
             k_samples,
-            crate::ui::fmt_secs(t_merge.elapsed().as_secs_f64())
+            crate::ui::fmt_secs(t_plan.elapsed().as_secs_f64())
         ),
     );
     tracing::info!(
         n_samples = k_samples,
-        cohort_loci = cohort_loci.len(),
-        merge_seconds = t_merge.elapsed().as_secs_f64(),
+        cohort_loci = total_loci,
+        plan_seconds = t_plan.elapsed().as_secs_f64(),
         novel_prior = %novel_prior_source,
-        "merged cohort loci"
+        "planned cohort loci (streaming)"
     );
 
-    // 3. Solve every CohortLocus in parallel.
-    let t_solve = std::time::Instant::now();
-    let completed = std::sync::atomic::AtomicUsize::new(0);
-    let total_loci = cohort_loci.len();
-    let cohort_pb = crate::ui::progress_bar(total_loci as u64, "Solving cohort loci", "loci");
-    let all_calls: Vec<Vec<CohortCall>> = cohort_loci.par_iter().map(|cl| {
-        let res = solve_one_cohort_locus(cl, &calibs, novel_prior_model.as_ref(), novel_prior_shift, &a);
-        let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        cohort_pb.inc(1);
-        if done % 2000 == 0 || done == total_loci {
-            tracing::info!(completed = done, total = total_loci, elapsed_seconds = t_solve.elapsed().as_secs_f64(), "cohort solve progress");
+    // 2b. Compute junction-expression + within-locus PSI affinity matrix from lightweight summaries.
+    let affinity_weights: Vec<Vec<(usize, f64)>> = if need_affinity {
+        let (weights, corrs) = compute_cohort_affinity_from_summaries(&plan, &sample_jxn_summaries, k_samples, a.replicate_coupling);
+        for s in 0..k_samples {
+            for sp in (s + 1)..k_samples {
+                let (r_jxn, r_psi) = corrs[s][sp];
+                let eta = weights[s].iter().find(|&&(j, _)| j == sp).map(|&(_, e)| e).unwrap_or(0.0);
+                tracing::info!(
+                    sample_a = %sample_names[s], sample_b = %sample_names[sp],
+                    r_jxn, r_psi, eta,
+                    "cohort replicate affinity"
+                );
+            }
         }
-        res
-    }).collect();
-    cohort_pb.finish_and_clear();
-    crate::ui::step_done(
-        "Solved cohort loci",
-        &format!(
-            "{} loci ({})",
-            crate::ui::fmt_int(total_loci as u64),
-            crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
-        ),
-    );
+        weights
+    } else {
+        vec![Vec::new(); k_samples]
+    };
+    drop(sample_jxn_summaries);
 
-    // 4. Write unified GTFs, count matrices, theta matrix, and cohort_identify.tsv.
+    // 3. Pass 2: K-way streaming merge -> bounded continuous parallel solve -> canonical ordered writer.
     let mut gtf_rep = BufWriter::new(File::create(format!("{}.gtf", a.out.display()))?);
     let mut gtf_id = BufWriter::new(File::create(format!("{}.id.gtf", a.out.display()))?);
     let mut cnt_rep = BufWriter::new(File::create(format!("{}.counts_matrix.tsv", a.out.display()))?);
@@ -620,59 +814,324 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let lrt_hdr = sample_names.iter().map(|n| format!("lrt_{n}")).collect::<Vec<_>>().join("\t");
     writeln!(id_tsv, "transcript_id\tlocus\tchrom\tstrand\ttier\tannotated_id\tnovel_junctions\tnovel_ends\tn_samples_compat\tn_unique_total\tn_compatible_total\tcohort_lrt\tpooled_assigned\tpooled_assigned_reported\t{lrt_hdr}\texons")?;
 
+    let t_solve = std::time::Instant::now();
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let cohort_pb = crate::ui::progress_bar(total_loci as u64, "Solving cohort loci", "loci");
     let (mut n_reported, mut n_identified, mut n_novel_reported) = (0usize, 0usize, 0usize);
-    let tier_label = |t: u8| match t {
-        TIER_IDENTIFIED => "identified",
-        TIER_REPRESENTATIVE => "representative",
-        TIER_MEMBER => "member",
-        _ => "none",
-    };
 
-    for mut calls in all_calls {
-        let suppressed = if a.dedup_end_variants {
-            dedup_cohort_calls(&mut calls, a.end_cluster_tol, a.end_min_dist.round() as i64)
-        } else {
-            FxHashSet::default()
-        };
-        for (idx, c) in calls.iter().enumerate() {
-            let tid = tid_of(&c.locus, &c.path);
-            let ann = c.annotated_id.as_deref().unwrap_or(".");
-            let tlab = tier_label(c.tier);
-            let exons_str = c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",");
-            let lrt_cols = c.sample_lrt.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
-            let mem_cols = c.sample_assigned.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
-            writeln!(
-                cnt_mem,
-                "{tid}\t{}\t{tlab}\t{ann}\t{}\t{:.4}\t{mem_cols}",
-                c.locus, c.n_samples_compat, c.pooled_assigned
-            )?;
-            writeln!(
-                id_tsv,
-                "{tid}\t{}\t{}\t{}\t{tlab}\t{ann}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{lrt_cols}\t{exons_str}",
-                c.locus, c.chrom, c.strand, c.novel_junctions, c.novel_ends, c.n_samples_compat,
-                c.n_unique_total, c.n_compatible_total, c.lrt, c.pooled_assigned, c.pooled_assigned_reported
-            )?;
-            let is_rep = (c.tier == TIER_IDENTIFIED || c.tier == TIER_REPRESENTATIVE) && !suppressed.contains(&idx);
-            if !is_rep { continue; }
-            n_reported += 1;
-            if c.tier == TIER_IDENTIFIED { n_identified += 1; }
-            if c.annotated_id.is_none() { n_novel_reported += 1; }
-
-            let rep_cols = c.sample_assigned_reported.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
-            let th_cols = c.sample_theta_reported.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join("\t");
-            writeln!(
-                cnt_rep,
-                "{tid}\t{}\t{tlab}\t{ann}\t{}\t{:.4}\t{rep_cols}",
-                c.locus, c.n_samples_compat, c.pooled_assigned_reported
-            )?;
-            writeln!(theta_rep, "{tid}\t{}\t{tlab}\t{ann}\t{th_cols}", c.locus)?;
-
-            write_gtf_entry(&mut gtf_rep, c, &tid, tlab)?;
-            if c.tier == TIER_IDENTIFIED {
-                write_gtf_entry(&mut gtf_id, c, &tid, tlab)?;
-            }
+    if total_loci > 0 {
+        struct WorkItem {
+            gid: usize,
+            novel_idx: Option<usize>,
+            /// Ordered `(sample_idx, line_idx, raw_json)` matching `plan[gid].members`.
+            raw_members: Vec<(usize, usize, String)>,
         }
+        let n_workers = rayon::current_num_threads().max(1);
+        let chan_cap = (n_workers * 2).max(4);
+        let (tx_work, rx_work) = std::sync::mpsc::sync_channel::<WorkItem>(chan_cap);
+        let rx_work = std::sync::Mutex::new(rx_work);
+        let (tx_done, rx_done) = std::sync::mpsc::sync_channel::<anyhow::Result<(usize, Vec<CohortCall>)>>(chan_cap);
+
+        let plan_ref = &plan;
+        let loci_paths_ref = &loci_paths;
+        let sample_n_lines_ref = &sample_n_lines;
+        let sample_coords_ref = &sample_coords;
+        let line_to_slot_ref = &line_to_slot;
+        let calibs_ref = &calibs;
+        let novel_prior_ref = novel_prior_model.as_ref();
+        let affinity_ref = &affinity_weights;
+        let a_ref = &a;
+        let completed_ref = &completed;
+        let cohort_pb_ref = &cohort_pb;
+
+        std::thread::scope(|tscope| -> anyhow::Result<()> {
+            // Reader thread: K-way coordinate-ordered streaming over all K sample files.
+            let reader_handle = tscope.spawn(move || -> anyhow::Result<usize> {
+                use std::io::BufRead;
+                let mut readers: Vec<Box<dyn BufRead>> = loci_paths_ref
+                    .iter()
+                    .map(|p| crate::validation::open_loci_reader(p))
+                    .collect::<anyhow::Result<_>>()?;
+                let mut next_line: Vec<usize> = vec![0; k_samples];
+                // gid -> (filled_count, slots of Option<String>)
+                let mut pending: FxHashMap<usize, (usize, Vec<Option<String>>)> = FxHashMap::default();
+                let mut max_pending = 0usize;
+
+                loop {
+                    // 1. Skip any dropped duplicate novel lines immediately without buffering.
+                    let mut skipped_any = false;
+                    for s in 0..k_samples {
+                        while next_line[s] < sample_n_lines_ref[s] && line_to_slot_ref[s][next_line[s]].is_none() {
+                            let mut discard = String::new();
+                            let n = readers[s].read_line(&mut discard).with_context(|| {
+                                format!("{}:{}: read line", loci_paths_ref[s].display(), next_line[s] + 1)
+                            })?;
+                            anyhow::ensure!(n > 0, "{}: unexpected EOF at line {}", loci_paths_ref[s].display(), next_line[s] + 1);
+                            next_line[s] += 1;
+                            skipped_any = true;
+                        }
+                    }
+                    if skipped_any {
+                        continue;
+                    }
+
+                    // 2. Prefer advancing a sample whose head line belongs to an already-open pending group
+                    //    (fewest remaining members first) to drain the frontier immediately.
+                    let mut chosen: Option<usize> = None;
+                    let mut best_rem = usize::MAX;
+                    for s in 0..k_samples {
+                        let li = next_line[s];
+                        if li >= sample_n_lines_ref[s] {
+                            continue;
+                        }
+                        if let Some((gid, _)) = line_to_slot_ref[s][li] {
+                            if let Some((filled, slots)) = pending.get(&gid) {
+                                let rem = slots.len() - filled;
+                                if rem < best_rem {
+                                    best_rem = rem;
+                                    chosen = Some(s);
+                                    if rem == 1 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Otherwise advance the non-exhausted sample at the earliest genomic coordinate.
+                    if chosen.is_none() {
+                        let mut best_coord = (usize::MAX, i64::MAX, i64::MAX);
+                        for s in 0..k_samples {
+                            let li = next_line[s];
+                            if li >= sample_n_lines_ref[s] {
+                                continue;
+                            }
+                            let coord = sample_coords_ref[s][li];
+                            if coord < best_coord {
+                                best_coord = coord;
+                                chosen = Some(s);
+                            }
+                        }
+                    }
+
+                    let Some(s) = chosen else {
+                        break;
+                    };
+                    let li = next_line[s];
+                    let mut raw = String::new();
+                    let n = readers[s].read_line(&mut raw).with_context(|| {
+                        format!("{}:{}: read line", loci_paths_ref[s].display(), li + 1)
+                    })?;
+                    anyhow::ensure!(n > 0, "{}: unexpected EOF at line {}", loci_paths_ref[s].display(), li + 1);
+                    next_line[s] += 1;
+
+                    let (gid, slot) = line_to_slot_ref[s][li].expect("non-skipped line has slot");
+                    let g = &plan_ref[gid];
+                    if g.members.len() == 1 {
+                        let item = WorkItem {
+                            gid,
+                            novel_idx: g.novel_idx,
+                            raw_members: vec![(s, li, raw)],
+                        };
+                        if tx_work.send(item).is_err() {
+                            break;
+                        }
+                    } else {
+                        let entry = pending
+                            .entry(gid)
+                            .or_insert_with(|| (0, vec![None; g.members.len()]));
+                        if entry.1[slot].is_none() {
+                            entry.0 += 1;
+                        }
+                        entry.1[slot] = Some(raw);
+                        if entry.0 == g.members.len() {
+                            let (_, slots) = pending.remove(&gid).unwrap();
+                            let raw_members: Vec<(usize, usize, String)> = g
+                                .members
+                                .iter()
+                                .zip(slots)
+                                .map(|(&(ms, ml), opt_raw)| (ms, ml, opt_raw.expect("complete cohort group slot")))
+                                .collect();
+                            let item = WorkItem {
+                                gid,
+                                novel_idx: g.novel_idx,
+                                raw_members,
+                            };
+                            if tx_work.send(item).is_err() {
+                                break;
+                            }
+                        } else if pending.len() > max_pending {
+                            max_pending = pending.len();
+                        }
+                    }
+                }
+                drop(tx_work);
+                anyhow::ensure!(
+                    pending.is_empty(),
+                    "internal error: {} incomplete cohort groups at EOF",
+                    pending.len()
+                );
+                Ok(max_pending)
+            });
+
+            // Writer thread: reorder completed cohort groups by canonical `gid` and stream to disk.
+            let gtf_rep_ref = &mut gtf_rep;
+            let gtf_id_ref = &mut gtf_id;
+            let cnt_rep_ref = &mut cnt_rep;
+            let cnt_mem_ref = &mut cnt_mem;
+            let theta_rep_ref = &mut theta_rep;
+            let id_tsv_ref = &mut id_tsv;
+            let writer_handle = tscope.spawn(move || -> anyhow::Result<(usize, usize, usize)> {
+                let tier_label = |t: u8| match t {
+                    TIER_IDENTIFIED => "identified",
+                    TIER_REPRESENTATIVE => "representative",
+                    TIER_MEMBER => "member",
+                    _ => "none",
+                };
+                let mut reorder: std::collections::BTreeMap<usize, Vec<CohortCall>> = std::collections::BTreeMap::new();
+                let mut next_write = 0usize;
+                let (mut rep_cnt, mut id_cnt, mut nov_cnt) = (0usize, 0usize, 0usize);
+
+                let mut write_group = |mut calls: Vec<CohortCall>| -> anyhow::Result<()> {
+                    let suppressed = if a_ref.dedup_end_variants {
+                        dedup_cohort_calls(&mut calls, a_ref.end_cluster_tol, a_ref.end_min_dist.round() as i64)
+                    } else {
+                        FxHashSet::default()
+                    };
+                    for (idx, c) in calls.iter().enumerate() {
+                        let tid = tid_of(&c.locus, &c.path);
+                        let ann = c.annotated_id.as_deref().unwrap_or(".");
+                        let tlab = tier_label(c.tier);
+                        let exons_str = c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",");
+                        let lrt_cols = c.sample_lrt.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
+                        let mem_cols = c.sample_assigned.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
+                        writeln!(
+                            cnt_mem_ref,
+                            "{tid}\t{}\t{tlab}\t{ann}\t{}\t{:.4}\t{mem_cols}",
+                            c.locus, c.n_samples_compat, c.pooled_assigned
+                        )?;
+                        writeln!(
+                            id_tsv_ref,
+                            "{tid}\t{}\t{}\t{}\t{tlab}\t{ann}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{lrt_cols}\t{exons_str}",
+                            c.locus, c.chrom, c.strand, c.novel_junctions, c.novel_ends, c.n_samples_compat,
+                            c.n_unique_total, c.n_compatible_total, c.lrt, c.pooled_assigned, c.pooled_assigned_reported
+                        )?;
+                        let is_rep = (c.tier == TIER_IDENTIFIED || c.tier == TIER_REPRESENTATIVE) && !suppressed.contains(&idx);
+                        if !is_rep { continue; }
+                        rep_cnt += 1;
+                        if c.tier == TIER_IDENTIFIED { id_cnt += 1; }
+                        if c.annotated_id.is_none() { nov_cnt += 1; }
+
+                        let rep_cols = c.sample_assigned_reported.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join("\t");
+                        let th_cols = c.sample_theta_reported.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join("\t");
+                        writeln!(
+                            cnt_rep_ref,
+                            "{tid}\t{}\t{tlab}\t{ann}\t{}\t{:.4}\t{rep_cols}",
+                            c.locus, c.n_samples_compat, c.pooled_assigned_reported
+                        )?;
+                        writeln!(theta_rep_ref, "{tid}\t{}\t{tlab}\t{ann}\t{th_cols}", c.locus)?;
+
+                        write_gtf_entry(gtf_rep_ref, c, &tid, tlab)?;
+                        if c.tier == TIER_IDENTIFIED {
+                            write_gtf_entry(gtf_id_ref, c, &tid, tlab)?;
+                        }
+                    }
+                    Ok(())
+                };
+
+                for msg in rx_done {
+                    let (gid, calls) = msg?;
+                    reorder.insert(gid, calls);
+                    while let Some(ready) = reorder.remove(&next_write) {
+                        write_group(ready)?;
+                        next_write += 1;
+                    }
+                }
+                for (_, ready) in reorder {
+                    write_group(ready)?;
+                }
+                Ok((rep_cnt, id_cnt, nov_cnt))
+            });
+
+            // Rayon workers: parse JSON, merge per-sample graphs, solve, and drop immediately.
+            let rx_work_ref = &rx_work;
+            rayon::scope(|rscope| {
+                for _ in 0..n_workers {
+                    let tx = tx_done.clone();
+                    rscope.spawn(move |_| loop {
+                        let item = match rx_work_ref.lock().unwrap().recv() {
+                            Ok(it) => it,
+                            Err(_) => break,
+                        };
+                        let res = (|| -> anyhow::Result<(usize, Vec<CohortCall>)> {
+                            let mut parsed: Vec<(usize, BuiltLocus)> = Vec::with_capacity(item.raw_members.len());
+                            for (si, li, raw) in item.raw_members {
+                                let l: BuiltLocus = serde_json::from_str(&raw).with_context(|| {
+                                    format!("{}:{}: invalid locus JSON", loci_paths_ref[si].display(), li + 1)
+                                })?;
+                                parsed.push((si, l));
+                            }
+                            let refs: Vec<(usize, &BuiltLocus)> = parsed.iter().map(|(si, l)| (*si, l)).collect();
+                            let mut cl = merge_cohort_locus(k_samples, &refs);
+                            drop(parsed);
+                            if let Some(nl_idx) = item.novel_idx {
+                                cl.spec.id = format!(
+                                    "CNL{}_{}_{}_{}_{}",
+                                    nl_idx, cl.spec.chrom, cl.spec.strand, cl.spec.start, cl.spec.end
+                                );
+                            }
+                            let calls = solve_one_cohort_locus(
+                                &cl,
+                                calibs_ref,
+                                novel_prior_ref,
+                                novel_prior_shift,
+                                affinity_ref,
+                                a_ref,
+                            );
+                            let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            cohort_pb_ref.inc(1);
+                            if done.is_multiple_of(2000) || done == total_loci {
+                                tracing::info!(
+                                    completed = done,
+                                    total = total_loci,
+                                    elapsed_seconds = t_solve.elapsed().as_secs_f64(),
+                                    "cohort solve progress"
+                                );
+                            }
+                            Ok((item.gid, calls))
+                        })();
+                        let is_err = res.is_err();
+                        if tx.send(res).is_err() || is_err {
+                            break;
+                        }
+                    });
+                }
+            });
+            drop(tx_done);
+
+            let max_pending = reader_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("streaming cohort reader thread panicked"))??;
+            let (rep_cnt, id_cnt, nov_cnt) = writer_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("streaming cohort writer thread panicked"))??;
+            n_reported = rep_cnt;
+            n_identified = id_cnt;
+            n_novel_reported = nov_cnt;
+            tracing::info!(max_pending_groups = max_pending, "streaming cohort merge frontier peak");
+            Ok(())
+        })?;
     }
+
+    cohort_pb.finish_and_clear();
+    crate::ui::step_done(
+        "Solved cohort loci",
+        &format!(
+            "{} loci ({})",
+            crate::ui::fmt_int(total_loci as u64),
+            crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
+        ),
+    );
     gtf_rep.flush()?;
     gtf_id.flush()?;
     cnt_rep.flush()?;
@@ -724,11 +1183,154 @@ fn write_gtf_entry(w: &mut impl Write, c: &CohortCall, tid: &str, tier: &str) ->
     Ok(())
 }
 
+fn pearson_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 3 {
+        return 0.0;
+    }
+    let mx = xs[..n].iter().sum::<f64>() / n as f64;
+    let my = ys[..n].iter().sum::<f64>() / n as f64;
+    let (mut num, mut vx, mut vy) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        num += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let den = (vx * vy).sqrt();
+    if den > 1e-12 { (num / den).clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+type AffinityOutput = (Vec<Vec<(usize, f64)>>, Vec<Vec<(f64, f64)>>);
+
+fn finalize_cohort_affinity(
+    jxn_vecs: &[Vec<f64>],
+    psi_vecs: &[Vec<f64>],
+    k_samples: usize,
+    tau: f64,
+) -> AffinityOutput {
+    let mut weights: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k_samples];
+    let mut corrs: Vec<Vec<(f64, f64)>> = vec![vec![(0.0, 0.0); k_samples]; k_samples];
+    for s in 0..k_samples {
+        corrs[s][s] = (1.0, 1.0);
+        for sp in (s + 1)..k_samples {
+            let r_jxn = pearson_corr(&jxn_vecs[s], &jxn_vecs[sp]);
+            let r_psi = if psi_vecs[s].len() >= 5 {
+                pearson_corr(&psi_vecs[s], &psi_vecs[sp])
+            } else {
+                r_jxn
+            };
+            corrs[s][sp] = (r_jxn, r_psi);
+            corrs[sp][s] = (r_jxn, r_psi);
+            let r_min = r_jxn.min(r_psi);
+            if r_min > 0.85 {
+                let eta = tau * ((r_min - 0.85) / 0.15).min(1.0);
+                weights[s].push((sp, eta));
+                weights[sp].push((s, eta));
+            }
+        }
+    }
+    (weights, corrs)
+}
+
+/// Streaming cohort affinity: computes the exact same pairwise junction-expression (`r_jxn`) and
+/// within-locus PSI (`r_psi`) affinity matrix from lightweight per-sample `LocusJxnSummary` maps
+/// without retaining any `CohortLocus` structs in RAM (adapted from Confluence `irls.rs`, MIT License).
+fn compute_cohort_affinity_from_summaries(
+    plan: &[PlannedCohortGroup],
+    summaries: &[FxHashMap<usize, LocusJxnSummary>],
+    k_samples: usize,
+    tau: f64,
+) -> AffinityOutput {
+    let mut jxn_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+    let mut psi_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+
+    for g in plan {
+        let mut by_jxn: std::collections::BTreeMap<(i64, i64), Vec<f64>> = std::collections::BTreeMap::new();
+        let mut locus_spliced = vec![0.0f64; k_samples];
+        for &(s, li) in &g.members {
+            if let Some(sum) = summaries[s].get(&li) {
+                locus_spliced[s] += sum.spliced_reads;
+                for &(jxn, cnt) in &sum.jxns {
+                    by_jxn.entry(jxn).or_insert_with(|| vec![0.0; k_samples])[s] += cnt;
+                }
+            }
+        }
+        let multi_jxn = by_jxn.len() >= 2;
+        for counts in by_jxn.values() {
+            let pooled: f64 = counts.iter().sum();
+            if pooled < 5.0 {
+                continue;
+            }
+            for s in 0..k_samples {
+                jxn_vecs[s].push(counts[s].ln_1p());
+            }
+            if multi_jxn && locus_spliced.iter().all(|&t| t >= 5.0) {
+                for s in 0..k_samples {
+                    psi_vecs[s].push((counts[s] / locus_spliced[s]).min(1.0));
+                }
+            }
+        }
+    }
+    finalize_cohort_affinity(&jxn_vecs, &psi_vecs, k_samples, tau)
+}
+
+/// Compute pairwise sample affinity directly from materialized `CohortLocus` slices (used by unit tests).
+#[cfg(test)]
+fn compute_cohort_affinity(
+    cohort_loci: &[CohortLocus],
+    k_samples: usize,
+    tau: f64,
+) -> AffinityOutput {
+    let mut jxn_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+    let mut psi_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+
+    for cl in cohort_loci {
+        let graph = SpliceGraph::from_export(&cl.graph);
+        let mut by_jxn: std::collections::BTreeMap<(SegId, SegId), Vec<f64>> = std::collections::BTreeMap::new();
+        let mut locus_spliced = vec![0.0f64; k_samples];
+        for (s, sc) in cl.sample_classes.iter().enumerate() {
+            for c in sc {
+                let mut any_j = false;
+                for w in c.chain.windows(2) {
+                    if matches!(graph.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })) {
+                        any_j = true;
+                        by_jxn
+                            .entry((w[0], w[1]))
+                            .or_insert_with(|| vec![0.0; k_samples])[s] += c.count;
+                    }
+                }
+                if any_j {
+                    locus_spliced[s] += c.count;
+                }
+            }
+        }
+        let multi_jxn = by_jxn.len() >= 2;
+        for counts in by_jxn.values() {
+            let pooled: f64 = counts.iter().sum();
+            if pooled < 5.0 {
+                continue;
+            }
+            for s in 0..k_samples {
+                jxn_vecs[s].push(counts[s].ln_1p());
+            }
+            if multi_jxn && locus_spliced.iter().all(|&t| t >= 5.0) {
+                for s in 0..k_samples {
+                    psi_vecs[s].push((counts[s] / locus_spliced[s]).min(1.0));
+                }
+            }
+        }
+    }
+    finalize_cohort_affinity(&jxn_vecs, &psi_vecs, k_samples, tau)
+}
+
 fn solve_one_cohort_locus(
     cl: &CohortLocus,
     calibs: &[SampleCalib],
     novel_prior_model: Option<&crate::novel_prior::NovelPriorModel>,
     novel_prior_shift: f64,
+    affinity_weights: &[Vec<(usize, f64)>],
     a: &Args,
 ) -> Vec<CohortCall> {
     let k_samples = calibs.len();
@@ -742,7 +1344,7 @@ fn solve_one_cohort_locus(
     }
 
     // Build pairwise-phased allowed junction pairs across the cohort.
-    let phased_allowed: Option<FxHashSet<((SegId, SegId), (SegId, SegId))>> = if a.phase_junction_pairs {
+    let phased_allowed: Option<FxHashSet<isobath_graph::JxnPair>> = if a.phase_junction_pairs {
         let mut set = FxHashSet::default();
         for &(u1, v1, u2, v2, cnt, is_ann) in &cl.phased_junction_pairs {
             if is_ann || cnt >= a.min_phase_pair_reads {
@@ -846,16 +1448,16 @@ fn solve_one_cohort_locus(
     // Build per-sample background q and jitter channels once for this locus.
     let mut sample_qs: Vec<Vec<f64>> = Vec::with_capacity(k_samples);
     let mut sample_chs: Vec<Option<CellJitterChannel>> = Vec::with_capacity(k_samples);
-    for s in 0..k_samples {
-        if cl.sample_classes[s].is_empty() {
+    for (s, sc) in cl.sample_classes.iter().enumerate() {
+        if sc.is_empty() {
             sample_qs.push(Vec::new());
             sample_chs.push(None);
         } else {
             let em = calibs[s].em;
-            let q = graph_walk_noise(&cl.graph, &cl.sample_classes[s], 1000.0, em.polya_rate())
-                .unwrap_or_else(|_| vec![1.0 / cl.sample_classes[s].len().max(1) as f64; cl.sample_classes[s].len()]);
+            let q = graph_walk_noise(&cl.graph, sc, 1000.0, em.polya_rate())
+                .unwrap_or_else(|_| vec![1.0 / sc.len().max(1) as f64; sc.len()]);
             let ch = if a.cell_jitter_alpha > 0.0 {
-                CellJitterChannel::new(&cl.graph, &cl.sample_classes[s], a.cell_jitter_alpha).ok()
+                CellJitterChannel::new(&cl.graph, sc, a.cell_jitter_alpha).ok()
             } else { None };
             sample_qs.push(q);
             sample_chs.push(ch);
@@ -998,7 +1600,7 @@ fn solve_one_cohort_locus(
         ..SelectConfig::default()
     };
     let forced: Vec<usize> = (0..paths.len()).filter(|&p| novelty[p].annotated_transcript).collect();
-    let sel = cohort_select(&lik_refs, &pen, sel_cfg, &forced);
+    let sel = cohort_select_with_paths(&lik_refs, &pen, sel_cfg, &forced, Some(&paths));
 
     // Identification candidate set: annotated paths ∪ cohort-selected paths.
     let mut id_paths: Vec<Path> = Vec::new();
@@ -1119,11 +1721,10 @@ fn solve_one_cohort_locus(
             if !(ne[0] || ne[1]) { continue; }
             let mut containers = Vec::new();
             let mut excluded = false;
-            for g in 0..id_paths.len() {
+            for (g, gp) in id_paths.iter().enumerate() {
                 if g == k { continue; }
-                let Some(idx) = id_paths[g].find_chain(&p.0) else { continue };
+                let Some(idx) = gp.find_chain(&p.0) else { continue };
                 containers.push(g);
-                let gp = &id_paths[g];
                 let sites = splice_sites(gp);
                 let mut internal = 0u32;
                 let mut unconf = 0u32;
@@ -1170,6 +1771,9 @@ fn solve_one_cohort_locus(
         annotated_unique_read: true,
     };
     let mut id = cohort_identify(&id_lik_refs, &id_cands, &id_cfg, a.sample_df_penalty);
+    if a.replicate_coupling > 0.0 && affinity_weights.iter().any(|w| !w.is_empty()) {
+        apply_replicate_map_em(&id_lik_refs, &mut id, affinity_weights, 200);
+    }
 
     // R4.2: BIC-penalized same-intron-chain end-profile rescue for singleton annotated cohort loci.
     if n_total > 0.0 {
@@ -1220,7 +1824,7 @@ fn solve_one_cohort_locus(
                         unit[m] = 0.0;
                         if !ok { continue; }
                         let prof_lrt = sum_lrt - (n_shifted as f64) * end_bic;
-                        if best.as_ref().map_or(true, |b| prof_lrt > b.1) {
+                        if best.as_ref().is_none_or(|b| prof_lrt > b.1) {
                             best = Some((m, prof_lrt, per_s));
                         }
                     }
@@ -1256,8 +1860,8 @@ fn solve_one_cohort_locus(
 
     // Optional catalog-tier promotion for annotated candidates with strong pooled support.
     if a.catalog_min_count > 0.0 {
-        for p in 0..id_paths.len() {
-            if id_cands[p].annotated && id.tier[p] != TIER_IDENTIFIED && id.tier[p] != TIER_REPRESENTATIVE
+        for (p, cand) in id_cands.iter().enumerate() {
+            if cand.annotated && id.tier[p] != TIER_IDENTIFIED && id.tier[p] != TIER_REPRESENTATIVE
                 && id.pooled_assigned_reads[p] >= a.catalog_min_count
             {
                 // If promoting a member out of a reported family, subtract its own counts from its representative.
@@ -1320,4 +1924,79 @@ fn solve_one_cohort_locus(
     // Suppress unused import warning when EdgeKind is only used conditionally.
     let _ = EdgeKind::Adjacent;
     calls
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+    use isobath_graph::Segment;
+    use isobath_locus::LocusSpec;
+
+    fn mk_dtu_locus(id: &str, c_s0: (f64, f64), c_s1: (f64, f64), c_s2: (f64, f64)) -> CohortLocus {
+        // 4 segments: 0 -> 1 -> 3 (inclusion) and 0 -> 2 -> 3 (alternative exon).
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 100, end: 200 },
+            Segment { id: 1, start: 300, end: 400 },
+            Segment { id: 2, start: 500, end: 600 },
+            Segment { id: 3, start: 700, end: 800 },
+        ]);
+        g.add_edge(0, 1, EdgeKind::Junction { annotated: true });
+        g.add_edge(1, 3, EdgeKind::Junction { annotated: true });
+        g.add_edge(0, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(2, 3, EdgeKind::Junction { annotated: true });
+        g.add_source(0, true);
+        g.add_sink(3, true);
+        let mk_classes = |(n_a, n_b): (f64, f64)| -> Vec<ReadClass> {
+            vec![
+                ReadClass {
+                    chain: vec![0, 1, 3], polya: true, count: n_a, gstart_q: 100, gend_q: 800,
+                    n_reads: n_a as u32, alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+                ReadClass {
+                    chain: vec![0, 2, 3], polya: true, count: n_b, gstart_q: 100, gend_q: 800,
+                    n_reads: n_b as u32, alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+            ]
+        };
+        CohortLocus {
+            spec: LocusSpec {
+                id: id.into(), chrom: "chr1".into(), strand: '+',
+                start: 100, end: 800, transcripts: vec![],
+            },
+            graph: g.export(),
+            annotated_paths: vec![],
+            annotated_original_exons: None,
+            sample_classes: vec![mk_classes(c_s0), mk_classes(c_s1), mk_classes(c_s2)],
+            sample_n_reads: vec![(c_s0.0 + c_s0.1) as usize, (c_s1.0 + c_s1.1) as usize, (c_s2.0 + c_s2.1) as usize],
+            sample_present: vec![true; 3],
+            junction_seq_meta: None,
+            end_seq_meta: None,
+            phased_junction_pairs: vec![],
+        }
+    }
+
+    #[test]
+    fn affinity_gate_couples_replicates_and_blocks_dtu_condition() {
+        // Sample 0 & 1 are biological replicates (same isoform usage across 6 loci with varied expression).
+        // Sample 2 has identical gene-level expression to Sample 0/1, but inverted isoform ratios (pure DTU!).
+        let loci = vec![
+            mk_dtu_locus("L1", (90.0, 10.0), (88.0, 12.0), (10.0, 90.0)),
+            mk_dtu_locus("L2", (20.0, 80.0), (22.0, 78.0), (80.0, 20.0)),
+            mk_dtu_locus("L3", (180.0, 20.0), (175.0, 25.0), (20.0, 180.0)),
+            mk_dtu_locus("L4", (40.0, 160.0), (44.0, 156.0), (160.0, 40.0)),
+            mk_dtu_locus("L5", (450.0, 50.0), (440.0, 60.0), (50.0, 450.0)),
+            mk_dtu_locus("L6", (15.0, 85.0), (14.0, 86.0), (85.0, 15.0)),
+        ];
+        let (weights, corrs) = compute_cohort_affinity(&loci, 3, 5.0);
+        // Samples 0 & 1 (replicates): high r_jxn & r_psi -> coupled!
+        assert!(corrs[0][1].0 > 0.95 && corrs[0][1].1 > 0.95);
+        assert!(weights[0].iter().any(|&(sp, eta)| sp == 1 && eta > 3.5));
+        assert!(weights[1].iter().any(|&(sp, eta)| sp == 0 && eta > 3.5));
+        // Sample 2 (pure DTU despite identical gene totals): r_psi strongly negative -> strictly ZERO coupling!
+        assert!(corrs[0][2].1 < 0.0, "DTU pair must have negative PSI correlation, got {:?}", corrs[0][2]);
+        assert!(weights[2].is_empty(), "DTU sample must receive strictly zero replicate coupling");
+        assert!(weights[0].iter().all(|&(sp, _)| sp != 2));
+    }
 }

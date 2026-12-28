@@ -111,13 +111,41 @@ pub struct Args {
     #[arg(long, help_heading = "Advanced tuning")]
     pub junction_correction_ratio: Option<f64>,
 
-    /// Override annotation-preferred junction snap tolerance in bp (PacBio 2, ONT 10).
+    /// Override annotation-preferred junction snap tolerance in bp (0 for modern presets; legacy PacBio 2, ONT 10).
     #[arg(long, help_heading = "Advanced tuning")]
     pub annot_snap_tol: Option<i64>,
 
     /// Override ancillary coordinate refinement of fitted graph endpoints.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
     pub refine_ends: Option<bool>,
+
+    /// v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub mend_junctions: Option<bool>,
+
+    /// v0.3: sequence-aware splice-junction calibration (flanking matches, microhomology, sibling slips).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub splice_cal: Option<bool>,
+
+    /// v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub rescue_tails: Option<bool>,
+
+    /// v0.3: admit fallback boundary ends for guided spliced novel terminal exons with >= 2 unclipped reads.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub novel_terminal_end_fallback: Option<bool>,
+
+    /// v0.3: minimum fraction of MAPQ > 0 reads for guided unannotated novel loci (suppresses paralog echoes).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub novel_locus_min_mapq_frac: Option<f64>,
+
+    /// Override over-cap lambda scale multiplier.
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub over_cap_lambda_scale: Option<f64>,
+
+    /// v0.3: zero-parameter FASTA PAS hexamer log-odds and upstream-PAS-gated A-tract 3'-end priors.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub pas_priors: Option<bool>,
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -182,7 +210,13 @@ impl Args {
         build.extend(["--end-overhang-tol".into(), overhang.to_string().into()]);
         let junction = self.junction_correction_tol.unwrap_or(if p.is_ont() || p == Preset::Pacbio { 10 } else { 0 });
         let ratio = self.junction_correction_ratio.unwrap_or(5.0);
-        let annot_snap = self.annot_snap_tol.unwrap_or(if p.is_ont() { 10 } else { 2 });
+        let annot_snap = self.annot_snap_tol.unwrap_or(if p.is_modern() {
+            0
+        } else if p.is_ont() {
+            10
+        } else {
+            2
+        });
         build.extend([
             "--junction-correction-tol".into(), junction.to_string().into(),
             "--junction-correction-ratio".into(), ratio.to_string().into(),
@@ -193,6 +227,11 @@ impl Args {
             build.extend([
                 "--end-anchor".into(), "bayes".into(),
                 "--seq-meta".into(), "true".into(),
+                "--mend-junctions".into(), self.mend_junctions.unwrap_or(true).to_string().into(),
+                "--splice-cal".into(), self.splice_cal.unwrap_or(true).to_string().into(),
+                "--rescue-tails".into(), self.rescue_tails.unwrap_or(true).to_string().into(),
+                "--novel-terminal-end-fallback".into(), self.novel_terminal_end_fallback.unwrap_or(true).to_string().into(),
+                "--novel-locus-min-mapq-frac".into(), self.novel_locus_min_mapq_frac.unwrap_or(0.5).to_string().into(),
             ]);
             if self.gtf.is_some() {
                 build.extend(["--discover-novel-loci".into(), "true".into()]);
@@ -208,6 +247,21 @@ impl Args {
                 "--end-anchor".into(),
                 if p == Preset::LegacyPacbio { "read-anchored" } else { "ont-anchored" }.into(),
             ]);
+            if let Some(v) = self.mend_junctions {
+                build.extend(["--mend-junctions".into(), v.to_string().into()]);
+            }
+            if let Some(v) = self.splice_cal {
+                build.extend(["--splice-cal".into(), v.to_string().into()]);
+            }
+            if let Some(v) = self.rescue_tails {
+                build.extend(["--rescue-tails".into(), v.to_string().into()]);
+            }
+            if let Some(v) = self.novel_terminal_end_fallback {
+                build.extend(["--novel-terminal-end-fallback".into(), v.to_string().into()]);
+            }
+            if let Some(v) = self.novel_locus_min_mapq_frac {
+                build.extend(["--novel-locus-min-mapq-frac".into(), v.to_string().into()]);
+            }
         }
 
         let mut solve: Vec<OsString> = vec![
@@ -225,11 +279,11 @@ impl Args {
         if let Some(jobs) = self.locus_jobs {
             solve.extend(["--locus-jobs".into(), jobs.to_string().into()]);
         }
-        let default_over_cap = match p {
+        let default_over_cap = self.over_cap_lambda_scale.unwrap_or(match p {
             Preset::LegacyOnt => 16.0,
             Preset::Ont | Preset::OntDrna => 4.0,
             Preset::Pacbio | Preset::LegacyPacbio => 1.0,
-        };
+        });
         solve.extend([
             "--cell-jitter-alpha".into(), self.cell_jitter_alpha.unwrap_or(0.4).to_string().into(),
             "--over-cap-lambda-scale".into(), default_over_cap.to_string().into(),
@@ -238,6 +292,11 @@ impl Args {
             "--refine-ends".into(), self.refine_ends.unwrap_or(false).to_string().into(),
             "--intervals".into(), self.intervals.unwrap_or(false).to_string().into(),
         ]);
+
+        let pas_priors_val = self.pas_priors.unwrap_or(p.is_modern());
+        if p.is_modern() || self.pas_priors.is_some() {
+            solve.extend(["--pas-priors".into(), pas_priors_val.to_string().into()]);
+        }
 
         if self.is_single_operating_point() {
             solve.extend(["--clean-names".into(), "true".into()]);
@@ -515,12 +574,20 @@ mod tests {
             assert!(build.out.to_string_lossy().ends_with(".loci.jsonl.gz"));
             assert!(build.seq_meta);
             assert!(build.discover_novel_loci);
+            assert_eq!(build.annot_snap_tol, 0);
+            assert!(build.mend_junctions);
+            assert!(build.splice_cal);
+            assert!(build.rescue_tails);
+            assert!(build.novel_terminal_end_fallback);
+            assert!((build.novel_locus_min_mapq_frac - 0.5).abs() < 1e-12);
             assert_eq!(build.end_anchor, "bayes");
             assert_eq!(solve.end_anchor, "bayes");
             assert_eq!(solve.bayes_target, "adaptive");
             assert!(solve.phase_junction_pairs);
+            assert!(solve.pas_priors);
             assert_eq!(solve.novel_prior, "embedded-r4");
             assert_eq!(solve.catalog_tier, "off");
+            assert_eq!(solve.lambda, "64");
             assert!(solve.clean_names);
             if is_drna {
                 assert_eq!(build.library_orientation, crate::build_loci::LibraryOrientation::Forward);
@@ -571,11 +638,37 @@ mod tests {
             ]).unwrap().cmd else { unreachable!() };
             let (build, solve) = args.stages().unwrap();
             assert_eq!(build.annot_snap_tol, annot_snap);
+            assert!(!build.mend_junctions);
+            assert!(!build.splice_cal);
+            assert!(!build.rescue_tails);
+            assert!(!build.novel_terminal_end_fallback);
+            assert_eq!(build.novel_locus_min_mapq_frac, 0.0);
             assert_eq!(build.end_anchor, anchor);
             assert_eq!(solve.over_cap_lambda_scale, over_cap);
             assert_eq!(solve.end_anchor, anchor);
             assert_eq!(solve.novel_prior, "embedded");
         }
+    }
+
+    #[test]
+    fn modern_v03_flags_can_be_overridden_explicitly() {
+        let crate::Cmd::Assemble(args) = crate::Cli::try_parse_from([
+            "isobath", "assemble", "-b", "reads.bam", "-g", "ann.gtf", "-r", "ref.fa",
+            "-p", "ont", "-o", "demo",
+            "--annot-snap-tol", "10",
+            "--mend-junctions", "false",
+            "--splice-cal", "false",
+            "--rescue-tails", "false",
+            "--novel-terminal-end-fallback", "false",
+            "--novel-locus-min-mapq-frac", "0.0",
+        ]).unwrap().cmd else { unreachable!() };
+        let (build, _solve) = args.stages().unwrap();
+        assert_eq!(build.annot_snap_tol, 10);
+        assert!(!build.mend_junctions);
+        assert!(!build.splice_cal);
+        assert!(!build.rescue_tails);
+        assert!(!build.novel_terminal_end_fallback);
+        assert_eq!(build.novel_locus_min_mapq_frac, 0.0);
     }
 
     #[test]

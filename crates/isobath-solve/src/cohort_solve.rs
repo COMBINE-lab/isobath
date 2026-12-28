@@ -117,6 +117,7 @@ fn cohort_fit_with_compat(
 
 /// Refit only samples where `changed_paths` have positive compatibility; unaffected samples
 /// reuse their exact `prev` fit verbatim with zero work.
+#[allow(clippy::too_many_arguments)]
 fn cohort_fit_incremental(
     liks: &[&LikMatrix],
     compats: &[Vec<f64>],
@@ -204,8 +205,8 @@ fn pooled_mass(liks: &[&LikMatrix], fits: &[Fit], np: usize) -> Vec<f64> {
     for (lik, f) in liks.iter().zip(fits) {
         let n = lik.total_count();
         if n <= 0.0 { continue; }
-        for p in 0..np {
-            mass[p] += n * f.theta[p];
+        for (m, &th) in mass.iter_mut().zip(&f.theta) {
+            *m += n * th;
         }
     }
     mass
@@ -249,6 +250,7 @@ fn cohort_greedy_cover(liks: &[&LikMatrix], cfg: EmConfig, seed: Option<usize>) 
     support
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cohort_local_search(
     liks: &[&LikMatrix],
     compats: &[Vec<f64>],
@@ -259,6 +261,7 @@ fn cohort_local_search(
     mut support: Vec<usize>,
     init: &[Vec<f64>],
     forced: &[bool],
+    paths: Option<&[isobath_graph::Path]>,
 ) -> CohortSelection {
     let np = liks.first().map(|l| l.n_paths()).unwrap_or(0);
     let total_reads: f64 = liks.iter().map(|l| l.total_count()).sum();
@@ -451,6 +454,102 @@ fn cohort_local_search(
                 }
             }
         }
+        // 4. 2-for-2 bubble-crossover swaps (adapted from Confluence `safe_fdsc.rs`, MIT License).
+        if !changed && support.len() >= 2 && support.len() <= 12 {
+            if let Some(all_paths) = paths {
+                let mut supported_flag = vec![false; np];
+                for &p in supported { supported_flag[p] = true; }
+                let path_idx: FxHashMap<&[isobath_graph::SegId], usize> = all_paths
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| supported_flag[i])
+                    .map(|(i, p)| (p.0.as_slice(), i))
+                    .collect();
+                let mut tested: rustc_hash::FxHashSet<(usize, usize, usize, usize)> = Default::default();
+                let mut evals = 0usize;
+                const MAX_CROSSOVER_EVALS: usize = 16;
+                let mut buf1 = Vec::new();
+                let mut buf2 = Vec::new();
+                'swap22: for pos_a in 0..support.len() {
+                    let pa_idx = support[pos_a];
+                    let pa = &all_paths[pa_idx].0;
+                    if pa.len() < 3 { continue; }
+                    for pos_b in (pos_a + 1)..support.len() {
+                        let pb_idx = support[pos_b];
+                        let pb = &all_paths[pb_idx].0;
+                        if pb.len() < 3 { continue; }
+                        for ia in 1..pa.len() - 1 {
+                            let v = pa[ia];
+                            for ib in 1..pb.len() - 1 {
+                                if pb[ib] != v { continue; }
+                                if evals >= MAX_CROSSOVER_EVALS { break 'swap22; }
+                                buf1.clear();
+                                buf1.extend_from_slice(&pa[..=ia]);
+                                buf1.extend_from_slice(&pb[ib + 1..]);
+                                buf2.clear();
+                                buf2.extend_from_slice(&pb[..=ib]);
+                                buf2.extend_from_slice(&pa[ia + 1..]);
+                                let (Some(&u1), Some(&u2)) = (
+                                    path_idx.get(buf1.as_slice()),
+                                    path_idx.get(buf2.as_slice()),
+                                ) else {
+                                    continue;
+                                };
+                                if u1 == u2 || in_support[u1] || in_support[u2] { continue; }
+                                let (c_lo, c_hi) = if u1 < u2 { (u1, u2) } else { (u2, u1) };
+                                if !tested.insert((pa_idx.min(pb_idx), pa_idx.max(pb_idx), c_lo, c_hi)) {
+                                    continue;
+                                }
+                                evals += 1;
+                                let mut trial: Vec<usize> = support
+                                    .iter()
+                                    .copied()
+                                    .filter(|&x| x != pa_idx && x != pb_idx)
+                                    .collect();
+                                trial.push(c_lo);
+                                trial.push(c_hi);
+                                let target = best + trial.iter().map(|&x| penalties[x]).sum::<f64>() + 1e-9;
+                                let mut key = trial.clone();
+                                key.sort_unstable();
+                                if let Some(&upper) = support_bounds.get(&key) {
+                                    let guard = 256.0 * f64::EPSILON * (1.0 + upper.abs() + target.abs() + total_reads);
+                                    if upper + guard < target { continue; }
+                                }
+                                let mut inits = current_thetas(&fit);
+                                for t in &mut inits {
+                                    let share = 0.5 * (t[pa_idx] + t[pb_idx]).max(0.05);
+                                    t[pa_idx] = 0.0;
+                                    t[pb_idx] = 0.0;
+                                    t[c_lo] = share;
+                                    t[c_hi] = share;
+                                }
+                                let sf = cohort_fit_incremental(liks, compats, &trial, Some(&inits), screen, Some(designs), &fit, &[pa_idx, pb_idx, c_lo, c_hi]);
+                                remember_bound(&mut support_bounds, &trial, &sf);
+                                if cohort_penalized(&sf, &trial, penalties) > best + 1e-9 {
+                                    let f = if sf.converged { sf } else {
+                                        let t2 = current_thetas(&sf);
+                                        cohort_fit_incremental(liks, compats, &trial, Some(&t2), cfg.em, Some(designs), &fit, &[pa_idx, pb_idx, c_lo, c_hi])
+                                    };
+                                    remember_bound(&mut support_bounds, &trial, &f);
+                                    let val = cohort_penalized(&f, &trial, penalties);
+                                    if val > best + 1e-9 {
+                                        best = val;
+                                        fit = f;
+                                        in_support[pa_idx] = false;
+                                        in_support[pb_idx] = false;
+                                        in_support[c_lo] = true;
+                                        in_support[c_hi] = true;
+                                        support = trial;
+                                        changed = true;
+                                        break 'swap22;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !changed { break; }
     }
     support.sort_unstable();
@@ -471,6 +570,18 @@ pub fn cohort_select(
     penalties: &[f64],
     cfg: SelectConfig,
     forced_paths: &[usize],
+) -> CohortSelection {
+    cohort_select_with_paths(liks, penalties, cfg, forced_paths, None)
+}
+
+/// Like [`cohort_select`], also enabling 2-for-2 bubble-crossover swap refinement when `paths`
+/// is supplied (adapted from Confluence `safe_fdsc.rs`, MIT License).
+pub fn cohort_select_with_paths(
+    liks: &[&LikMatrix],
+    penalties: &[f64],
+    cfg: SelectConfig,
+    forced_paths: &[usize],
+    paths: Option<&[isobath_graph::Path]>,
 ) -> CohortSelection {
     let np = liks.first().map(|l| l.n_paths()).unwrap_or(0);
     let k_samples = liks.len();
@@ -522,14 +633,173 @@ pub fn cohort_select(
         }
     }
     let full_thetas: Vec<Vec<f64>> = full.sample_fits.iter().map(|sf| sf.theta.clone()).collect();
-    let a = cohort_local_search(liks, &compats, &designs, &supported, penalties, cfg, dense, &full_thetas, &forced);
+    let a = cohort_local_search(liks, &compats, &designs, &supported, penalties, cfg, dense, &full_thetas, &forced, paths);
 
     let all_bg = liks.iter().all(|l| l.total_count() == 0.0 || sample_background_available(l, cfg.em));
     let sparse = cohort_greedy_cover(liks, cfg.em, all_bg.then_some(order[0]));
     let uniform = vec![vec![1.0; np]; k_samples];
-    let b = cohort_local_search(liks, &compats, &designs, &supported, penalties, cfg, sparse, &uniform, &forced);
+    let b = cohort_local_search(liks, &compats, &designs, &supported, penalties, cfg, sparse, &uniform, &forced, paths);
 
     if b.penalized > a.penalized + 1e-9 { b } else { a }
+}
+
+/// Affinity-gated Dirichlet-MAP EM abundance coupling across biological replicates on a fixed
+/// identified cohort support.
+///
+/// For each sample `s` whose `affinity_weights[s]` list is non-empty (pairs `(s_prime, eta)` where
+/// `eta > 0` only when both junction-expression and within-locus PSI correlations exceed `0.85`),
+/// shrinks sample `s`'s simplex abundances toward its high-affinity neighbors via exact concave
+/// Dirichlet-MAP EM while preserving exact per-sample read-count conservation. Samples with empty
+/// `affinity_weights[s]` (e.g., distinct tissues / DTU conditions) remain 100% untouched.
+///
+/// # Attribution
+/// The `r > 0.85` affinity-gated replicate coupling principle (strictly zero coupling for
+/// `r <= 0.85` to protect differential transcript usage) is adapted from **Confluence**
+/// (`src/flow/irls.rs`, Carlos Guzman, <https://github.com/allthingsgenome/confluence>, MIT License),
+/// formulated here as exact simplex Dirichlet-MAP EM.
+pub fn apply_replicate_map_em(
+    liks: &[&LikMatrix],
+    id: &mut CohortIdentification,
+    affinity_weights: &[Vec<(usize, f64)>],
+    max_iter: usize,
+) {
+    let k_samples = liks.len();
+    let np = id.pooled_theta.len();
+    if k_samples < 2 || np < 2 || affinity_weights.len() != k_samples {
+        return;
+    }
+    let any_coupled = affinity_weights.iter().any(|nbrs| !nbrs.is_empty());
+    if !any_coupled {
+        return;
+    }
+
+    let mle_thetas = id.sample_theta.clone();
+    let sample_totals: Vec<f64> = liks.iter().map(|l| l.total_count()).collect();
+    let compats: Vec<Vec<f64>> = liks.iter().map(|l| l.compatible_counts()).collect();
+
+    for s in 0..k_samples {
+        if affinity_weights[s].is_empty() || sample_totals[s] <= 0.0 {
+            continue;
+        }
+        let lik = liks[s];
+        let eps = id.sample_eps[s];
+        let mut prior = vec![0.0f64; np];
+        let mut prior_sum = 0.0f64;
+        for &(sp, eta) in &affinity_weights[s] {
+            if sp == s || sp >= k_samples || eta <= 0.0 || sample_totals[sp] <= 0.0 {
+                continue;
+            }
+            let depth_scale = (sample_totals[sp] / 10.0).min(1.0);
+            let w = eta * depth_scale;
+            for p in 0..np {
+                if compats[s][p] > 0.0 && mle_thetas[sp][p] > 0.0 {
+                    prior[p] += w * mle_thetas[sp][p];
+                    prior_sum += w * mle_thetas[sp][p];
+                }
+            }
+        }
+        if prior_sum <= 1e-12 {
+            continue;
+        }
+        let active: Vec<usize> = (0..np)
+            .filter(|&p| compats[s][p] > 0.0 && (mle_thetas[s][p] > 0.0 || prior[p] > 0.0))
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        let mut theta = vec![0.0f64; np];
+        let mut init_sum = 0.0f64;
+        for &p in &active {
+            theta[p] = mle_thetas[s][p] + 1e-4 * prior[p];
+            init_sum += theta[p];
+        }
+        if init_sum <= 0.0 {
+            continue;
+        }
+        for &p in &active {
+            theta[p] /= init_sum;
+        }
+
+        let mut post = vec![0.0f64; np];
+        for _ in 0..max_iter.max(1) {
+            for &p in &active {
+                post[p] = prior[p];
+            }
+            for (c, row) in lik.mat.outer_iterator().enumerate() {
+                let nc = lik.counts[c];
+                if nc <= 0.0 {
+                    continue;
+                }
+                let mut sig = 0.0f64;
+                for (p, &val) in row.iter() {
+                    if theta[p] > 0.0 {
+                        sig += theta[p] * val;
+                    }
+                }
+                let denom = (1.0 - eps) * sig + eps * lik.noise_q[c];
+                if denom <= 0.0 {
+                    continue;
+                }
+                let scale = nc * (1.0 - eps) / denom;
+                for (p, &val) in row.iter() {
+                    if theta[p] > 0.0 {
+                        post[p] += scale * theta[p] * val;
+                    }
+                }
+            }
+            let total: f64 = active.iter().map(|&p| post[p]).sum();
+            if total <= 0.0 || !total.is_finite() {
+                break;
+            }
+            let mut max_diff = 0.0f64;
+            for &p in &active {
+                let nt = post[p] / total;
+                max_diff = max_diff.max((nt - theta[p]).abs());
+                theta[p] = nt;
+            }
+            if max_diff < 1e-8 {
+                break;
+            }
+        }
+
+        let (ar, bg, _) = posterior_read_counts(lik, &theta, eps);
+        id.sample_theta[s] = theta;
+        id.sample_assigned_reads[s] = ar;
+        id.sample_background_reads[s] = bg;
+    }
+
+    // Recompute reported views (preserving family representative pooling) and pooled totals.
+    for s in 0..k_samples {
+        id.sample_theta_reported[s].fill(0.0);
+        id.sample_assigned_reads_reported[s].fill(0.0);
+        for p in 0..np {
+            if id.tier[p] == TIER_IDENTIFIED {
+                id.sample_theta_reported[s][p] = id.sample_theta[s][p];
+                id.sample_assigned_reads_reported[s][p] = id.sample_assigned_reads[s][p];
+            }
+        }
+        for f in &mut id.families {
+            let f_ar: f64 = f.members.iter().map(|&m| id.sample_assigned_reads[s][m]).sum();
+            let f_th: f64 = f.members.iter().map(|&m| id.sample_theta[s][m]).sum();
+            f.sample_assigned_reads[s] = f_ar;
+            f.sample_theta[s] = f_th;
+            if f.reported {
+                id.sample_assigned_reads_reported[s][f.representative] = f_ar;
+                id.sample_theta_reported[s][f.representative] = f_th;
+            }
+        }
+    }
+    for f in &mut id.families {
+        f.assigned_reads_total = f.sample_assigned_reads.iter().sum();
+    }
+    let total_sig: f64 = (0..k_samples).map(|s| id.sample_assigned_reads[s].iter().sum::<f64>()).sum();
+    for p in 0..np {
+        let pa: f64 = (0..k_samples).map(|s| id.sample_assigned_reads[s][p]).sum();
+        let par: f64 = (0..k_samples).map(|s| id.sample_assigned_reads_reported[s][p]).sum();
+        id.pooled_assigned_reads[p] = pa;
+        id.pooled_assigned_reads_reported[p] = par;
+        id.pooled_theta[p] = if total_sig > 0.0 { pa / total_sig } else { 0.0 };
+    }
 }
 
 /// Cohort ambiguity family.
@@ -638,7 +908,7 @@ pub fn cohort_identify(
     for lik in liks {
         if lik.total_count() == 0.0 { continue; }
         let u = lik.unique_counts(&active);
-        for p in 0..np { out.n_unique_total[p] += u[p]; }
+        for (dst, &val) in out.n_unique_total.iter_mut().zip(&u) { *dst += val; }
     }
     let delta = cfg.delta + if cfg.ebic_gamma > 0.0 { cfg.ebic_gamma * (support.len() as f64).ln() } else { 0.0 };
     out.delta = delta;
@@ -657,9 +927,9 @@ pub fn cohort_identify(
             sum_sample_reads += nk;
             let (assigned, bg, _unexp) = posterior_read_counts(lik, &sf.theta, sf.eps);
             out.sample_background_reads[k] = bg;
-            for p in 0..np {
+            for (p, &a) in assigned.iter().enumerate() {
                 out.pooled_theta[p] += nk * sf.theta[p];
-                out.pooled_assigned_reads[p] += assigned[p];
+                out.pooled_assigned_reads[p] += a;
             }
             out.sample_assigned_reads[k] = assigned;
         }
@@ -695,7 +965,7 @@ pub fn cohort_identify(
     for &p in &support {
         let (d, per_s) = cohort_drop_lrt(&[p]);
         out.lrt[p] = d;
-        for k in 0..k_samples { out.sample_lrt[k][p] = per_s[k]; }
+        for (row, &val) in out.sample_lrt.iter_mut().zip(&per_s) { row[p] = val; }
         // Novel abundance floor: pass if EITHER pooled theta OR any individual sample's theta clears it
         // (so a real condition-specific isoform expressed in 1 of K samples is never suppressed by K).
         let max_sample_theta = (0..k_samples).map(|k| out.sample_theta[k][p]).fold(0.0_f64, f64::max);
@@ -921,5 +1191,33 @@ mod tests {
         assert_eq!(idc.tier[1], TIER_IDENTIFIED);
         assert!(idc.sample_assigned_reads[0][1] > 45.0);
         assert_eq!(idc.sample_assigned_reads[1][1], 0.0);
+    }
+
+    #[test]
+    fn replicate_map_em_stabilizes_noisy_replicate_and_leaves_uncoupled_untouched() {
+        // True ratio is 50/50. Sample 0 is deep (500/500), Sample 1 is shallow & noisy (8/2),
+        // Sample 2 is a distinct condition (10/90) with empty affinity list -> must stay untouched!
+        let bg = [0.5, 0.5];
+        let l0 = mk_lik(&[&[0.99, 0.01], &[0.01, 0.99]], &[500.0, 500.0], 0.01, &bg);
+        let l1 = mk_lik(&[&[0.99, 0.01], &[0.01, 0.99]], &[8.0, 2.0], 0.01, &bg);
+        let l2 = mk_lik(&[&[0.99, 0.01], &[0.01, 0.99]], &[10.0, 90.0], 0.01, &bg);
+        let cands = vec![
+            CandInfo { annotated: true, ..CandInfo::default() },
+            CandInfo { annotated: true, ..CandInfo::default() },
+        ];
+        let icfg = IdentifyConfig { intervals: false, delta: 2.0, ..IdentifyConfig::default() };
+        let mut id = cohort_identify(&[&l0, &l1, &l2], &cands, &icfg, 0.5);
+        let s1_before = id.sample_theta[1][0];
+        let s2_before = id.sample_theta[2][0];
+        // Sample 0 & 1 coupled with eta=5.0; Sample 2 has empty affinity (distinct condition).
+        let aff = vec![vec![(1, 5.0)], vec![(0, 5.0)], vec![]];
+        apply_replicate_map_em(&[&l0, &l1, &l2], &mut id, &aff, 200);
+        // Sample 1 should shrink toward 0.5 from ~0.80 (closer to true 0.50).
+        assert!(id.sample_theta[1][0] < s1_before - 0.05 && id.sample_theta[1][0] > 0.55);
+        // Sample 2 (distinct condition, empty affinity) must be strictly untouched!
+        assert!((id.sample_theta[2][0] - s2_before).abs() < 1e-12);
+        // Per-sample read conservation holds cleanly.
+        let sum1: f64 = id.sample_assigned_reads[1].iter().sum::<f64>() + id.sample_background_reads[1];
+        assert!((sum1 - 10.0).abs() < 1e-6);
     }
 }

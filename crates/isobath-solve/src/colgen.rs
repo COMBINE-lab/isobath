@@ -567,6 +567,7 @@ pub struct Certificate {
 ///
 /// `sig[c]` is `(1−ε) S_c` and `y[c]` is the fitted mixture density, both as used by the pricing
 /// weights. `l_max` is an upper bound on any single class likelihood (1.0 is always safe).
+#[allow(clippy::too_many_arguments)]
 pub fn certify(
     ctx: &PricingCtx,
     counts: &[f64],

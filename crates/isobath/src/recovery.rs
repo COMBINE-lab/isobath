@@ -192,7 +192,7 @@ fn verify_completion(v:&Value)->Result<()> {
 fn valid_path(p:&Path)->bool {p.is_absolute() && p.components().all(|x|!matches!(x,std::path::Component::ParentDir|std::path::Component::CurDir))}
 fn validate(j:&Journal,lock:&LockRecord,manifest:&Path)->Result<()> {
     ensure!(j.version==1 && lock.version==2 && j.lock.version==2,"unsupported recovery journal/lock version");
-    ensure!(j.lock.run_id==lock.run_id && j.lock.owner==lock.owner && j.lock.stage==lock.stage && j.lock.primary==lock.primary && j.lock.prefix==lock.prefix && &j.lock.manifest==manifest && &lock.manifest==manifest,"journal/lock identity mismatch");
+    ensure!(j.lock.run_id==lock.run_id && j.lock.owner==lock.owner && j.lock.stage==lock.stage && j.lock.primary==lock.primary && j.lock.prefix==lock.prefix && j.lock.manifest==manifest && lock.manifest==manifest,"journal/lock identity mismatch");
     ensure!(lock.run_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'),"invalid run ID");
     ensure!(manifest==append(&lock.primary,".manifest.json"),"manifest does not belong to primary output");
     ensure!(valid_path(&lock.primary) && valid_path(&lock.stage) && lock.stage.parent()==lock.primary.parent() && lock.stage.file_name().unwrap().to_string_lossy()==format!(".isobath-stage-{}",lock.run_id),"invalid stage path");
@@ -203,7 +203,7 @@ fn validate(j:&Journal,lock:&LockRecord,manifest:&Path)->Result<()> {
         ensure!(valid_path(&e.target) && targets.insert(e.target.clone()),"invalid/duplicate journal target");
         ensure!(e.backup==lock.stage.join("backup").join(i.to_string()) && e.quarantine==lock.stage.join("quarantine").join(i.to_string()),"invalid recovery backup/quarantine path");
         ensure!(fs::canonicalize(e.target.parent().unwrap())?==e.target.parent().unwrap(),"target parent changed or resolves through a symlink");
-        if i==0 {ensure!(&e.target==manifest && e.staged==Some(lock.stage.join("completion.json")),"invalid manifest entry");}
+        if i==0 {ensure!(e.target==manifest && e.staged==Some(lock.stage.join("completion.json")),"invalid manifest entry");}
         else if lock.prefix {
             let stem=format!("{}.",lock.primary.file_name().unwrap().to_string_lossy());
             ensure!(e.target.parent()==lock.primary.parent() && e.target.file_name().unwrap().to_string_lossy().starts_with(&stem) && e.target!=append(manifest,".lock") && e.target!=append(manifest,".guard"),"journal output escapes prefix");

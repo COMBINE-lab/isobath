@@ -71,6 +71,22 @@ isobath assemble \
   -t 16
 ```
 
+### High-sensitivity novel isoform discovery
+
+The default guided penalty (`--lambda 64`) balances high precision and boundary accuracy on whole transcriptomes. When maximizing novel isoform recall (for example on deep ONT datasets), relax the guided penalty and over-cap scale:
+
+```sh
+isobath assemble \
+  -b reads.ont_cdna.bam \
+  -g annotation.gtf \
+  -r genome.fa \
+  -p ont \
+  --lambda 32 \
+  --over-cap-lambda-scale 2 \
+  -o out_ont_high_recall \
+  -t 16
+```
+
 ## 2. Pure annotation-free (*de novo*) discovery
 
 Omit `-g`/`--gtf` to run pure *de novo* assembly. `isobath` automatically activates single-chain self-calibration, terminal-exon boundary completeness, same-chain end-variant collapsing, and the 20-feature annotation-free structural prior (`embedded-denovo`):

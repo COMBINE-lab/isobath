@@ -149,17 +149,29 @@ pub fn create_loci_writer(path: &std::path::Path) -> Result<Box<dyn std::io::Wri
     }
 }
 
-pub fn read_loci(path: &std::path::Path, physical: bool) -> Result<Vec<BuiltLocus>> {
+/// Stream a `.loci.jsonl` or `.loci.jsonl.gz` file in parallel-parsed chunks of up to `chunk_size`
+/// loci without materializing the entire file in memory.
+pub fn for_each_loci_chunk<F>(
+    path: &std::path::Path,
+    physical: bool,
+    validate: bool,
+    chunk_size: usize,
+    mut on_chunk: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, Vec<BuiltLocus>) -> Result<()>,
+{
     use rayon::prelude::*;
     use std::io::BufRead;
+    let chunk_size = chunk_size.max(1);
     let mut file = open_loci_reader(path)?;
-    let mut ids = rustc_hash::FxHashSet::default();
-    let mut out = Vec::new();
-    let mut chunk: Vec<(usize, String)> = Vec::with_capacity(2048);
+    let mut chunk: Vec<(usize, String)> = Vec::with_capacity(chunk_size);
     let mut line_no = 0usize;
+    let mut total = 0usize;
     loop {
         chunk.clear();
-        for _ in 0..2048 {
+        let start_idx = total;
+        for _ in 0..chunk_size {
             let mut s = String::new();
             let n = file.read_line(&mut s).with_context(|| format!("{}:{}: read line", path.display(), line_no + 1))?;
             if n == 0 {
@@ -171,21 +183,35 @@ pub fn read_loci(path: &std::path::Path, physical: bool) -> Result<Vec<BuiltLocu
         if chunk.is_empty() {
             break;
         }
-        let parsed: Result<Vec<(usize, BuiltLocus)>> = chunk
+        let parsed: Result<Vec<BuiltLocus>> = chunk
             .par_iter()
             .map(|(ln, raw)| {
                 let l: BuiltLocus = serde_json::from_str(raw)
                     .with_context(|| format!("{}:{}: invalid locus JSON", path.display(), ln))?;
-                (if physical { locus(&l) } else { graph(&l) })
-                    .with_context(|| format!("{}:{}: locus {}", path.display(), ln, l.spec.id))?;
-                Ok((*ln, l))
+                if validate {
+                    (if physical { locus(&l) } else { graph(&l) })
+                        .with_context(|| format!("{}:{}: locus {}", path.display(), ln, l.spec.id))?;
+                }
+                Ok(l)
             })
             .collect();
-        for (ln, l) in parsed? {
-            ensure!(ids.insert(l.spec.id.clone()), "{}:{}: duplicate locus id {}", path.display(), ln, l.spec.id);
+        let loci_chunk = parsed?;
+        total += loci_chunk.len();
+        on_chunk(start_idx, loci_chunk)?;
+    }
+    Ok(total)
+}
+
+pub fn read_loci(path: &std::path::Path, physical: bool) -> Result<Vec<BuiltLocus>> {
+    let mut ids = rustc_hash::FxHashSet::default();
+    let mut out = Vec::new();
+    for_each_loci_chunk(path, physical, true, 2048, |start_idx, chunk| {
+        for (offset, l) in chunk.into_iter().enumerate() {
+            ensure!(ids.insert(l.spec.id.clone()), "{}:{}: duplicate locus id {}", path.display(), start_idx + offset + 1, l.spec.id);
             out.push(l);
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

@@ -273,12 +273,12 @@ mod tests {
             let path: Vec<SegId> = path.into_iter().collect();
             let trie = ChainTrie::build(&refs);
             let outs = walk(&trie, &path);
-            for end in 0..path.len() {
+            for (end, out_end) in outs.iter().enumerate().take(path.len()) {
                 let mut expect: Vec<u32> = naive_ending_at(&refs, &path, end);
                 // Duplicate chains: the automaton reports the first id of each distinct chain.
-                expect = expect.into_iter().filter(|&id| trie.term[trie.chain_node[id as usize] as usize] == id).collect();
+                expect.retain(|&id| trie.term[trie.chain_node[id as usize] as usize] == id);
                 expect.sort();
-                prop_assert_eq!(&outs[end], &expect, "end {} path {:?}", end, path);
+                prop_assert_eq!(out_end, &expect, "end {} path {:?}", end, path);
             }
             // Containment agrees with find_subslice.
             for (id, c) in refs.iter().enumerate() {

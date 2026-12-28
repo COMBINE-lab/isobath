@@ -331,7 +331,7 @@ pub fn compute_locus_features(
     strand: char,
     jmeta: Option<&[JunctionSeqMeta]>,
     emeta: Option<&[EndSeqMeta]>,
-    phased: Option<&[(SegId, SegId, SegId, SegId, u32, bool)]>,
+    phased: Option<&[isobath_locus::PhasedJunctionPair]>,
     lib_completeness: Option<&dyn Fn(f64) -> (f64, f64)>,
 ) -> Vec<CandidateFeatures> {
     let forward = strand != '-';
@@ -342,7 +342,8 @@ pub fn compute_locus_features(
     let emeta_map: HashMap<SegId, &EndSeqMeta> = emeta
         .map(|v| v.iter().map(|m| (m.seg, m)).collect())
         .unwrap_or_default();
-    let phased_map: HashMap<(SegId, SegId, SegId, SegId), (u32, bool)> = phased
+    type PhasedKey = (SegId, SegId, SegId, SegId);
+    let phased_map: HashMap<PhasedKey, (u32, bool)> = phased
         .map(|v| v.iter().map(|&(u1, v1, u2, v2, c, a)| ((u1, v1, u2, v2), (c, a))).collect())
         .unwrap_or_default();
 
@@ -528,19 +529,16 @@ pub fn compute_locus_features(
         let mut n_nnc = 0.0;
         for w in p.0.windows(2) {
             let (u, v) = (w[0], w[1]);
-            match graph.edge_kind(u, v) {
-                Some(isobath_graph::EdgeKind::Junction { annotated: false }) => {
-                    let (lo, hi) = boundary(u, v);
-                    let js = jxn_support.get(&(u, v)).copied().unwrap_or(0.0);
-                    if js < min_jxn_support { min_jxn_support = js; }
-                    if ann_lo.contains(&lo) && ann_hi.contains(&hi) { n_nic += 1.0; } else { n_nnc += 1.0; }
-                    let best = coord_best.get(&lo).copied().unwrap_or(0.0).max(coord_best.get(&hi).copied().unwrap_or(0.0));
-                    if best > 0.0 {
-                        let r = js / best;
-                        if r < min_jxn_ratio { min_jxn_ratio = r; }
-                    }
+            if let Some(isobath_graph::EdgeKind::Junction { annotated: false }) = graph.edge_kind(u, v) {
+                let (lo, hi) = boundary(u, v);
+                let js = jxn_support.get(&(u, v)).copied().unwrap_or(0.0);
+                if js < min_jxn_support { min_jxn_support = js; }
+                if ann_lo.contains(&lo) && ann_hi.contains(&hi) { n_nic += 1.0; } else { n_nnc += 1.0; }
+                let best = coord_best.get(&lo).copied().unwrap_or(0.0).max(coord_best.get(&hi).copied().unwrap_or(0.0));
+                if best > 0.0 {
+                    let r = js / best;
+                    if r < min_jxn_ratio { min_jxn_ratio = r; }
                 }
-                _ => {}
             }
         }
         let n_novel_junctions = nov.novel_junctions as f64;
@@ -718,9 +716,19 @@ mod tests {
     /// Fixture: three exon segments 0,1,2 at [0,100),[200,300),[400,500). Annotated transcript is the
     /// two-exon [0,1] chain (junction 100->200 annotated); the candidate under test is the novel
     /// three-exon [0,1,2] super-chain with a novel junction 300->400 and novel 3' end.
-    fn fixture() -> (SpliceGraph, Vec<ReadClass>, Vec<Path>, Vec<PathNovelty>, Vec<bool>,
-                     std::collections::HashMap<SegId, i64>, std::collections::HashMap<SegId, i64>,
-                     Vec<f64>, Vec<(String, Path)>) {
+    type TestFixture = (
+        SpliceGraph,
+        Vec<ReadClass>,
+        Vec<Path>,
+        Vec<PathNovelty>,
+        Vec<bool>,
+        std::collections::HashMap<SegId, i64>,
+        std::collections::HashMap<SegId, i64>,
+        Vec<f64>,
+        Vec<(String, Path)>,
+    );
+
+    fn fixture() -> TestFixture {
         let mut g = SpliceGraph::new(vec![seg(0, 0, 100), seg(1, 200, 300), seg(2, 400, 500)]);
         // Annotated 2-exon transcript 0-1.
         g.add_transcript(&Path(vec![0, 1]), true);

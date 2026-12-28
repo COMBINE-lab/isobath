@@ -5,11 +5,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use isobath_graph::{EdgeKind, GraphExport, Path, SegId, Segment, SpliceGraph};
 use isobath_reads::io::{AlignedRead, Transcript};
-use isobath_reads::{collapse, collapse_cells, collapse_cells_ext, ReadClass, ReadObs};
+use isobath_reads::{collapse, collapse_cells_ext, ReadClass, ReadObs};
+
+pub type ExonCoords = Vec<(i64, i64)>;
+pub type AnnotatedOriginalExons = Vec<(String, ExonCoords)>;
+pub type PhasedJunctionPair = (SegId, SegId, SegId, SegId, u32, bool);
 
 mod junction_correction;
 pub mod cohort;
+pub mod mend;
 pub mod slide;
+pub mod splice_cal;
+pub mod tails;
 pub use junction_correction::{JunctionCorrectionAudit,JunctionCorrectionMapping};
 fn default_junction_correction_ratio()->f64 {5.0}
 
@@ -157,6 +164,23 @@ pub struct LocusParams {
     /// fallback on unannotated loci without altering novel-locus behavior in guided runs.
     #[serde(default)]
     pub denovo_boundary_fallback: bool,
+    /// v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue
+    /// (adapted from WEFT `mend.hpp`, MIT License).
+    #[serde(default)]
+    pub mend_junctions: bool,
+    /// v0.3: sequence-aware splice-junction calibration using flanking base matches, direct-repeat
+    /// microhomology, and sibling-slip denoising (adapted from WEFT `likeness.hpp`/`slips.hpp`, MIT License).
+    #[serde(default)]
+    pub splice_cal: bool,
+    /// v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns
+    /// (adapted from WEFT `tails.hpp`, MIT License).
+    #[serde(default)]
+    pub rescue_tails: bool,
+    /// v0.3: admit a fallback boundary end for any spliced novel terminal exon with >= 2 unclipped
+    /// reads and no admitted end cluster on that exon (extends `denovo_boundary_fallback` to guided
+    /// novel terminal exons).
+    #[serde(default)]
+    pub novel_terminal_end_fallback: bool,
 }
 
 fn default_true() -> bool { true }
@@ -167,7 +191,7 @@ fn default_junction_correction_canonical_ratio() -> f64 { 20.0 }
 
 impl Default for LocusParams {
     fn default() -> Self {
-        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false }
+        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false }
     }
 }
 
@@ -255,6 +279,16 @@ pub struct EndSeqMeta {
     pub downstream_a_frac: f32,
     /// Longest contiguous genomic A (or T on '-') homopolymer run in that 20 bp downstream window.
     pub max_a_run: u8,
+    /// Zero-parameter upstream [-40, -10] bp canonical poly(A) signal hexamer log-odds
+    /// (`AATAAA`: +2.2, `ATTAAA`: +1.6, 11 canonical variants: +0.8, else 0.0).
+    /// Adapted from Confluence `FastaPriors` (MIT License) / Beaudoing et al. (2000) / Tian et al. (2005).
+    #[serde(default)]
+    pub pas_logodds: f32,
+    /// True when downstream [0, +25] bp contains >= 6 A in an 8 bp window or >= 12 A in an 18 bp
+    /// window (T on '-' strand) AND no canonical upstream PAS hexamer is present (internal priming).
+    /// Adapted from Confluence `FastaPriors::internal_priming_atract_penalty` (MIT License).
+    #[serde(default)]
+    pub internal_priming_atract: bool,
 }
 
 /// Classify a genomic intron `(d, a)` (0-based half-open, `d < a`) on `forward` strand.
@@ -310,6 +344,103 @@ pub fn measure_downstream_a(g: &LocusSequence, pos3: i64, forward: bool) -> Opti
     if n_valid >= 5 { Some((n_a as f32 / n_valid as f32, max_run)) } else { None }
 }
 
+const POLYA_PAS_VARIANTS: [&[u8; 6]; 11] = [
+    b"AGTAAA", b"TATAAA", b"CATAAA", b"GATAAA", b"AATATA", b"AATACA", b"AATAGA", b"ACTAAA",
+    b"AAGAAA", b"AATGAA", b"TTTAAA",
+];
+
+#[inline]
+fn rc_base(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'T' => b'A',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'N',
+    }
+}
+
+/// Measure zero-parameter FASTA 3'-end poly(A) signal (PAS) hexamer log-odds in `[-40, -10]` bp
+/// upstream of `pos3` on the transcript strand, and upstream-PAS-gated internal-priming A-tract
+/// flag in `[0, +25]` bp downstream (`>= 6 A` in 8 bp or `>= 12 A` in 18 bp, only when no canonical
+/// upstream PAS hexamer is present).
+///
+/// # Attribution
+/// Hexamer weights (`AATAAA`: `+2.2`, `ATTAAA`: `+1.6`, 11 canonical variants: `+0.8`) and the
+/// upstream-PAS-gated `[0, +25]` bp A-tract rule are adapted from **Confluence**
+/// (`src/boundary/priors.rs::FastaPriors`, Carlos Guzman, <https://github.com/allthingsgenome/confluence>,
+/// MIT License), grounded in Beaudoing et al. (2000, *Genome Res.* 10:1001–1010) and Tian et al.
+/// (2005, *Nucleic Acids Res.* 33:201–212).
+pub fn measure_pas_and_atract(g: &LocusSequence, pos3: i64, forward: bool) -> (f32, bool) {
+    let mut up = [0u8; 30];
+    let mut up_len = 0usize;
+    let mut up_ok = true;
+    for k in 0..30i64 {
+        let b = if forward {
+            g.base(pos3 - 40 + k)
+        } else {
+            g.base(pos3 + 39 - k).map(rc_base)
+        };
+        match b {
+            Some(base) => {
+                up[up_len] = base;
+                up_len += 1;
+            }
+            None => {
+                up_ok = false;
+                break;
+            }
+        }
+    }
+    let mut pas_logodds = 0.0f32;
+    if up_ok && up_len >= 6 {
+        for w in up[..up_len].windows(6) {
+            if w == b"AATAAA" {
+                pas_logodds = 2.2;
+                break;
+            } else if w == b"ATTAAA" {
+                pas_logodds = pas_logodds.max(1.6);
+            } else if POLYA_PAS_VARIANTS.iter().any(|&v| v == w) {
+                pas_logodds = pas_logodds.max(0.8);
+            }
+        }
+    }
+    if pas_logodds > 0.0 {
+        return (pas_logodds, false);
+    }
+
+    let target = if forward { b'A' } else { b'T' };
+    let mut down = [0u8; 25];
+    let mut n_down = 0usize;
+    for k in 0..25i64 {
+        let coord = if forward { pos3 + k } else { pos3 - 1 - k };
+        if let Some(b) = g.base(coord) {
+            down[n_down] = u8::from(b == target);
+            n_down += 1;
+        } else {
+            break;
+        }
+    }
+    let mut is_atract = false;
+    if n_down >= 8 {
+        for w in down[..n_down].windows(8) {
+            if w.iter().copied().sum::<u8>() >= 6 {
+                is_atract = true;
+                break;
+            }
+        }
+    }
+    if !is_atract && n_down >= 18 {
+        for w in down[..n_down].windows(18) {
+            if w.iter().copied().sum::<u8>() >= 12 {
+                is_atract = true;
+                break;
+            }
+        }
+    }
+    (0.0, is_atract)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuiltLocus {
     /// Observation/graph schema. Legacy files cannot be fitted by the corrected endpoint model.
@@ -343,7 +474,7 @@ pub struct BuiltLocus {
     /// removed) for graph construction, the original annotated exon coordinates, so output can emit
     /// them verbatim. None (and omitted) when no micro-intron collapse applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotated_original_exons: Option<Vec<(String, Vec<(i64, i64)>)>>,
+    pub annotated_original_exons: Option<AnnotatedOriginalExons>,
     pub n_reads: usize,
     pub n_unassignable: usize,
     pub n_paths: f64,
@@ -362,7 +493,7 @@ pub struct BuiltLocus {
     /// R4: consecutive junction pairs `(u1, v1, u2, v2, read_support, annotated)` co-observed in
     /// reads or annotated transcripts (present when built with --seq-meta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phased_junction_pairs: Option<Vec<(SegId, SegId, SegId, SegId, u32, bool)>>,
+    pub phased_junction_pairs: Option<Vec<PhasedJunctionPair>>,
 }
 
 impl BuiltLocus {
@@ -544,7 +675,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         original_annotated.iter().map(|t| Transcript { exons: slide::collapse_short_introns(&t.exons, p.min_intron), ..(*t).clone() }).collect()
     } else { Vec::new() };
     let annotated: Vec<&Transcript> = if p.min_intron > 0 { collapsed_store.iter().collect() } else { original_annotated.clone() };
-    let annotated_original_exons: Option<Vec<(String, Vec<(i64, i64)>)>> = if p.min_intron > 0 {
+    let annotated_original_exons: Option<AnnotatedOriginalExons> = if p.min_intron > 0 {
         Some(original_annotated.iter().zip(&collapsed_store)
             .filter(|(o, c)| o.exons != c.exons)
             .map(|(o, _)| (o.id.clone(), o.exons.clone()))
@@ -562,9 +693,47 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             sites.insert(a);
         }
     }
+    // v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue
+    // (adapted from WEFT `mend.hpp`, MIT License).
+    let mend_outcome = if p.mend_junctions && !annotated.is_empty() {
+        genome.map(|g| mend::LocusMender::new(&annotated).mend_reads(reads, g, true))
+    } else {
+        None
+    };
+    let mended_refs = mend_outcome.as_ref().map(|m| {
+        reads.iter().zip(&m.reads).map(|(orig, mr)| mr.as_ref().unwrap_or(orig)).collect::<Vec<_>>()
+    });
+    let reads = mended_refs.as_deref().unwrap_or(reads);
+
+    // v0.3: sequence-aware splice-junction calibration (flanking match bases, direct-repeat
+    // microhomology, and sibling-slip denoising; adapted from WEFT `likeness.hpp`/`slips.hpp`, MIT).
+    // When enabled with a genome, supersedes blind whole-junction correction.
+    let cal_outcome = if p.splice_cal {
+        genome.map(|g| {
+            let cal_params = splice_cal::CalParams {
+                canon_clean_ratio: p.junction_correction_canonical_ratio.max(p.junction_correction_ratio),
+                ..splice_cal::CalParams::default()
+            };
+            splice_cal::calibrate_locus_junctions(
+                reads,
+                mend_outcome.as_ref().map(|m| m.mended_rights.as_slice()),
+                &ann_junctions,
+                g,
+                forward,
+                &cal_params,
+            )
+        })
+    } else {
+        None
+    };
+    let cal_refs = cal_outcome.as_ref().map(|c| {
+        reads.iter().zip(&c.reads).map(|(orig, cr)| cr.as_ref().unwrap_or(orig)).collect::<Vec<_>>()
+    });
+    let reads = cal_refs.as_deref().unwrap_or(reads);
+
     assert!(p.junction_correction_tol>=0 && p.junction_correction_tol<=i64::MAX/4,"junction correction tolerance must be nonnegative and bounded");
     assert!(p.junction_correction_ratio.is_finite() && p.junction_correction_ratio>1.0,"junction correction ratio must be finite and greater than one");
-    let correction=if p.junction_correction_tol>0 {
+    let correction=if cal_outcome.is_none() && p.junction_correction_tol>0 {
         let motif_gate = if p.junction_correction_motif_gated {
             genome.map(|g| (g, forward, p.junction_correction_canonical_ratio.max(p.junction_correction_ratio)))
         } else {
@@ -657,6 +826,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let n_spliced = reads.iter().filter(|r| r.blocks.len() > 1).count() as f64;
     let mut supported: FxHashSet<(i64, i64)> = ann_junctions.clone();
     for (j, n) in &jsupport {
+        if let Some(ref cal) = cal_outcome {
+            if cal.rejected.contains(j) {
+                continue;
+            }
+            if cal.clean_canonical.contains(j) && *n >= p.min_junction_reads {
+                supported.insert(*j);
+                continue;
+            }
+        }
         if *n >= p.min_junction_reads && (*n as f64) >= p.min_junction_frac * n_spliced {
             supported.insert(*j);
         }
@@ -694,6 +872,24 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         } else {
             snapped.push(None);
             n_unassignable += 1;
+        }
+    }
+
+    // 2b. v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns (adapted from
+    // WEFT `tails.hpp`, MIT License). Extended terminal ends are marked so they do not fabricate
+    // partial end clusters inside the rescued terminal exon.
+    let mut tail_rescued: Vec<(bool, bool)> = vec![(false, false); reads.len()];
+    if p.rescue_tails {
+        if let Some(g) = genome {
+            let rescuer = tails::TailRescuer::new(g, &jsupport, &supported);
+            for (ri, (r, bopt)) in reads.iter().zip(snapped.iter_mut()).enumerate() {
+                if let Some(ref mut blocks) = bopt {
+                    let (el, er) = rescuer.rescue_read(r, blocks);
+                    if el || er {
+                        tail_rescued[ri] = (el, er);
+                    }
+                }
+            }
         }
     }
 
@@ -787,13 +983,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let clipped: Vec<(bool, bool)> = reads
         .iter()
         .zip(&snapped)
-        .map(|(r, b)| {
+        .zip(&tail_rescued)
+        .map(|((r, b), &(ext_l, ext_r))| {
             let Some(b) = b else { return (false, false) };
             let (gs, ge) = (b[0].0, b[b.len() - 1].1);
             // In genomic terms: the left end of the alignment is preceded by the left clip, the right
-            // end followed by the right clip.
-            let left_clipped_exon = r.clip_left >= p.min_clip_continues && at_splice_site(gs) && clip_is_exon(gs, Some(&r.clip_left_seq), None);
-            let right_clipped_exon = r.clip_right >= p.min_clip_continues && at_splice_site(ge) && clip_is_exon(ge, None, Some(&r.clip_right_seq));
+            // end followed by the right clip. A tail-rescued end is a partial extension into the
+            // rescued terminal exon and must not seed a false interior end cluster.
+            let left_clipped_exon = ext_l || (r.clip_left >= p.min_clip_continues && at_splice_site(gs) && clip_is_exon(gs, Some(&r.clip_left_seq), None));
+            let right_clipped_exon = ext_r || (r.clip_right >= p.min_clip_continues && at_splice_site(ge) && clip_is_exon(ge, None, Some(&r.clip_right_seq)));
             if forward {
                 (left_clipped_exon, right_clipped_exon && !r.polya_right)
             } else {
@@ -887,7 +1085,9 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     // For each terminal exon (keyed by its adjacent splice coordinate, or None for mono-exons) with
     // >= 2 unclipped reads and no admitted end on that exon, admit the outermost >=2-read 50-bp
     // cluster (or, if all ends are dispersed >50 bp apart, the outermost / 2nd-outermost read end).
-    if p.denovo_boundary_fallback && annotated.is_empty() {
+    let run_denovo_fb = p.denovo_boundary_fallback && annotated.is_empty();
+    let run_novel_term_fb = p.novel_terminal_end_fallback && !annotated.is_empty();
+    if run_denovo_fb || run_novel_term_fb {
         let pick_fallback_end = |pts: &[(i64, bool)], outward_hi: bool, prefer_polya: bool| -> Option<i64> {
             if pts.is_empty() { return None; }
             let mut sorted: Vec<(i64, bool)> = pts.to_vec();
@@ -945,12 +1145,13 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         }
         let mut added_s = false;
         for (key, pts) in &s_by_exon {
+            if run_novel_term_fb && key.is_none() { continue; }
             if pts.len() < 2 && !start_positions.is_empty() { continue; }
             let lo = pts.iter().map(|x| x.0).min().unwrap();
             let hi = pts.iter().map(|x| x.0).max().unwrap();
             let covered = start_positions.iter().any(|&pos| {
                 pos >= lo - p.end_snap_tol && pos <= hi + p.end_snap_tol
-                    && key.map_or(true, |bnd| if forward { pos < bnd } else { pos > bnd })
+                    && key.is_none_or(|bnd| if forward { pos < bnd } else { pos > bnd })
             });
             if !covered {
                 if let Some(pos) = pick_fallback_end(pts, !forward, false) {
@@ -966,12 +1167,13 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         }
         let mut added_e = false;
         for (key, pts) in &e_by_exon {
+            if run_novel_term_fb && key.is_none() { continue; }
             if pts.len() < 2 && !end_positions.is_empty() { continue; }
             let lo = pts.iter().map(|x| x.0).min().unwrap();
             let hi = pts.iter().map(|x| x.0).max().unwrap();
             let covered = end_positions.iter().any(|&pos| {
                 pos >= lo - p.end_snap_tol && pos <= hi + p.end_snap_tol
-                    && key.map_or(true, |bnd| if forward { pos > bnd } else { pos < bnd })
+                    && key.is_none_or(|bnd| if forward { pos > bnd } else { pos < bnd })
             });
             if !covered {
                 if let Some(pos) = pick_fallback_end(pts, forward, true) {
@@ -1308,7 +1510,8 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
                 let s = &graph.g[graph.node(sid)];
                 let pos3 = if forward { s.end } else { s.start };
                 if let Some((downstream_a_frac, max_a_run)) = measure_downstream_a(g, pos3, forward) {
-                    emeta.push(EndSeqMeta { seg: sid, downstream_a_frac, max_a_run });
+                    let (pas_logodds, internal_priming_atract) = measure_pas_and_atract(g, pos3, forward);
+                    emeta.push(EndSeqMeta { seg: sid, downstream_a_frac, max_a_run, pas_logodds, internal_priming_atract });
                 }
             }
         }
@@ -1363,7 +1566,8 @@ pub fn assign_reads<'a>(loci: &[LocusSpec], chroms: &[String], reads: &'a [Align
     // Keyed by reference index rather than name: the read loop runs once per alignment, and cloning
     // a chromosome name there costs an allocation per read.
     let chrom_id: FxHashMap<&str, usize> = chroms.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
-    let mut by_key: FxHashMap<(usize, char), Vec<(i64, i64, usize)>> = FxHashMap::default();
+    type SpanByStrand = FxHashMap<(usize, char), Vec<(i64, i64, usize)>>;
+    let mut by_key: SpanByStrand = FxHashMap::default();
     for (i, l) in loci.iter().enumerate() {
         let Some(&ci) = chrom_id.get(l.chrom.as_str()) else { continue };
         by_key.entry((ci, l.strand)).or_default().push((l.start, l.end, i));
@@ -1483,7 +1687,7 @@ mod tests {
         Transcript { id: id.into(), gene: "g".into(), chrom: "chr1".into(), strand, exons }
     }
     fn read(blocks: Vec<(i64, i64)>, is_reverse: bool, polya_left: bool, polya_right: bool) -> AlignedRead {
-        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), xs: None, blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![] }
+        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), xs: None, blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![] }
     }
 
     #[test]
@@ -1500,6 +1704,7 @@ mod tests {
             chrom_id: 0, is_reverse: true, ts: None, xs: None, blocks: vec![(400, 600)], mapq: 60,
             clip_left: 12, clip_right: 0, polya_left, polya_right,
             clip_left_seq: if polya_left { vec![b'T'; 12] } else { vec![] }, clip_right_seq: vec![],
+            end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![],
         };
         let mut reads: Vec<AlignedRead> = (0..6).map(|_| mono_read(true, false)).collect();
         // A read with no ts and no poly(A) evidence overlaps both strand loci and is still dropped.
@@ -1511,7 +1716,7 @@ mod tests {
         assert_eq!(assigned[plus_i].len(), 0, "none leak to the sense multi-exon locus");
         // Build the mono-exon locus; its annotated path must be a single segment that is both an
         // (annotated) source and an (annotated) sink, and the reads must be compatible with it.
-        let refs: Vec<&AlignedRead> = assigned[mono_i].iter().copied().collect();
+        let refs: Vec<&AlignedRead> = assigned[mono_i].to_vec();
         let built = build_locus(&loci[mono_i], &txs, &refs, &LocusParams::default(), None);
         let (_, path) = built.annotated_paths.iter().find(|(id, _)| id == "mono").expect("mono annotated path present");
         assert_eq!(path.first(), path.last(), "mono-exon path is a single segment");
@@ -1790,8 +1995,8 @@ mod tests {
         seq[50] = b'G'; seq[51] = b'T'; seq[98] = b'A'; seq[99] = b'G';
         seq[120] = b'G'; seq[121] = b'C'; seq[168] = b'A'; seq[169] = b'G';
         seq[170] = b'A'; seq[171] = b'A'; seq[188] = b'T'; seq[189] = b'T';
-        for i in 210..220 { seq[i] = b'A'; }
-        for i in 222..227 { seq[i] = b'A'; }
+        seq[210..220].fill(b'A');
+        seq[222..227].fill(b'A');
         let g = LocusSequence { start: 0, seq };
         assert_eq!(classify_splice_motif(&g, 50, 100, true), 0); // GT-AG
         assert_eq!(classify_splice_motif(&g, 120, 170, true), 1); // GC-AG
@@ -1806,7 +2011,7 @@ mod tests {
         seqm[120] = b'C'; seqm[121] = b'T'; seqm[168] = b'G'; seqm[169] = b'C';
         seqm[170] = b'G'; seqm[171] = b'T'; seqm[198] = b'A'; seqm[199] = b'T';
         // Downstream of 3' end at pos3=30 on '-' strand is coords 10..30 (target = 'T').
-        for i in 18..30 { seqm[i] = b'T'; }
+        seqm[18..30].fill(b'T');
         let gm = LocusSequence { start: 0, seq: seqm };
         assert_eq!(classify_splice_motif(&gm, 50, 100, false), 0);
         assert_eq!(classify_splice_motif(&gm, 120, 170, false), 1);
@@ -1828,7 +2033,7 @@ mod tests {
         let mut seq = vec![b'C'; 700];
         seq[200] = b'G'; seq[201] = b'T'; seq[298] = b'A'; seq[299] = b'G';
         seq[400] = b'G'; seq[401] = b'T'; seq[498] = b'A'; seq[499] = b'G';
-        for i in 600..612 { seq[i] = b'A'; }
+        seq[600..612].fill(b'A');
         let g = LocusSequence { start: 0, seq };
         let on = build_locus(&loci[0], &txs, &refs, &LocusParams { seq_meta: true, ..LocusParams::default() }, Some(&g));
         let jmeta = on.junction_seq_meta.as_ref().unwrap();
@@ -1840,5 +2045,32 @@ mod tests {
         let pairs = on.phased_junction_pairs.as_ref().unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0], (0, 1, 1, 2, 4, true));
+    }
+
+    #[test]
+    fn pas_hexamer_and_upstream_gated_atract_work_on_both_strands() {
+        let mut seq = vec![b'C'; 200];
+        seq[100..107].fill(b'A');
+        let g = LocusSequence { start: 0, seq: seq.clone() };
+        let (pas, atract) = measure_pas_and_atract(&g, 100, true);
+        assert_eq!(pas, 0.0);
+        assert!(atract);
+
+        let mut seq_pas = seq.clone();
+        seq_pas[75..81].copy_from_slice(b"AATAAA");
+        let g_pas = LocusSequence { start: 0, seq: seq_pas };
+        let (pas, atract) = measure_pas_and_atract(&g_pas, 100, true);
+        assert!((pas - 2.2).abs() < 1e-6);
+        assert!(!atract);
+
+        let mut seq_minus = vec![b'G'; 200];
+        seq_minus[90..97].fill(b'T');
+        let g_m0 = LocusSequence { start: 0, seq: seq_minus.clone() };
+        assert_eq!(measure_pas_and_atract(&g_m0, 100, false), (0.0, true));
+        seq_minus[120..126].copy_from_slice(b"TTTAAT");
+        let g_m1 = LocusSequence { start: 0, seq: seq_minus };
+        let (pas_m, atract_m) = measure_pas_and_atract(&g_m1, 100, false);
+        assert!((pas_m - 1.6).abs() < 1e-6);
+        assert!(!atract_m);
     }
 }

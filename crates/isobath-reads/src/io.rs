@@ -89,6 +89,28 @@ fn read_gtf_records(input:impl std::io::BufRead,source:&str)->Result<Vec<Transcr
     Ok(out)
 }
 
+/// Compact per-intron read sequence window around a splice junction, extracted during BAM
+/// ingestion for read-level Myers/Hyyrö junction mending and flanking base-match scoring.
+///
+/// Flanking window geometry (`WIDE = 42 bp`, `RIGHT = 10 bp`) follows WEFT's `Reads::outwards` /
+/// `Reads::right` design (Alexander Tarashansky, OpenEvidence, https://github.com/openevidence/weft,
+/// MIT License).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntronFlank {
+    /// Genomic start of the left aligned anchor (`<= donor`, at most `WIDE` bp before donor).
+    pub left_ref: i64,
+    /// Genomic end of the right aligned anchor (`>= acceptor`, at most `WIDE` bp after acceptor).
+    pub right_ref: i64,
+    /// Uppercase read bases spanning `[left_ref .. donor) ++ [acceptor .. right_ref)` (`<= 128` bp).
+    pub piece: Vec<u8>,
+    /// Offset in `piece` separating the left exon bases from the right exon bases.
+    pub split: u8,
+    /// Contiguous ungapped `M/=/X` read bases immediately left of the junction (capped at 10).
+    pub left_clean: u8,
+    /// Contiguous ungapped `M/=/X` read bases immediately right of the junction (capped at 10).
+    pub right_clean: u8,
+}
+
 /// One primary alignment reduced to its exon blocks and end evidence, in genomic orientation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AlignedRead {
@@ -108,12 +130,22 @@ pub struct AlignedRead {
     pub polya_left: bool,
     /// A-rich soft clip on the right.
     pub polya_right: bool,
-    /// Last ≤ 30 soft-clipped bases on the left (reference orientation), for clipped-exon checks.
+    /// Last ≤ 64 soft-clipped bases on the left (reference orientation), for clipped-exon checks
+    /// and banded-DP soft-clip tail rescue.
     #[serde(default)]
     pub clip_left_seq: Vec<u8>,
-    /// First ≤ 30 soft-clipped bases on the right.
+    /// First ≤ 64 soft-clipped bases on the right.
     #[serde(default)]
     pub clip_right_seq: Vec<u8>,
+    /// First ≤ 12 aligned read bases at the left end of the alignment (for overhang-tolerant tail rescue).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_left_seq: Vec<u8>,
+    /// Last ≤ 12 aligned read bases at the right end of the alignment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_right_seq: Vec<u8>,
+    /// Per-intron flanking read windows (`len == blocks.len().saturating_sub(1)` when sequence is present).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intron_flanks: Vec<IntronFlank>,
 }
 
 impl AlignedRead {
@@ -152,6 +184,7 @@ impl AlignedRead {
     ///    transcript (`+`), a left poly(T) clip a reverse-strand transcript (`-`); if both or neither
     ///    are present the poly(A) evidence is ambiguous and this step yields nothing;
     /// 3. else, only for a `forward`-oriented library, the read's own alignment orientation.
+    ///
     /// Returns `None` (unknown) when no step resolves the strand.
     pub fn resolved_strand(&self, ts_is_relative_to_read: bool, forward_orientation: bool) -> Option<char> {
         if let Some(st) = self.strand(ts_is_relative_to_read) {
@@ -247,7 +280,7 @@ pub fn read_bam_with_threads(path: &FsPath, min_mapq: u8, polya: PolyAParams, th
 
 /// Reference sequence names of a BAM, without reading any alignments.
 pub fn bam_chroms(path: &FsPath) -> Result<Vec<String>> {
-    let mut reader = bam::io::reader::Builder::default().build_from_path(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = bam::io::reader::Builder.build_from_path(path).with_context(|| format!("open {}", path.display()))?;
     let header = reader.read_header()?;
     Ok(header.reference_sequences().keys().map(|k| k.to_str_lossy().into_owned()).collect())
 }
@@ -331,13 +364,49 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
         let seq = rec.sequence();
         let n = seq.len();
         anyhow::ensure!(n == 0 || clip_left + clip_right <= n, "BAM record {} has soft clips longer than its sequence", record_index + 1);
-        const KEEP: usize = 30;
-        let clip_left_seq: Vec<u8> = if clip_left > 0 { seq.iter().take(clip_left).skip(clip_left.saturating_sub(KEEP)).map(|b| b.to_ascii_uppercase()).collect() } else { Vec::new() };
-        let clip_right_seq: Vec<u8> = if clip_right > 0 && n >= clip_right { seq.iter().skip(n - clip_right).take(KEEP).map(|b| b.to_ascii_uppercase()).collect() } else { Vec::new() };
-        // W4(a): test poly(A)/poly(T) on the <=KEEP bp clip window adjacent to the alignment
-        // (clip_left_seq / clip_right_seq), not the whole soft clip. See polya_evidence.
-        let polya_left = polya_evidence(&clip_left_seq, b'T', &polya);
-        let polya_right = polya_evidence(&clip_right_seq, b'A', &polya);
+        const KEEP_CLIP: usize = 64;
+        const KEEP_POLYA: usize = 30;
+        const KEEP_END_IN: usize = 12;
+        let seq_bytes: Vec<u8> = if n > 0 && (clip_left > 0 || clip_right > 0 || blocks.len() > 1) {
+            seq.iter().map(|b| b.to_ascii_uppercase()).collect()
+        } else {
+            Vec::new()
+        };
+        let clip_left_seq: Vec<u8> = if clip_left > 0 && !seq_bytes.is_empty() {
+            seq_bytes[clip_left.saturating_sub(KEEP_CLIP)..clip_left].to_vec()
+        } else {
+            Vec::new()
+        };
+        let clip_right_seq: Vec<u8> = if clip_right > 0 && n >= clip_right && !seq_bytes.is_empty() {
+            let start_r = n - clip_right;
+            seq_bytes[start_r..(start_r + KEEP_CLIP).min(n)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let end_left_seq: Vec<u8> = if !seq_bytes.is_empty() && clip_left < n.saturating_sub(clip_right) {
+            let aligned_end = n - clip_right;
+            seq_bytes[clip_left..(clip_left + KEEP_END_IN).min(aligned_end)].to_vec()
+        } else {
+            Vec::new()
+        };
+        let end_right_seq: Vec<u8> = if !seq_bytes.is_empty() && clip_left < n.saturating_sub(clip_right) {
+            let aligned_end = n - clip_right;
+            let lo = aligned_end.saturating_sub(KEEP_END_IN).max(clip_left);
+            seq_bytes[lo..aligned_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let intron_flanks = if blocks.len() > 1 && !seq_bytes.is_empty() {
+            extract_intron_flanks(&ops, start, &seq_bytes)
+        } else {
+            Vec::new()
+        };
+        // W4(a): test poly(A)/poly(T) on the <=KEEP_POLYA bp clip window adjacent to the alignment,
+        // not the whole soft clip. See polya_evidence.
+        let polya_left_win = &clip_left_seq[clip_left_seq.len().saturating_sub(KEEP_POLYA)..];
+        let polya_right_win = &clip_right_seq[..clip_right_seq.len().min(KEEP_POLYA)];
+        let polya_left = polya_evidence(polya_left_win, b'T', &polya);
+        let polya_right = polya_evidence(polya_right_win, b'A', &polya);
         let ts = match rec.data().get(&ts_tag) {
             Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
             _ => None,
@@ -359,15 +428,20 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
             polya_right,
             clip_left_seq,
             clip_right_seq,
+            end_left_seq,
+            end_right_seq,
+            intron_flanks,
         }).with_context(||format!("consume BAM record {} ({:?})",record_index+1,rec.name()))?;
     }
     if n_zero_reference > 0 { tracing::warn!(skipped_zero_reference_blocks=n_zero_reference,"unsupported alignment summary"); }
     Ok((chroms, BamReadStats { skipped_total:n_skipped,skipped_zero_reference_blocks:n_zero_reference }))
 }
 
+type AlignmentGeometry = (Vec<(i64, i64)>, usize, usize);
+
 /// CIGAR clips are in reference orientation. Hard clipping can enclose a soft
 /// clip at either end and consumes no stored sequence bases.
-fn alignment_geometry(ops: &[Op], start: i64) -> Result<(Vec<(i64, i64)>, usize, usize)> {
+fn alignment_geometry(ops: &[Op], start: i64) -> Result<AlignmentGeometry> {
     let left_index = ops.iter().position(|op| op.kind() != Kind::HardClip);
     let right_index = ops.iter().rposition(|op| op.kind() != Kind::HardClip);
     let (mut clip_left, mut clip_right) = (0, 0);
@@ -391,6 +465,132 @@ fn alignment_geometry(ops: &[Op], start: i64) -> Result<(Vec<(i64, i64)>, usize,
     if pos <= cur { return Err(ZeroReferenceBlock.into()); }
     blocks.push((cur, pos));
     Ok((blocks, clip_left, clip_right))
+}
+
+/// Extract per-intron flanking read windows for Myers/Hyyrö junction mending and flanking base-match
+/// scoring (window geometry adapted from WEFT `reads.hpp`, MIT License).
+fn extract_intron_flanks(ops: &[Op], start: i64, seq: &[u8]) -> Vec<IntronFlank> {
+    const WIDE: i64 = 42; // NEAR (32) + BESIDE (10)
+    const MAX_HALF_READ: usize = 64; // ensures left + right <= 128 (u128 Myers limit)
+    const RIGHT_CAP: usize = 10;
+
+    let mut skips: Vec<(usize, i64, i64, usize)> = Vec::new();
+    let (mut rx, mut ry) = (start, 0usize);
+    for (k, op) in ops.iter().enumerate() {
+        let len = op.len();
+        match op.kind() {
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                rx += len as i64;
+                ry += len;
+            }
+            Kind::Deletion => rx += len as i64,
+            Kind::Insertion | Kind::SoftClip => ry += len,
+            Kind::Skip => {
+                skips.push((k, rx, rx + len as i64, ry));
+                rx += len as i64;
+            }
+            Kind::HardClip | Kind::Pad => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(skips.len());
+    let nseq = seq.len();
+    for &(op_idx, donor, acceptor, junc_y) in &skips {
+        // Walk left from `op_idx - 1` up to WIDE genomic bp (tracking the last aligned M/=/X anchor).
+        let (mut cx, mut cy) = (donor, junc_y as i64);
+        let (mut lx, mut ly) = (donor, junc_y);
+        let target_l = donor - WIDE;
+        let mut left_clean = 0usize;
+        let mut still_clean_l = true;
+        for j in (0..op_idx).rev() {
+            if cx <= target_l {
+                break;
+            }
+            let len = ops[j].len();
+            match ops[j].kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    if still_clean_l {
+                        left_clean = (left_clean + len).min(RIGHT_CAP);
+                    }
+                    let step = (len as i64).min(cx - target_l);
+                    cx -= step;
+                    cy -= step;
+                    if cx >= 0 && cy >= 0 && (junc_y as i64 - cy) as usize <= MAX_HALF_READ {
+                        lx = cx;
+                        ly = cy as usize;
+                    } else {
+                        break;
+                    }
+                }
+                Kind::Deletion => {
+                    still_clean_l = false;
+                    cx -= len as i64;
+                }
+                Kind::Insertion => {
+                    still_clean_l = false;
+                    cy -= len as i64;
+                }
+                Kind::Skip | Kind::SoftClip | Kind::HardClip => break,
+                Kind::Pad => {}
+            }
+        }
+
+        // Walk right from `op_idx + 1` up to WIDE genomic bp.
+        let (mut cx, mut cy) = (acceptor, junc_y as i64);
+        let (mut rx_end, mut ry_end) = (acceptor, junc_y);
+        let target_r = acceptor + WIDE;
+        let mut right_clean = 0usize;
+        let mut still_clean_r = true;
+        for op in &ops[(op_idx + 1)..] {
+            if cx >= target_r {
+                break;
+            }
+            let len = op.len();
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    if still_clean_r {
+                        right_clean = (right_clean + len).min(RIGHT_CAP);
+                    }
+                    let step = (len as i64).min(target_r - cx);
+                    cx += step;
+                    cy += step;
+                    if cy <= nseq as i64 && (cy - junc_y as i64) as usize <= MAX_HALF_READ {
+                        rx_end = cx;
+                        ry_end = cy as usize;
+                    } else {
+                        break;
+                    }
+                }
+                Kind::Deletion => {
+                    still_clean_r = false;
+                    cx += len as i64;
+                }
+                Kind::Insertion => {
+                    still_clean_r = false;
+                    cy += len as i64;
+                }
+                Kind::Skip | Kind::SoftClip | Kind::HardClip => break,
+                Kind::Pad => {}
+            }
+        }
+
+        let (piece, split) = if ly <= junc_y && junc_y <= ry_end && ry_end <= nseq && ry_end - ly <= 128 {
+            (seq[ly..ry_end].to_vec(), (junc_y - ly) as u8)
+        } else {
+            (Vec::new(), 0)
+        };
+        let lc = left_clean.min(split as usize) as u8;
+        let rc = right_clean.min(piece.len().saturating_sub(split as usize)) as u8;
+        out.push(IntronFlank {
+            left_ref: lx,
+            right_ref: rx_end,
+            piece,
+            split,
+            left_clean: lc,
+            right_clean: rc,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -479,7 +679,7 @@ mod ingestion_tests {
         // soft clip. Right clip = 20 A's (the 3' poly(A) tail) then 60 bp of non-A adapter.
         let p = PolyAParams::default(); // min_clip 8, min_frac 0.8
         let mut clip = vec![b'A'; 20];
-        clip.extend(std::iter::repeat(b'C').take(60));
+        clip.extend(std::iter::repeat_n(b'C', 60));
         // Regression case: the OLD whole-soft-clip rule tested all 80 bases, 20/80 = 0.25 < 0.8, so
         // it missed this genuine tail. (This is exactly the ONT failure the change fixes.)
         let whole_frac = clip.iter().filter(|&&b| b == b'A').count() as f64 / clip.len() as f64;
@@ -489,13 +689,13 @@ mod ingestion_tests {
         let window: Vec<u8> = clip.iter().copied().take(KEEP).collect();
         assert!(polya_evidence(&window, b'A', &p), "adjacent poly(A) tail must be flagged");
         // An adapter-only window carries no poly(A) evidence.
-        let adapter: Vec<u8> = std::iter::repeat(b'C').take(KEEP).collect();
+        let adapter: Vec<u8> = std::iter::repeat_n(b'C', KEEP).collect();
         assert!(!polya_evidence(&adapter, b'A', &p));
         // Poly(T) on a left window, diluted by downstream non-T bases, is flagged for T.
-        let left: Vec<u8> = std::iter::repeat(b'T').take(12).chain(std::iter::repeat(b'G').take(18)).collect();
+        let left: Vec<u8> = std::iter::repeat_n(b'T', 12).chain(std::iter::repeat_n(b'G', 18)).collect();
         assert!(polya_evidence(&left, b'T', &p));
         // A run shorter than min_clip is not evidence.
-        let short: Vec<u8> = std::iter::repeat(b'A').take(5).chain(std::iter::repeat(b'C').take(25)).collect();
+        let short: Vec<u8> = std::iter::repeat_n(b'A', 5).chain(std::iter::repeat_n(b'C', 25)).collect();
         assert!(!polya_evidence(&short, b'A', &p));
     }
 
@@ -505,6 +705,7 @@ mod ingestion_tests {
         let mk = |ts: Option<char>, is_reverse: bool, polya_right: bool, polya_left: bool| AlignedRead {
             chrom_id: 0, is_reverse, ts, xs: None, blocks: vec![(100, 200)], mapq: 60, clip_left: 0, clip_right: 0,
             polya_right, polya_left, clip_left_seq: vec![], clip_right_seq: vec![],
+            end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![],
         };
         // ts present wins over everything (ts relative to read; forward read, ts:+ -> '+').
         assert_eq!(mk(Some('+'), false, false, true).resolved_strand(true, false), Some('+'));
@@ -583,7 +784,7 @@ mod ingestion_tests {
             }
             let bytes=writer.into_inner();
             let mut out=Vec::new();
-            read_alignments(bam::io::Reader::from(bytes.as_slice()),min_mapq,PolyAParams::default(),&mut |r| {out.push(r);Ok(())}).unwrap().1;
+            read_alignments(bam::io::Reader::from(bytes.as_slice()),min_mapq,PolyAParams::default(),&mut |r| {out.push(r);Ok(())}).unwrap();
             out
         };
         // Default: keep both primaries (one at MAPQ 0), exclude the secondary and supplementary.
