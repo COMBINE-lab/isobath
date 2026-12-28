@@ -252,12 +252,23 @@ impl Args {
                 self.junction_correction_ratio = 5.0;
             }
             if !given("annot_snap_tol") {
-                self.annot_snap_tol = if p.is_ont() { 10 } else { 2 };
+                self.annot_snap_tol = if p.is_modern() {
+                    0
+                } else if p.is_ont() {
+                    10
+                } else {
+                    2
+                };
             }
             if p.is_modern() {
                 if !given("end_anchor") { self.end_anchor = "bayes".into(); }
                 if !given("seq_meta") { self.seq_meta = true; }
                 if !given("discover_novel_loci") { self.discover_novel_loci = true; }
+                if !given("mend_junctions") { self.mend_junctions = true; }
+                if !given("splice_cal") { self.splice_cal = true; }
+                if !given("rescue_tails") { self.rescue_tails = true; }
+                if !given("novel_terminal_end_fallback") { self.novel_terminal_end_fallback = true; }
+                if !given("novel_locus_min_mapq_frac") { self.novel_locus_min_mapq_frac = 0.5; }
                 if self.gtf.is_none() && !given("min_novel_locus_reads") {
                     self.min_novel_locus_reads = 2;
                 }
@@ -815,9 +826,35 @@ mod platform_preset_tests {
         let (name, sub) = m.subcommand().unwrap();
         assert_eq!(name, "build-loci");
         let given = |f: &str| sub.value_source(f) == Some(clap::parser::ValueSource::CommandLine);
-        if let crate::Cmd::BuildLoci(a) = &mut cli.cmd { a.apply_platform(&given); }
+        if let crate::Cmd::BuildLoci(a) = &mut cli.cmd { a.apply_preset_and_platform(&given); }
         let crate::Cmd::BuildLoci(a) = cli.cmd else { unreachable!() };
         a
+    }
+
+    #[test]
+    fn modern_presets_enable_v03_splice_calibration_and_allow_overrides() {
+        let base = ["isobath", "build-loci", "--bam", "r.bam", "--gtf", "a.gtf",
+            "--out", "o.jsonl", "--stats", "s.tsv"];
+        for p in ["pacbio", "ont", "ont-drna"] {
+            let mut v = base.to_vec();
+            v.extend(["--preset", p]);
+            let a = resolve(&v);
+            assert_eq!(a.annot_snap_tol, 0);
+            assert!(a.mend_junctions);
+            assert!(a.splice_cal);
+            assert!(a.rescue_tails);
+            assert!(a.novel_terminal_end_fallback);
+            assert!((a.novel_locus_min_mapq_frac - 0.5).abs() < 1e-12);
+        }
+        let mut v = base.to_vec();
+        v.extend(["--preset", "ont", "--mend-junctions", "false", "--splice-cal", "false",
+            "--rescue-tails", "false", "--annot-snap-tol", "10", "--novel-locus-min-mapq-frac", "0.0"]);
+        let a = resolve(&v);
+        assert_eq!(a.annot_snap_tol, 10);
+        assert!(!a.mend_junctions);
+        assert!(!a.splice_cal);
+        assert!(!a.rescue_tails);
+        assert_eq!(a.novel_locus_min_mapq_frac, 0.0);
     }
 
     #[test]

@@ -11,16 +11,19 @@ description: Choosing between reference-guided and annotation-free assembly, pla
 
 | Preset | Intended libraries | Key differences |
 |---|---|---|
-| `pacbio` | PacBio HiFi, Kinnex, Iso-Seq FLNC | Tighter annotation junction snap (`--annot-snap-tol 2`), 50 bp overhang tolerance, motif-gated junction correction (`ratio 5` non-canonical / `20` canonical), witnessed-chain candidate pool (`observed-chain`) in guided mode. |
-| `ont` | ONT R10.4.1 cDNA, legacy ONT cDNA | Wider annotation junction snap (`--annot-snap-tol 10`), 20 bp overhang tolerance, whole-junction correction (`ratio 5`), stronger over-cap column-generation penalty (`16x`). |
-| `ont-drna` | ONT direct RNA (SQK-RNA004, SQK-RNA002) | Same as `ont`, plus automatically sets `--library-orientation forward` for stranded direct RNA alignments (`minimap2 -ax splice -uf`). |
+| `pacbio` | PacBio HiFi, Kinnex, Iso-Seq FLNC | 50 bp overhang tolerance, motif-gated junction correction (`ratio 5` non-canonical / `20` canonical), witnessed-chain candidate pool (`observed-chain`) in guided mode, over-cap scale `1x`. |
+| `ont` | ONT R10.4.1 cDNA, legacy ONT cDNA | 20 bp overhang tolerance, whole-junction correction (`ratio 5`), full path-space candidate pool (`auto`), over-cap column-generation scale `4x`. |
+| `ont-drna` | ONT direct RNA (SQK-RNA004, SQK-RNA002) | Same as `ont`, plus automatically sets `--library-orientation forward` for stranded direct RNA alignments (`spearfish map-spliced --preset ont-drna` or `minimap2 -ax splice -uf`). |
 
 All three presets enable:
+- **Sequence-aware splice-graph calibration** (`--annot-snap-tol 0 --mend-junctions true --splice-cal true --rescue-tails true --novel-terminal-end-fallback true --novel-locus-min-mapq-frac 0.5`): bit-parallel Myers/Hyyrö read-level junction mending and micro-exon rescue, flanking-match / microhomology / sibling-slip splice denoising, poly(A)-neutral banded-DP soft-clipped terminal-exon rescue, and MAPQ-gated unannotated locus discovery (adapted from [WEFT](https://github.com/openevidence/weft), MIT License).
 - **Adaptive Bayesian endpoint placement** (`--end-anchor bayes --bayes-target adaptive`), which measures each library's actual 5' and 3' completeness directly from single-isoform loci—so modern high-completeness ONT R10.4.1 / RNA004 libraries automatically receive high-completeness boundary placement without manual switches.
 - **Pairwise consecutive-junction phasing** (`--phase-junction-pairs true`) to prevent chimeric exon combinations.
 - **Streaming unannotated locus discovery** (`--discover-novel-loci true`) to assemble intergenic and unannotated multi-exon genes.
 - **Sequence-aware metadata** (`--seq-meta true`) for splice-site dinucleotide motifs and downstream genomic A-tract (internal priming) features.
 - **Embedded structural prior** (`embedded-r4` in guided mode, `embedded-denovo` in annotation-free mode).
+
+The default guided penalty (`--lambda 64`) balances high precision and boundary accuracy on real human and mouse transcriptomes. For maximum-sensitivity novel isoform discovery (especially on deep ONT libraries), pass `--lambda 32 --over-cap-lambda-scale 2`.
 
 *(For script backward compatibility, `r4-pacbio`, `r4-ont`, and `drna` are accepted as aliases for `pacbio`, `ont`, and `ont-drna`.)*
 

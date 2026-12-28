@@ -140,6 +140,10 @@ isobath train-prior -b reads.bam -g annotation.gtf -r genome.fa -p ont -o custom
 Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the policy behind them in
 `dev-notes/crate_policy.md`.
 
+## Acknowledgments & Attribution
+
+The upstream sequence-aware splice-graph hygiene stages introduced on the `v0.3` branch—read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration (`isobath-locus::splice_cal`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`), and MAPQ-based filtering of unannotated novel loci—are adapted from **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39).
+
 ## Related repositories
 
 - [`isobath-paper`](https://github.com/COMBINE-lab/isobath-paper) — the manuscript

@@ -2,6 +2,16 @@
 
 All notable changes to `isobath` are documented in this file.
 
+## Unreleased (v0.3 branch)
+
+- **Sequence-aware splice-graph calibration (enabled by default in `pacbio`, `ont`, and `ont-drna` presets):**
+  - **128-bit Myers/Hyyrö read-level junction mending & micro-exon rescue (`--mend-junctions true --annot-snap-tol 0`)**: locally realigns misaligned read introns within 32 bp of annotated introns and rescues skipped `<=32 bp` micro-exons, replacing blind 10 bp annotation snapping so genuine NAGNAG and near-annotated alternative splice sites are preserved while alignment errors are repaired. Adapted from [WEFT](https://github.com/openevidence/weft) (`mend.hpp`, MIT License) using Myers (1999) and Hyyrö (2003) bit-parallel edit distance.
+  - **Flanking-match, microhomology & sibling-slip splice calibration (`--splice-cal true`)**: scores exact flanking match bases, direct-repeat microhomology across junction ends, and nearest-stronger-sibling slip reassignment within 128 bp, protecting clean canonical splice sites from `min_junction_frac` starvation in deep loci while suppressing non-canonical and repeat-deletion artifacts. Adapted from WEFT (`likeness.hpp`, `slips.hpp`, MIT License).
+  - **Banded-DP soft-clipped terminal-exon rescue (`--rescue-tails true`)**: extends soft-clipped read ends across supported splice junctions with poly(A)/poly(T)-neutral scoring while marking rescued ends so they never seed spurious internal end clusters. Adapted from WEFT (`tails.hpp`, MIT License).
+  - **Guided MAPQ-aware novel-locus gating & novel terminal-exon boundary fallback (`--novel-locus-min-mapq-frac 0.5 --novel-terminal-end-fallback true`)**: filters paralog `MAPQ=0` multi-mapper echoes from guided unannotated novel loci (inspired by WEFT `doubt`) and ensures guided novel spliced terminal exons with at least two unclipped reads receive an admissible boundary end.
+  - **Read-envelope genomic sequence fetching**: extends per-locus FASTA fetches up to 100 kb around locus read spans so flanking splice motifs beyond annotated gene boundaries are evaluated accurately.
+  - **Guided operating point**: retains `--lambda 64` as the default guided penalty; pass `--lambda 32 --over-cap-lambda-scale 2` for higher-sensitivity novel isoform discovery.
+
 ## 0.2.0 (2026-12-22)
 
 - **Terminal-segment graft pruning**: prune zero-overhang terminal-exon decoys (multi-exon and mono-exon) and unwitnessed terminal-adjacency grafts from path-space candidate pools before likelihood construction, eliminating redundant paths that siphon unique reads from annotated isoforms and substantially accelerating ONT solving.

@@ -32,9 +32,15 @@ Recommended single-command entry point: pre-flight validation, locus constructio
 | `--library-orientation <MODE>` | `unstranded` (`forward` for `ont-drna`) | Strand resolution for untagged reads: `unstranded` or `forward`. |
 | `--novel-prior <SPEC>` | `embedded-r4` (guided) / `embedded-denovo` (*de novo*) | Structural prior: `embedded-r4`, `embedded-denovo`, `self` (pure-Rust in-sample self-withholding, requires `--gtf`), `none`, or a JSON model path. |
 | `--intervals [<BOOL>]` | `false` | Compute certified conditional 95% profile-likelihood intervals (`theta_lo`, `theta_hi`). Accepts bare `--intervals` or `--intervals true\|false`. |
-| `--lambda <VALS>` | `64` (guided) / `16` (*de novo*) | BIC penalty multiplier (comma-separated values run a multi-point sweep). |
+| `--lambda <VALS>` | `64` (guided) / `16` (*de novo*) | BIC penalty multiplier (comma-separated values run a multi-point sweep). For higher-sensitivity novel discovery in guided mode, try `--lambda 32 --over-cap-lambda-scale 2`. |
+| `--over-cap-lambda-scale <FLOAT>` | `1.0` (PacBio) / `4.0` (ONT) | Multiplier applied to `--lambda` in column-generation loci exceeding `--path-cap`. |
 | `--cell-jitter-alpha <FLOAT>` | `0.4` | Endpoint-cell jitter channel probability. |
-| `--annot-snap-tol <BP>` | `2` (PacBio) / `10` (ONT) | Annotation-preferred junction snap tolerance (bp). |
+| `--annot-snap-tol <BP>` | `0` (modern presets) | Blind annotation-preferred junction snap tolerance (bp; disabled by default when `--mend-junctions` is active). |
+| `--mend-junctions [<BOOL>]` | `true` (modern presets) | Read-level 128-bit Myers/Hyyrö annotated junction mending and `<=32 bp` skipped micro-exon rescue. |
+| `--splice-cal [<BOOL>]` | `true` (modern presets) | Sequence-aware splice-junction calibration (flanking exact matches, direct-repeat microhomology, sibling-slip denoising). |
+| `--rescue-tails [<BOOL>]` | `true` (modern presets) | Poly(A)/poly(T)-neutral banded-DP soft-clipped terminal-exon rescue across supported introns. |
+| `--novel-terminal-end-fallback [<BOOL>]` | `true` (modern presets) | Admit fallback boundary ends for guided novel spliced terminal exons with at least 2 unclipped reads. |
+| `--novel-locus-min-mapq-frac <FLOAT>` | `0.5` (modern presets) | Minimum fraction of `MAPQ > 0` reads required for guided unannotated novel loci (suppresses paralog multi-mapper echoes). |
 | `--end-overhang-tol <BP>` | `50` (PacBio) / `20` (ONT) | Directional endpoint-overhang clipping tolerance (bp). |
 | `--junction-correction-tol <BP>` | `10` | Whole-intron correction tolerance (bp; `0` disables). |
 | `--junction-correction-ratio <FLOAT>` | `5.0` | Target/source support ratio for junction correction. |

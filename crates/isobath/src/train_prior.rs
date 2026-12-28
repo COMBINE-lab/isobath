@@ -245,7 +245,7 @@ pub fn train_self_withholding_prior(
         "--junction-correction-ratio".into(),
         "5.0".into(),
         "--annot-snap-tol".into(),
-        (if is_ont { "10" } else { "2" }).into(),
+        (if args.preset.is_modern() { "0" } else if is_ont { "10" } else { "2" }).into(),
         "--end-anchor".into(),
         "bayes".into(),
         "--seq-meta".into(),
@@ -253,6 +253,15 @@ pub fn train_self_withholding_prior(
         "--discover-novel-loci".into(),
         "true".into(),
     ];
+    if args.preset.is_modern() {
+        bargv.extend([
+            "--mend-junctions".into(), "true".into(),
+            "--splice-cal".into(), "true".into(),
+            "--rescue-tails".into(), "true".into(),
+            "--novel-terminal-end-fallback".into(), "true".into(),
+            "--novel-locus-min-mapq-frac".into(), "0.5".into(),
+        ]);
+    }
     if is_r4_pb {
         bargv.extend([
             "--junction-correction-motif-gated".into(),
@@ -288,7 +297,11 @@ pub fn train_self_withholding_prior(
         "--cell-jitter-alpha".into(),
         "0.4".into(),
         "--over-cap-lambda-scale".into(),
-        (if is_ont { "16.0" } else { "1.0" }).into(),
+        (if is_ont {
+            if args.preset.is_modern() { "4.0" } else { "16.0" }
+        } else {
+            "1.0"
+        }).into(),
         "--annotated-delta-scale".into(),
         "0.5".into(),
         "--annotated-unique-read".into(),
