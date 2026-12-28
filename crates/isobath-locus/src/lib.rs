@@ -9,7 +9,10 @@ use isobath_reads::{collapse, collapse_cells, collapse_cells_ext, ReadClass, Rea
 
 mod junction_correction;
 pub mod cohort;
+pub mod mend;
 pub mod slide;
+pub mod splice_cal;
+pub mod tails;
 pub use junction_correction::{JunctionCorrectionAudit,JunctionCorrectionMapping};
 fn default_junction_correction_ratio()->f64 {5.0}
 
@@ -157,6 +160,23 @@ pub struct LocusParams {
     /// fallback on unannotated loci without altering novel-locus behavior in guided runs.
     #[serde(default)]
     pub denovo_boundary_fallback: bool,
+    /// v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue
+    /// (adapted from WEFT `mend.hpp`, MIT License).
+    #[serde(default)]
+    pub mend_junctions: bool,
+    /// v0.3: sequence-aware splice-junction calibration using flanking base matches, direct-repeat
+    /// microhomology, and sibling-slip denoising (adapted from WEFT `likeness.hpp`/`slips.hpp`, MIT License).
+    #[serde(default)]
+    pub splice_cal: bool,
+    /// v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns
+    /// (adapted from WEFT `tails.hpp`, MIT License).
+    #[serde(default)]
+    pub rescue_tails: bool,
+    /// v0.3: admit a fallback boundary end for any spliced novel terminal exon with >= 2 unclipped
+    /// reads and no admitted end cluster on that exon (extends `denovo_boundary_fallback` to guided
+    /// novel terminal exons).
+    #[serde(default)]
+    pub novel_terminal_end_fallback: bool,
 }
 
 fn default_true() -> bool { true }
@@ -167,7 +187,7 @@ fn default_junction_correction_canonical_ratio() -> f64 { 20.0 }
 
 impl Default for LocusParams {
     fn default() -> Self {
-        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false }
+        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false }
     }
 }
 
@@ -562,9 +582,47 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             sites.insert(a);
         }
     }
+    // v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue
+    // (adapted from WEFT `mend.hpp`, MIT License).
+    let mend_outcome = if p.mend_junctions && !annotated.is_empty() {
+        genome.map(|g| mend::LocusMender::new(&annotated).mend_reads(reads, g, true))
+    } else {
+        None
+    };
+    let mended_refs = mend_outcome.as_ref().map(|m| {
+        reads.iter().zip(&m.reads).map(|(orig, mr)| mr.as_ref().unwrap_or(orig)).collect::<Vec<_>>()
+    });
+    let reads = mended_refs.as_deref().unwrap_or(reads);
+
+    // v0.3: sequence-aware splice-junction calibration (flanking match bases, direct-repeat
+    // microhomology, and sibling-slip denoising; adapted from WEFT `likeness.hpp`/`slips.hpp`, MIT).
+    // When enabled with a genome, supersedes blind whole-junction correction.
+    let cal_outcome = if p.splice_cal {
+        genome.map(|g| {
+            let cal_params = splice_cal::CalParams {
+                canon_clean_ratio: p.junction_correction_canonical_ratio.max(p.junction_correction_ratio),
+                ..splice_cal::CalParams::default()
+            };
+            splice_cal::calibrate_locus_junctions(
+                reads,
+                mend_outcome.as_ref().map(|m| m.mended_rights.as_slice()),
+                &ann_junctions,
+                g,
+                forward,
+                &cal_params,
+            )
+        })
+    } else {
+        None
+    };
+    let cal_refs = cal_outcome.as_ref().map(|c| {
+        reads.iter().zip(&c.reads).map(|(orig, cr)| cr.as_ref().unwrap_or(orig)).collect::<Vec<_>>()
+    });
+    let reads = cal_refs.as_deref().unwrap_or(reads);
+
     assert!(p.junction_correction_tol>=0 && p.junction_correction_tol<=i64::MAX/4,"junction correction tolerance must be nonnegative and bounded");
     assert!(p.junction_correction_ratio.is_finite() && p.junction_correction_ratio>1.0,"junction correction ratio must be finite and greater than one");
-    let correction=if p.junction_correction_tol>0 {
+    let correction=if cal_outcome.is_none() && p.junction_correction_tol>0 {
         let motif_gate = if p.junction_correction_motif_gated {
             genome.map(|g| (g, forward, p.junction_correction_canonical_ratio.max(p.junction_correction_ratio)))
         } else {
@@ -657,6 +715,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let n_spliced = reads.iter().filter(|r| r.blocks.len() > 1).count() as f64;
     let mut supported: FxHashSet<(i64, i64)> = ann_junctions.clone();
     for (j, n) in &jsupport {
+        if let Some(ref cal) = cal_outcome {
+            if cal.rejected.contains(j) {
+                continue;
+            }
+            if cal.clean_canonical.contains(j) && *n >= p.min_junction_reads {
+                supported.insert(*j);
+                continue;
+            }
+        }
         if *n >= p.min_junction_reads && (*n as f64) >= p.min_junction_frac * n_spliced {
             supported.insert(*j);
         }
@@ -694,6 +761,24 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         } else {
             snapped.push(None);
             n_unassignable += 1;
+        }
+    }
+
+    // 2b. v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns (adapted from
+    // WEFT `tails.hpp`, MIT License). Extended terminal ends are marked so they do not fabricate
+    // partial end clusters inside the rescued terminal exon.
+    let mut tail_rescued: Vec<(bool, bool)> = vec![(false, false); reads.len()];
+    if p.rescue_tails {
+        if let Some(g) = genome {
+            let rescuer = tails::TailRescuer::new(g, &jsupport, &supported);
+            for (ri, (r, bopt)) in reads.iter().zip(snapped.iter_mut()).enumerate() {
+                if let Some(ref mut blocks) = bopt {
+                    let (el, er) = rescuer.rescue_read(r, blocks);
+                    if el || er {
+                        tail_rescued[ri] = (el, er);
+                    }
+                }
+            }
         }
     }
 
@@ -787,13 +872,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let clipped: Vec<(bool, bool)> = reads
         .iter()
         .zip(&snapped)
-        .map(|(r, b)| {
+        .zip(&tail_rescued)
+        .map(|((r, b), &(ext_l, ext_r))| {
             let Some(b) = b else { return (false, false) };
             let (gs, ge) = (b[0].0, b[b.len() - 1].1);
             // In genomic terms: the left end of the alignment is preceded by the left clip, the right
-            // end followed by the right clip.
-            let left_clipped_exon = r.clip_left >= p.min_clip_continues && at_splice_site(gs) && clip_is_exon(gs, Some(&r.clip_left_seq), None);
-            let right_clipped_exon = r.clip_right >= p.min_clip_continues && at_splice_site(ge) && clip_is_exon(ge, None, Some(&r.clip_right_seq));
+            // end followed by the right clip. A tail-rescued end is a partial extension into the
+            // rescued terminal exon and must not seed a false interior end cluster.
+            let left_clipped_exon = ext_l || (r.clip_left >= p.min_clip_continues && at_splice_site(gs) && clip_is_exon(gs, Some(&r.clip_left_seq), None));
+            let right_clipped_exon = ext_r || (r.clip_right >= p.min_clip_continues && at_splice_site(ge) && clip_is_exon(ge, None, Some(&r.clip_right_seq)));
             if forward {
                 (left_clipped_exon, right_clipped_exon && !r.polya_right)
             } else {
@@ -887,7 +974,9 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     // For each terminal exon (keyed by its adjacent splice coordinate, or None for mono-exons) with
     // >= 2 unclipped reads and no admitted end on that exon, admit the outermost >=2-read 50-bp
     // cluster (or, if all ends are dispersed >50 bp apart, the outermost / 2nd-outermost read end).
-    if p.denovo_boundary_fallback && annotated.is_empty() {
+    let run_denovo_fb = p.denovo_boundary_fallback && annotated.is_empty();
+    let run_novel_term_fb = p.novel_terminal_end_fallback && !annotated.is_empty();
+    if run_denovo_fb || run_novel_term_fb {
         let pick_fallback_end = |pts: &[(i64, bool)], outward_hi: bool, prefer_polya: bool| -> Option<i64> {
             if pts.is_empty() { return None; }
             let mut sorted: Vec<(i64, bool)> = pts.to_vec();
@@ -945,6 +1034,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         }
         let mut added_s = false;
         for (key, pts) in &s_by_exon {
+            if run_novel_term_fb && key.is_none() { continue; }
             if pts.len() < 2 && !start_positions.is_empty() { continue; }
             let lo = pts.iter().map(|x| x.0).min().unwrap();
             let hi = pts.iter().map(|x| x.0).max().unwrap();
@@ -966,6 +1056,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         }
         let mut added_e = false;
         for (key, pts) in &e_by_exon {
+            if run_novel_term_fb && key.is_none() { continue; }
             if pts.len() < 2 && !end_positions.is_empty() { continue; }
             let lo = pts.iter().map(|x| x.0).min().unwrap();
             let hi = pts.iter().map(|x| x.0).max().unwrap();
@@ -1483,7 +1574,7 @@ mod tests {
         Transcript { id: id.into(), gene: "g".into(), chrom: "chr1".into(), strand, exons }
     }
     fn read(blocks: Vec<(i64, i64)>, is_reverse: bool, polya_left: bool, polya_right: bool) -> AlignedRead {
-        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), xs: None, blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![] }
+        AlignedRead { chrom_id: 0, is_reverse, ts: Some('+'), xs: None, blocks, mapq: 60, clip_left: 0, clip_right: 0, polya_left, polya_right, clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![] }
     }
 
     #[test]
@@ -1500,6 +1591,7 @@ mod tests {
             chrom_id: 0, is_reverse: true, ts: None, xs: None, blocks: vec![(400, 600)], mapq: 60,
             clip_left: 12, clip_right: 0, polya_left, polya_right,
             clip_left_seq: if polya_left { vec![b'T'; 12] } else { vec![] }, clip_right_seq: vec![],
+            end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![],
         };
         let mut reads: Vec<AlignedRead> = (0..6).map(|_| mono_read(true, false)).collect();
         // A read with no ts and no poly(A) evidence overlaps both strand loci and is still dropped.

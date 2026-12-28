@@ -477,6 +477,12 @@ pub fn run(
             junction_correction_ratio: None,
             annot_snap_tol: None,
             refine_ends: None,
+            mend_junctions: None,
+            splice_cal: None,
+            rescue_tails: None,
+            novel_terminal_end_fallback: None,
+            novel_locus_min_mapq_frac: None,
+            over_cap_lambda_scale: None,
         };
         crate::assemble::run(args, false, false, total_threads, invocation.clone())
             .with_context(|| format!("doctor check failed: {label}"))?;

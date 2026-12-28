@@ -418,6 +418,7 @@ mod tests {
             chrom_id: 0, blocks, ts: Some('+'), xs: None, is_reverse: false, mapq: 60,
             polya_right, polya_left: false, clip_left: 0, clip_right: 0,
             clip_left_seq: Vec::new(), clip_right_seq: Vec::new(),
+            end_left_seq: Vec::new(), end_right_seq: Vec::new(), intron_flanks: Vec::new(),
         }
     }
 

@@ -118,6 +118,30 @@ pub struct Args {
     /// Override ancillary coordinate refinement of fitted graph endpoints.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
     pub refine_ends: Option<bool>,
+
+    /// v0.3: read-level 128-bit Myers/Hyyrö annotated junction mending and micro-exon rescue.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub mend_junctions: Option<bool>,
+
+    /// v0.3: sequence-aware splice-junction calibration (flanking matches, microhomology, sibling slips).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub splice_cal: Option<bool>,
+
+    /// v0.3: banded-DP soft-clipped terminal-exon rescue across supported introns.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub rescue_tails: Option<bool>,
+
+    /// v0.3: admit fallback boundary ends for guided spliced novel terminal exons with >= 2 unclipped reads.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub novel_terminal_end_fallback: Option<bool>,
+
+    /// v0.3: minimum fraction of MAPQ > 0 reads for guided unannotated novel loci (suppresses paralog echoes).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub novel_locus_min_mapq_frac: Option<f64>,
+
+    /// Override over-cap lambda scale multiplier.
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub over_cap_lambda_scale: Option<f64>,
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -209,6 +233,21 @@ impl Args {
                 if p == Preset::LegacyPacbio { "read-anchored" } else { "ont-anchored" }.into(),
             ]);
         }
+        if let Some(v) = self.mend_junctions {
+            build.extend(["--mend-junctions".into(), v.to_string().into()]);
+        }
+        if let Some(v) = self.splice_cal {
+            build.extend(["--splice-cal".into(), v.to_string().into()]);
+        }
+        if let Some(v) = self.rescue_tails {
+            build.extend(["--rescue-tails".into(), v.to_string().into()]);
+        }
+        if let Some(v) = self.novel_terminal_end_fallback {
+            build.extend(["--novel-terminal-end-fallback".into(), v.to_string().into()]);
+        }
+        if let Some(v) = self.novel_locus_min_mapq_frac {
+            build.extend(["--novel-locus-min-mapq-frac".into(), v.to_string().into()]);
+        }
 
         let mut solve: Vec<OsString> = vec![
             "isobath".into(),
@@ -225,11 +264,11 @@ impl Args {
         if let Some(jobs) = self.locus_jobs {
             solve.extend(["--locus-jobs".into(), jobs.to_string().into()]);
         }
-        let default_over_cap = match p {
+        let default_over_cap = self.over_cap_lambda_scale.unwrap_or(match p {
             Preset::LegacyOnt => 16.0,
             Preset::Ont | Preset::OntDrna => 4.0,
             Preset::Pacbio | Preset::LegacyPacbio => 1.0,
-        };
+        });
         solve.extend([
             "--cell-jitter-alpha".into(), self.cell_jitter_alpha.unwrap_or(0.4).to_string().into(),
             "--over-cap-lambda-scale".into(), default_over_cap.to_string().into(),

@@ -179,7 +179,8 @@ mod tests {
     use super::*;
     fn read(blocks:&[(i64,i64)],reverse:bool)->AlignedRead {
         AlignedRead {chrom_id:0,is_reverse:reverse,ts:Some('+'),xs:None,blocks:blocks.to_vec(),mapq:60,clip_left:0,clip_right:0,
-            polya_left:false,polya_right:false,clip_left_seq:vec![],clip_right_seq:vec![]}
+            polya_left:false,polya_right:false,clip_left_seq:vec![],clip_right_seq:vec![],
+            end_left_seq:vec![],end_right_seq:vec![],intron_flanks:vec![]}
     }
     fn add(reads:&mut Vec<AlignedRead>,junction:Junction,count:usize,reverse:bool) {
         reads.extend((0..count).map(|_|read(&[(0,junction.0),(junction.1,500)],reverse)));

@@ -1,0 +1,494 @@
+//! Sequence-aware splice-junction calibration: flanking alignment-match quality (`right`),
+//! direct-repeat microhomology (`alike`), and sibling-slip / artifact denoising.
+//!
+//! # Attribution
+//! Flanking base-match quality (`RIGHT = 10`), direct-repeat microhomology scoring
+//! (`AHEAD = 48`, `+1 / -2` prefix walk), and nearest-stronger-sibling priority within `NEAR = 128`
+//! are adapted from **WEFT** (`src/weft/csrc/ref_guided/likeness.hpp`, `slips.hpp`, `reads.hpp`,
+//! Alexander Tarashansky, OpenEvidence, <https://github.com/openevidence/weft>, MIT License).
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use isobath_reads::io::{AlignedRead, IntronFlank};
+
+use crate::{classify_splice_motif, LocusSequence};
+
+/// Maximum consecutive matching bases counted on each side of an intron (WEFT `Reads::RIGHT`).
+pub const RIGHT_CAP: u8 = 10;
+/// Maximum lookahead (bp) for direct-repeat microhomology scoring (WEFT `Likeness::AHEAD`).
+pub const ALIKE_AHEAD: i64 = 48;
+/// Maximum distance (bp) for associating a weaker junction with a stronger sibling (WEFT `Slips::NEAR`).
+pub const SIBLING_NEAR: i64 = 128;
+
+/// Direct-repeat microhomology score at intron boundaries `(donor, acceptor)` (0-based half-open):
+/// maximum `+1` (match) / `-2` (mismatch) prefix score over up to `ALIKE_AHEAD = 48` bases
+/// extending either rightward (`donor+i` vs `acceptor+i`) or leftward (`donor-1-i` vs `acceptor-1-i`).
+/// Adapted from WEFT `Likeness::alike`.
+pub fn alike_score(g: &LocusSequence, donor: i64, acceptor: i64) -> u8 {
+    let mut best: i32 = 0;
+    for side in [false, true] {
+        let mut s: i32 = 0;
+        for i in 0..ALIKE_AHEAD {
+            let (p1, p2) = if side {
+                (donor + i, acceptor + i)
+            } else {
+                (donor - 1 - i, acceptor - 1 - i)
+            };
+            let matched = match (g.base(p1), g.base(p2)) {
+                (Some(a), Some(b)) if a != b'N' && a == b => true,
+                _ => false,
+            };
+            s += if matched { 1 } else { -2 };
+            if s > best {
+                best = s;
+            }
+        }
+    }
+    best.clamp(0, u8::MAX as i32) as u8
+}
+
+/// Count consecutive exact matching bases on the worse side of an intron (capped at `RIGHT_CAP = 10`),
+/// stopping at any indel (`left_clean` / `right_clean`) or mismatch (adapted from WEFT `Reads::right`).
+pub fn flank_right_matches(
+    flank: &IntronFlank,
+    donor: i64,
+    acceptor: i64,
+    g: &LocusSequence,
+) -> Option<u8> {
+    if flank.piece.is_empty() {
+        return None;
+    }
+    let split = flank.split as usize;
+    let lc = (flank.left_clean as usize).min(split).min(RIGHT_CAP as usize);
+    let rc = (flank.right_clean as usize)
+        .min(flank.piece.len().saturating_sub(split))
+        .min(RIGHT_CAP as usize);
+    let mut l_hit = 0usize;
+    while l_hit < lc {
+        let rb = flank.piece[split - 1 - l_hit];
+        match g.base(donor - 1 - l_hit as i64) {
+            Some(gb) if gb != b'N' && rb == gb => l_hit += 1,
+            _ => break,
+        }
+    }
+    let mut r_hit = 0usize;
+    while r_hit < rc {
+        let rb = flank.piece[split + r_hit];
+        match g.base(acceptor + r_hit as i64) {
+            Some(gb) if gb != b'N' && rb == gb => r_hit += 1,
+            _ => break,
+        }
+    }
+    Some(l_hit.min(r_hit) as u8)
+}
+
+#[derive(Clone, Debug)]
+pub struct CalParams {
+    /// Maximum bp displacement at both boundaries for reassigning a non-canonical slip to a
+    /// canonical/annotated target (default 16 bp).
+    pub noncanon_slip_tol: i64,
+    /// Minimum target/source support ratio for non-canonical slip reassignment within `noncanon_slip_tol`.
+    pub noncanon_slip_ratio: f64,
+    /// Maximum bp displacement at both boundaries for reassigning a canonical slip to a stronger
+    /// canonical/annotated target (default 10 bp).
+    pub canon_slip_tol: i64,
+    /// Minimum target/source support ratio for reassigning a canonical source with damaged flanks.
+    pub canon_damaged_ratio: f64,
+    /// Minimum target/source support ratio for reassigning a low-count canonical source even with
+    /// moderate flanks (protects strong clean NAGNAG sites).
+    pub canon_clean_ratio: f64,
+    /// Minimum mean flanking exact-match bases to treat a junction's alignment flanks as clean.
+    pub clean_mean_right: f64,
+    /// Minimum reads required to retain an unannotated non-canonical junction.
+    pub noncanon_min_reads: u32,
+    /// Minimum fraction of locus spliced reads required to retain an unannotated non-canonical junction.
+    pub noncanon_min_frac: f64,
+    /// Maximum `alike` direct-repeat score allowed for an unannotated non-canonical junction.
+    pub noncanon_max_alike: u8,
+}
+
+impl Default for CalParams {
+    fn default() -> Self {
+        Self {
+            noncanon_slip_tol: 16,
+            noncanon_slip_ratio: 3.0,
+            canon_slip_tol: 10,
+            canon_damaged_ratio: 5.0,
+            canon_clean_ratio: 20.0,
+            clean_mean_right: 4.0,
+            noncanon_min_reads: 5,
+            noncanon_min_frac: 0.05,
+            noncanon_max_alike: 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct JunctionEvidence {
+    pub count: u32,
+    pub n_mapq_gt0: u32,
+    pub right_sum: u64,
+    pub n_right_told: u32,
+    pub n_clean_ge4: u32,
+    pub n_moved: u32,
+    pub motif: u8,
+    pub alike: u8,
+    pub annotated: bool,
+}
+
+impl JunctionEvidence {
+    pub fn is_canonical(&self) -> bool {
+        self.motif <= 2
+    }
+    pub fn is_noncanonical(&self) -> bool {
+        self.motif == 3
+    }
+    pub fn mean_right(&self) -> f64 {
+        if self.n_right_told == 0 {
+            RIGHT_CAP as f64
+        } else {
+            self.right_sum as f64 / self.n_right_told as f64
+        }
+    }
+    pub fn frac_clean(&self) -> f64 {
+        if self.n_right_told == 0 {
+            1.0
+        } else {
+            self.n_clean_ge4 as f64 / self.n_right_told as f64
+        }
+    }
+}
+
+pub struct CalOutcome {
+    /// Reassigned reads (Some when at least one slip junction moved onto a stronger valid target).
+    pub reads: Vec<Option<AlignedRead>>,
+    /// Unannotated junctions rejected as non-canonical / microhomology / sibling-slip artifacts.
+    pub rejected: FxHashSet<(i64, i64)>,
+    /// Clean canonical junctions that should bypass `min_junction_frac` starvation in deep loci.
+    pub clean_canonical: FxHashSet<(i64, i64)>,
+    /// Count of slip junctions reassigned and artifacts rejected.
+    pub n_reassigned_juncs: usize,
+    pub n_rejected_juncs: usize,
+}
+
+fn valid_blocks(blocks: &[(i64, i64)]) -> bool {
+    !blocks.is_empty()
+        && blocks.iter().all(|&(s, e)| s >= 0 && e > s)
+        && blocks.windows(2).all(|w| w[0].1 < w[1].0)
+}
+
+/// Perform sequence-aware, motif- and flanking-match-gated splice-junction calibration on a locus.
+pub fn calibrate_locus_junctions(
+    reads: &[&AlignedRead],
+    mended_rights: Option<&[Vec<Option<(u8, bool)>>]>,
+    ann_junctions: &FxHashSet<(i64, i64)>,
+    genome: &LocusSequence,
+    forward: bool,
+    cal: &CalParams,
+) -> CalOutcome {
+    let mut stats: BTreeMap<(i64, i64), JunctionEvidence> = BTreeMap::new();
+    let mut n_spliced_reads = 0usize;
+
+    for (ri, r) in reads.iter().enumerate() {
+        if r.blocks.len() < 2 {
+            continue;
+        }
+        n_spliced_reads += 1;
+        let has_flanks = r.intron_flanks.len() + 1 == r.blocks.len();
+        let mr_row = mended_rights.and_then(|rows| rows.get(ri));
+        for k in 0..r.blocks.len() - 1 {
+            let j = (r.blocks[k].1, r.blocks[k + 1].0);
+            let e = stats.entry(j).or_insert_with(|| JunctionEvidence {
+                motif: classify_splice_motif(genome, j.0, j.1, forward),
+                alike: alike_score(genome, j.0, j.1),
+                annotated: ann_junctions.contains(&j),
+                ..JunctionEvidence::default()
+            });
+            e.count += 1;
+            if r.mapq > 0 {
+                e.n_mapq_gt0 += 1;
+            }
+            let override_r = mr_row.and_then(|row| row.get(k).copied().flatten());
+            let r_val = match override_r {
+                Some((rv, moved)) => {
+                    if moved { e.n_moved += 1; }
+                    Some(rv)
+                }
+                None if has_flanks => flank_right_matches(&r.intron_flanks[k], j.0, j.1, genome),
+                None => None,
+            };
+            if let Some(rv) = r_val {
+                e.right_sum += rv as u64;
+                e.n_right_told += 1;
+                if rv >= 4 {
+                    e.n_clean_ge4 += 1;
+                }
+            }
+        }
+    }
+
+    let ordered: Vec<((i64, i64), JunctionEvidence)> = stats.into_iter().collect();
+    let mut reassign: FxHashMap<(i64, i64), (i64, i64)> = FxHashMap::default();
+    let mut rejected: FxHashSet<(i64, i64)> = FxHashSet::default();
+    let mut clean_canonical: FxHashSet<(i64, i64)> = FxHashSet::default();
+
+    for (idx, &(src, ref ev)) in ordered.iter().enumerate() {
+        if ev.annotated {
+            continue;
+        }
+        // Find nearest stronger canonical/annotated sibling within SIBLING_NEAR (128 bp),
+        // prioritizing shared-site siblings and count / distance (WEFT Slips::relate).
+        let begin = ordered.partition_point(|&(j, _)| j.0 < src.0.saturating_sub(SIBLING_NEAR));
+        let mut best_close: Option<((bool, u32, Reverse<u64>), (i64, i64), u64, u64, u32)> = None;
+        let mut best_parent_128: Option<(f64, (i64, i64), u32, u64, u64)> = None;
+        for (jidx, &(tgt, ref tev)) in ordered[begin..].iter().enumerate() {
+            let abs_idx = begin + jidx;
+            if tgt.0 > src.0.saturating_add(SIBLING_NEAR) {
+                break;
+            }
+            if abs_idx == idx || tev.count <= ev.count {
+                continue;
+            }
+            let dd = tgt.0.abs_diff(src.0);
+            let da = tgt.1.abs_diff(src.1);
+            if da > SIBLING_NEAR as u64 {
+                continue;
+            }
+            if !tev.annotated && !tev.is_canonical() {
+                continue;
+            }
+            let shared = dd == 0 || da == 0;
+            let max_d = dd.max(da).max(1);
+            let w = (tev.count as f64 / max_d as f64) * if shared { 2.0 } else { 1.0 };
+            if best_parent_128.as_ref().map_or(true, |b| w > b.0) {
+                best_parent_128 = Some((w, tgt, tev.count, dd, da));
+            }
+            let tol = if ev.is_noncanonical() { cal.noncanon_slip_tol } else { cal.canon_slip_tol } as u64;
+            if dd <= tol && da <= tol {
+                let key = (tev.annotated, tev.count, Reverse(dd + da));
+                if best_close.as_ref().map_or(true, |b| key > b.0) {
+                    best_close = Some((key, tgt, dd, da, tev.count));
+                }
+            }
+        }
+
+        let mean_r = ev.mean_right();
+        let frac_c = ev.frac_clean();
+        let damaged_flanks = ev.n_right_told > 0 && (mean_r < cal.clean_mean_right || frac_c < 0.40);
+
+        // 1. Slip reassignment onto a close stronger canonical/annotated sibling.
+        if let Some((_, tgt, _dd, _da, tcnt)) = best_close {
+            let ratio = tcnt as f64 / ev.count.max(1) as f64;
+            let do_reassign = if ev.is_noncanonical() {
+                ratio >= cal.noncanon_slip_ratio
+            } else if damaged_flanks {
+                ratio >= cal.canon_damaged_ratio
+            } else {
+                // Canonical (or unknown-motif) source with clean flanks: protect genuine NAGNAG / alt SS!
+                // Reassign ONLY if heavily outnumbered (>=20x) AND low absolute support (<5 reads)
+                // or modest flank quality (<7.0).
+                ratio >= cal.canon_clean_ratio && (ev.count < 5 || mean_r < 7.0)
+            };
+            if do_reassign {
+                reassign.insert(src, tgt);
+                continue;
+            }
+        }
+
+        // 2. Non-canonical artifact gate (WEFT Likeness::Both + microhomology + sibling check).
+        // Unknown-motif junctions (`motif == 4`, e.g. N bases or out-of-window) are never treated
+        // as non-canonical artifacts.
+        if ev.is_noncanonical() {
+            let frac = ev.count as f64 / n_spliced_reads.max(1) as f64;
+            let dominated_128 = best_parent_128.is_some_and(|(_, _, tcnt, _, _)| {
+                (tcnt as f64) >= 5.0 * (ev.count as f64)
+            });
+            let keep_noncanon = ev.count >= cal.noncanon_min_reads
+                && frac >= cal.noncanon_min_frac
+                && ev.alike <= cal.noncanon_max_alike
+                && (ev.n_right_told == 0 || mean_r >= 5.0)
+                && !dominated_128;
+            if !keep_noncanon {
+                // If it has a strong canonical parent within 128 bp and damaged flanks, reassign
+                // if close enough (<=32 bp), otherwise drop as an artifact.
+                if let Some((_, tgt, tcnt, dd, da)) = best_parent_128 {
+                    if dd <= 32 && da <= 32 && (tcnt as f64) >= 5.0 * (ev.count as f64) {
+                        reassign.insert(src, tgt);
+                        continue;
+                    }
+                }
+                rejected.insert(src);
+                continue;
+            }
+        } else {
+            // 3. Canonical junction checks:
+            // (a) Repeat-mediated deletion artifact: high direct-repeat microhomology + damaged flanks + low count.
+            if ev.alike >= 10 && ev.count < 5 && ev.n_right_told > 0 && mean_r < 5.0 {
+                rejected.insert(src);
+                continue;
+            }
+            // (b) Farther slip (11..128 bp) with severely damaged flanks and >=20x stronger sibling.
+            if let Some((_, _tgt, tcnt, dd, da)) = best_parent_128 {
+                if dd.max(da) > cal.canon_slip_tol as u64
+                    && (tcnt as f64) >= 20.0 * (ev.count as f64)
+                    && damaged_flanks
+                    && ev.count < 5
+                {
+                    rejected.insert(src);
+                    continue;
+                }
+            }
+            // (c) Clean, well-flanked canonical junction (not a repeat artifact or close slip):
+            //     eligible to bypass `min_junction_frac` starvation in deep loci.
+            if ev.is_canonical() {
+                let near_strong_10 = best_close.is_some_and(|(_, _, _, _, tcnt)| {
+                    (tcnt as f64) >= 10.0 * (ev.count as f64)
+                });
+                if ev.alike <= 5
+                    && ev.n_clean_ge4 >= 2
+                    && mean_r >= 5.0
+                    && !near_strong_10
+                {
+                    clean_canonical.insert(src);
+                }
+            }
+        }
+    }
+
+    // Apply single-hop slip reassignments to reads (reverting whole read if geometry breaks).
+    let mut out_reads = vec![None; reads.len()];
+    let mut n_reassigned_juncs = 0usize;
+    if !reassign.is_empty() {
+        for (ri, r) in reads.iter().enumerate() {
+            if r.blocks.len() < 2 {
+                continue;
+            }
+            let mut blocks = r.blocks.clone();
+            let mut changed = 0usize;
+            for k in 0..blocks.len() - 1 {
+                if let Some(&(td, ta)) = reassign.get(&(blocks[k].1, blocks[k + 1].0)) {
+                    blocks[k].1 = td;
+                    blocks[k + 1].0 = ta;
+                    changed += 1;
+                }
+            }
+            if changed > 0
+                && valid_blocks(&blocks)
+                && blocks[0].0 == r.blocks[0].0
+                && blocks.last().unwrap().1 == r.blocks.last().unwrap().1
+            {
+                let mut copy = (**r).clone();
+                copy.blocks = blocks;
+                out_reads[ri] = Some(copy);
+                n_reassigned_juncs += changed;
+            }
+        }
+    }
+
+    let n_rejected_juncs = rejected.len();
+    CalOutcome {
+        reads: out_reads,
+        rejected,
+        clean_canonical,
+        n_reassigned_juncs,
+        n_rejected_juncs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_genome_with_intron(donor: usize, acceptor: usize, d_motif: &[u8; 2], a_motif: &[u8; 2], repeat_len: usize) -> LocusSequence {
+        let mut x: u64 = 0x123456789abcdef1;
+        let mut seq = Vec::with_capacity(acceptor + 100);
+        for _ in 0..(acceptor + 100) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            seq.push(b"ACGT"[(x & 3) as usize]);
+        }
+        seq[donor] = d_motif[0];
+        seq[donor + 1] = d_motif[1];
+        seq[acceptor - 2] = a_motif[0];
+        seq[acceptor - 1] = a_motif[1];
+        for i in 0..repeat_len {
+            seq[acceptor + i] = seq[donor + i];
+        }
+        LocusSequence { start: 0, seq }
+    }
+
+    #[test]
+    fn alike_score_detects_direct_repeat_microhomology() {
+        let g_clean = mk_genome_with_intron(100, 300, b"GT", b"AG", 0);
+        let g_rep = mk_genome_with_intron(100, 300, b"GT", b"AG", 12);
+        assert!(alike_score(&g_clean, 100, 300) <= 3);
+        assert!(alike_score(&g_rep, 100, 300) >= 12);
+    }
+
+    #[test]
+    fn calibration_protects_clean_nagnag_while_collapsing_noncanon_and_damaged_slips() {
+        let mut g = mk_genome_with_intron(100, 300, b"GT", b"AG", 0);
+        // Make a genuine canonical NAGNAG acceptor 3 bp upstream at 297 (AG at 295..297).
+        g.seq[295] = b'A';
+        g.seq[296] = b'G';
+        // Make a non-canonical slip at 302 (not AG).
+        g.seq[300] = b'C';
+        g.seq[301] = b'C';
+
+        let mk_clean_read = |d: i64, a: i64, mismatch_flank: bool| -> AlignedRead {
+            let mut piece = g.seq[(d - 10) as usize..d as usize].to_vec();
+            piece.extend_from_slice(&g.seq[a as usize..(a + 10) as usize]);
+            if mismatch_flank {
+                // Corrupt 3 bases adjacent to the acceptor so right_matches == 0.
+                piece[10] = if piece[10] == b'A' { b'C' } else { b'A' };
+                piece[11] = if piece[11] == b'A' { b'C' } else { b'A' };
+            }
+            AlignedRead {
+                chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+                blocks: vec![(0, d), (a, 380)], mapq: 60,
+                clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+                clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+                intron_flanks: vec![IntronFlank {
+                    left_ref: d - 10, right_ref: a + 10, piece, split: 10, left_clean: 10, right_clean: 10,
+                }],
+            }
+        };
+
+        let mut reads = Vec::new();
+        for _ in 0..100 { reads.push(mk_clean_read(100, 300, false)); } // main annotated
+        for _ in 0..6 { reads.push(mk_clean_read(100, 297, false)); }   // genuine clean canonical NAGNAG (6% -> protected!)
+        for _ in 0..3 { reads.push(mk_clean_read(100, 302, true)); }    // non-canonical damaged slip (reassigned to 100..300!)
+        let refs: Vec<&AlignedRead> = reads.iter().collect();
+        let mut ann = FxHashSet::default();
+        ann.insert((100, 300));
+        let out = calibrate_locus_junctions(&refs, None, &ann, &g, true, &CalParams::default());
+
+        // The 6 genuine clean NAGNAG reads must remain untouched.
+        for ri in 100..106 {
+            assert!(out.reads[ri].is_none(), "clean canonical NAGNAG must not be collapsed");
+        }
+        assert!(!out.rejected.contains(&(100, 297)));
+        // The 3 non-canonical slip reads must be reassigned to (100, 300).
+        for ri in 106..109 {
+            assert_eq!(out.reads[ri].as_ref().unwrap().blocks, vec![(0, 100), (300, 380)]);
+        }
+    }
+
+    #[test]
+    fn unknown_motif_out_of_window_is_never_rejected_as_noncanonical() {
+        let g = mk_genome_with_intron(100, 300, b"GT", b"AG", 0);
+        // Junction (350, 900) extends past `g.seq.len()` (~400), so `classify_splice_motif` returns 4 (Unknown).
+        let read = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(50, 350), (900, 1000)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![],
+        };
+        let reads = vec![&read; 3];
+        let ann = FxHashSet::default();
+        let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &CalParams::default());
+        assert!(!out.rejected.contains(&(350, 900)), "motif==4 (Unknown) must not be treated as non-canonical");
+    }
+}
