@@ -275,6 +275,16 @@ pub struct EndSeqMeta {
     pub downstream_a_frac: f32,
     /// Longest contiguous genomic A (or T on '-') homopolymer run in that 20 bp downstream window.
     pub max_a_run: u8,
+    /// Zero-parameter upstream [-40, -10] bp canonical poly(A) signal hexamer log-odds
+    /// (`AATAAA`: +2.2, `ATTAAA`: +1.6, 11 canonical variants: +0.8, else 0.0).
+    /// Adapted from Confluence `FastaPriors` (MIT License) / Beaudoing et al. (2000) / Tian et al. (2005).
+    #[serde(default)]
+    pub pas_logodds: f32,
+    /// True when downstream [0, +25] bp contains >= 6 A in an 8 bp window or >= 12 A in an 18 bp
+    /// window (T on '-' strand) AND no canonical upstream PAS hexamer is present (internal priming).
+    /// Adapted from Confluence `FastaPriors::internal_priming_atract_penalty` (MIT License).
+    #[serde(default)]
+    pub internal_priming_atract: bool,
 }
 
 /// Classify a genomic intron `(d, a)` (0-based half-open, `d < a`) on `forward` strand.
@@ -328,6 +338,103 @@ pub fn measure_downstream_a(g: &LocusSequence, pos3: i64, forward: bool) -> Opti
         }
     }
     if n_valid >= 5 { Some((n_a as f32 / n_valid as f32, max_run)) } else { None }
+}
+
+const POLYA_PAS_VARIANTS: [&[u8; 6]; 11] = [
+    b"AGTAAA", b"TATAAA", b"CATAAA", b"GATAAA", b"AATATA", b"AATACA", b"AATAGA", b"ACTAAA",
+    b"AAGAAA", b"AATGAA", b"TTTAAA",
+];
+
+#[inline]
+fn rc_base(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'T' => b'A',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'N',
+    }
+}
+
+/// Measure zero-parameter FASTA 3'-end poly(A) signal (PAS) hexamer log-odds in `[-40, -10]` bp
+/// upstream of `pos3` on the transcript strand, and upstream-PAS-gated internal-priming A-tract
+/// flag in `[0, +25]` bp downstream (`>= 6 A` in 8 bp or `>= 12 A` in 18 bp, only when no canonical
+/// upstream PAS hexamer is present).
+///
+/// # Attribution
+/// Hexamer weights (`AATAAA`: `+2.2`, `ATTAAA`: `+1.6`, 11 canonical variants: `+0.8`) and the
+/// upstream-PAS-gated `[0, +25]` bp A-tract rule are adapted from **Confluence**
+/// (`src/boundary/priors.rs::FastaPriors`, Carlos Guzman, <https://github.com/allthingsgenome/confluence>,
+/// MIT License), grounded in Beaudoing et al. (2000, *Genome Res.* 10:1001–1010) and Tian et al.
+/// (2005, *Nucleic Acids Res.* 33:201–212).
+pub fn measure_pas_and_atract(g: &LocusSequence, pos3: i64, forward: bool) -> (f32, bool) {
+    let mut up = [0u8; 30];
+    let mut up_len = 0usize;
+    let mut up_ok = true;
+    for k in 0..30i64 {
+        let b = if forward {
+            g.base(pos3 - 40 + k)
+        } else {
+            g.base(pos3 + 39 - k).map(rc_base)
+        };
+        match b {
+            Some(base) => {
+                up[up_len] = base;
+                up_len += 1;
+            }
+            None => {
+                up_ok = false;
+                break;
+            }
+        }
+    }
+    let mut pas_logodds = 0.0f32;
+    if up_ok && up_len >= 6 {
+        for w in up[..up_len].windows(6) {
+            if w == b"AATAAA" {
+                pas_logodds = 2.2;
+                break;
+            } else if w == b"ATTAAA" {
+                pas_logodds = pas_logodds.max(1.6);
+            } else if POLYA_PAS_VARIANTS.iter().any(|&v| v == w) {
+                pas_logodds = pas_logodds.max(0.8);
+            }
+        }
+    }
+    if pas_logodds > 0.0 {
+        return (pas_logodds, false);
+    }
+
+    let target = if forward { b'A' } else { b'T' };
+    let mut down = [0u8; 25];
+    let mut n_down = 0usize;
+    for k in 0..25i64 {
+        let coord = if forward { pos3 + k } else { pos3 - 1 - k };
+        if let Some(b) = g.base(coord) {
+            down[n_down] = u8::from(b == target);
+            n_down += 1;
+        } else {
+            break;
+        }
+    }
+    let mut is_atract = false;
+    if n_down >= 8 {
+        for w in down[..n_down].windows(8) {
+            if w.iter().copied().sum::<u8>() >= 6 {
+                is_atract = true;
+                break;
+            }
+        }
+    }
+    if !is_atract && n_down >= 18 {
+        for w in down[..n_down].windows(18) {
+            if w.iter().copied().sum::<u8>() >= 12 {
+                is_atract = true;
+                break;
+            }
+        }
+    }
+    (0.0, is_atract)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1399,7 +1506,8 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
                 let s = &graph.g[graph.node(sid)];
                 let pos3 = if forward { s.end } else { s.start };
                 if let Some((downstream_a_frac, max_a_run)) = measure_downstream_a(g, pos3, forward) {
-                    emeta.push(EndSeqMeta { seg: sid, downstream_a_frac, max_a_run });
+                    let (pas_logodds, internal_priming_atract) = measure_pas_and_atract(g, pos3, forward);
+                    emeta.push(EndSeqMeta { seg: sid, downstream_a_frac, max_a_run, pas_logodds, internal_priming_atract });
                 }
             }
         }
@@ -1932,5 +2040,32 @@ mod tests {
         let pairs = on.phased_junction_pairs.as_ref().unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0], (0, 1, 1, 2, 4, true));
+    }
+
+    #[test]
+    fn pas_hexamer_and_upstream_gated_atract_work_on_both_strands() {
+        let mut seq = vec![b'C'; 200];
+        for i in 100..107 { seq[i] = b'A'; }
+        let g = LocusSequence { start: 0, seq: seq.clone() };
+        let (pas, atract) = measure_pas_and_atract(&g, 100, true);
+        assert_eq!(pas, 0.0);
+        assert!(atract);
+
+        let mut seq_pas = seq.clone();
+        seq_pas[75..81].copy_from_slice(b"AATAAA");
+        let g_pas = LocusSequence { start: 0, seq: seq_pas };
+        let (pas, atract) = measure_pas_and_atract(&g_pas, 100, true);
+        assert!((pas - 2.2).abs() < 1e-6);
+        assert!(!atract);
+
+        let mut seq_minus = vec![b'G'; 200];
+        for i in 90..97 { seq_minus[i] = b'T'; }
+        let g_m0 = LocusSequence { start: 0, seq: seq_minus.clone() };
+        assert_eq!(measure_pas_and_atract(&g_m0, 100, false), (0.0, true));
+        seq_minus[120..126].copy_from_slice(b"TTTAAT");
+        let g_m1 = LocusSequence { start: 0, seq: seq_minus };
+        let (pas_m, atract_m) = measure_pas_and_atract(&g_m1, 100, false);
+        assert!((pas_m - 1.6).abs() < 1e-6);
+        assert!(!atract_m);
     }
 }

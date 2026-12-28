@@ -142,7 +142,10 @@ Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the polic
 
 ## Acknowledgments & Attribution
 
-The upstream sequence-aware splice-graph hygiene stages introduced on the `v0.3` branch—read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration (`isobath-locus::splice_cal`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`), and MAPQ-based filtering of unannotated novel loci—are adapted from **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39).
+The upstream sequence-aware splice-graph hygiene and 3'-end sequence-prior stages introduced on the `v0.3` branch draw on two open-source assemblers:
+
+- **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License): read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`, `mend.hpp`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration and gene-level `foreign` motif relaxation (`isobath-locus::splice_cal`, `likeness.hpp`, `slips.hpp`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`, `tails.hpp`), and MAPQ-based filtering of unannotated novel loci (`doubt`). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39).
+- **[Confluence](https://github.com/allthingsgenome/confluence)** (Carlos Guzman; MIT License): the non-canonical 50 bp local flanking fractional-depth guard (`>= 1.5%`) and antisense `CT-AC` strand-flip suppression (`filters.rs`), and the zero-parameter upstream-PAS-gated downstream A-tract internal-priming prior (`FastaPriors`, grounded in Beaudoing et al. 2000, *Genome Res.* 10:1001–1010 and Tian et al. 2005, *Nucleic Acids Res.* 33:201–212).
 
 ## Related repositories
 

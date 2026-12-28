@@ -41,6 +41,7 @@ Recommended single-command entry point: pre-flight validation, locus constructio
 | `--rescue-tails [<BOOL>]` | `true` (modern presets) | Poly(A)/poly(T)-neutral banded-DP soft-clipped terminal-exon rescue across supported introns. |
 | `--novel-terminal-end-fallback [<BOOL>]` | `true` (modern presets) | Admit fallback boundary ends for guided novel spliced terminal exons with at least 2 unclipped reads. |
 | `--novel-locus-min-mapq-frac <FLOAT>` | `0.5` (modern presets) | Minimum fraction of `MAPQ > 0` reads required for guided unannotated novel loci (suppresses paralog multi-mapper echoes). |
+| `--pas-priors [<BOOL>]` | `true` (modern presets) | Upstream-PAS-gated downstream A-tract internal-priming penalty (`-4.0` nats) on unannotated 3'-end candidates. |
 | `--end-overhang-tol <BP>` | `50` (PacBio) / `20` (ONT) | Directional endpoint-overhang clipping tolerance (bp). |
 | `--junction-correction-tol <BP>` | `10` | Whole-intron correction tolerance (bp; `0` disables). |
 | `--junction-correction-ratio <FLOAT>` | `5.0` | Target/source support ratio for junction correction. |

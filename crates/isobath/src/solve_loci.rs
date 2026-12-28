@@ -308,6 +308,11 @@ pub struct Args {
     /// window is A-rich (a_frac >= 0.70 or max_a_run >= 8; internal priming). 0 = off.
     #[arg(long, default_value_t = 0.0)]
     pub internal_priming_penalty: f64,
+    /// v0.3: upstream-PAS-gated downstream A-tract internal-priming penalty (-4.0 nats) applied to
+    /// unannotated 3'-end candidates lacking a canonical upstream [-40, -10] bp PAS hexamer
+    /// (adapted from Confluence `FastaPriors`, MIT License; Beaudoing et al. 2000; Tian et al. 2005).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub pas_priors: bool,
     /// R4 WS2: constrain candidate enumeration and column-generation pricing to pairwise-phased
     /// consecutive junction pairs (observed in >= --min-phase-pair-reads reads or annotated).
     /// Eliminates chimeric junction recombinations and accelerates ONT loci. Default false = R3 bit-identical.
@@ -1161,6 +1166,7 @@ struct LayerParams<'a> {
     bayes_novel_read_anchored: bool,
     bayes_adaptive_target: bool,
     bayes_phat: Option<&'a BayesPhat>,
+    pas_priors: bool,
 }
 
 struct MassRow {
@@ -2448,7 +2454,7 @@ pub(crate) fn bayes_select_target(terms: &[OntTerm], outward_hi: bool, plateau: 
     }
 }
 
-fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64, adaptive: bool) -> Option<i64> {
+fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64, adaptive: bool, b3_seq_logodds: Option<&dyn Fn(i64) -> f64>) -> Option<i64> {
     if terms.is_empty() { return None; }
     let plateau: f64 = terms.iter().map(|t| t.w).sum();
     if terms.iter().any(|t| (t.pos - ann).abs() <= tol) { return None; } // B1 corroborated
@@ -2457,15 +2463,18 @@ fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win
     if ann_inside_span {
         bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive) // B2 refuted
     } else {
-        // B3 unreached: posterior odds that the annotation is wrong.
+        // B3 unreached: posterior odds that the annotation is wrong (optionally updated with
+        // zero-parameter FASTA PAS hexamer / upstream-PAS-gated A-tract log-odds on the 3' side).
+        let target = bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive)?;
         let n = plateau; // assigned reads reaching the terminal exon on this side
-        let odds = (pi / (1.0 - pi)) / (1.0 - phat).powf(n);
-        if odds > 1.0 { bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive) } else { None }
+        let delta_seq = b3_seq_logodds.map_or(0.0, |f| f(target));
+        let log_odds = (pi / (1.0 - pi)).ln() - n * (1.0 - phat).max(1e-12).ln() + delta_seq;
+        if log_odds > 0.0 { Some(target) } else { None }
     }
 }
 
 fn bayes_decide(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64) -> Option<i64> {
-    bayes_decide_ext(terms, ann, outward_hi, tol, win, pi, phat, false)
+    bayes_decide_ext(terms, ann, outward_hi, tol, win, pi, phat, false, None)
 }
 /// R3 phase-7 Bayesian end re-decision (B1–B3): re-place every reported KNOWN (annotated) multi-exon
 /// chain's ends, per side independently, from the raw assigned termini (theta-split), using the run's
@@ -2538,11 +2547,11 @@ fn bayes_end_redecision(l: &BuiltLocus, graph: &SpliceGraph, lp: &LayerParams, c
             let phat5 = phat_model.phat(0, length);
             let phat3 = phat_model.phat(1, length);
             let (p5, p3) = if forward {
-                (bayes_decide_ext(lt, al, false, tol, win, pi, phat5, lp.bayes_adaptive_target),
-                 bayes_decide_ext(rt, ar, true, tol, win, pi, phat3, lp.bayes_adaptive_target))
+                (bayes_decide_ext(lt, al, false, tol, win, pi, phat5, lp.bayes_adaptive_target, None),
+                 bayes_decide_ext(rt, ar, true, tol, win, pi, phat3, lp.bayes_adaptive_target, None))
             } else {
-                (bayes_decide_ext(rt, ar, true, tol, win, pi, phat5, lp.bayes_adaptive_target),
-                 bayes_decide_ext(lt, al, false, tol, win, pi, phat3, lp.bayes_adaptive_target))
+                (bayes_decide_ext(rt, ar, true, tol, win, pi, phat5, lp.bayes_adaptive_target, None),
+                 bayes_decide_ext(lt, al, false, tol, win, pi, phat3, lp.bayes_adaptive_target, None))
             };
             let new_left = if forward { p5 } else { p3 };
             let new_right = if forward { p3 } else { p5 };
@@ -3244,7 +3253,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
         Some(ph)
     } else { None };
-    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", kappa_end: a.kappa_end, alpha_end: a.alpha_end, a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_atom_frac: a.end_atom_frac, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref() };
+    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", kappa_end: a.kappa_end, alpha_end: a.alpha_end, a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_atom_frac: a.end_atom_frac, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref(), pas_priors: a.pas_priors };
 
     let lambdas = crate::validation::list("lambda",&a.lambda,false)?;
     // (label, annotated factor, annotated bonus)
@@ -3623,6 +3632,29 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 cand_features.iter().enumerate().map(|(p, f)|
                     if novelty[p].annotated_transcript { 0.0 } else { model.log_odds(f) }).collect()
             } else { vec![0.0; paths.len()] };
+            if a.pas_priors {
+                if let Some(emeta) = l.end_seq_meta.as_deref() {
+                    let emeta_map: FxHashMap<SegId, &isobath_locus::EndSeqMeta> =
+                        emeta.iter().map(|m| (m.seg, m)).collect();
+                    for (p, path) in paths.iter().enumerate() {
+                        if novelty[p].annotated_transcript {
+                            continue;
+                        }
+                        let end3_annot = graph
+                            .sinks
+                            .get(&graph.node(path.last()))
+                            .map(|e| e.annotated)
+                            .unwrap_or(false);
+                        if !end3_annot {
+                            if let Some(em) = emeta_map.get(&path.last()) {
+                                if em.internal_priming_atract {
+                                    ell[p] -= 4.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0 {
                 for (p, f) in cand_features.iter().enumerate() {
                     if novelty[p].annotated_transcript { continue; }
@@ -3670,7 +3702,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                                 pen[p] = model.cost(pen[p], ell[p], depth);
                             }
                         }
-                    } else if a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0 {
+                    } else if a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0 || a.pas_priors {
                         for p in 0..paths.len() {
                             if !novelty[p].annotated_transcript {
                                 pen[p] = (pen[p] - ell[p]).max(1.0);
@@ -4594,7 +4626,7 @@ mod ont_end_tests {
             ont_anchored: true, k_ont: 3, eps_ont: 0.05, k_pa: 3,
             ont_novel_ends_anchored: true,
             catalog_tier: false, catalog_evidence: false, catalog_min_count: 2.0, catalog_min_theta: 0.0,
-            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None,
+            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None, pas_priors: false,
         }
     }
 
@@ -4852,12 +4884,21 @@ mod ont_end_tests {
     fn bayes_adaptive_target_protects_low_phat_and_moves_clean_high_phat() {
         let two_reads = [t(300, 1.0, false), t(300, 1.0, false)];
         // Under b2 (adaptive=false), 2 reads < k=3 -> never moves even at high phat.
-        assert_eq!(bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.85, false), None);
+        assert_eq!(bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.85, false, None), None);
         // Under adaptive=true at low phat=0.35 (truncated ONT), k_eff stays 3 -> still keeps annotation!
-        assert_eq!(bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.35, true), None);
+        assert_eq!(bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.35, true, None), None);
         // Under adaptive=true at high phat=0.85 (PacBio), odds = (1/3)/(0.15)^2 = 14.8 > 1 -> moves to ~300!
-        let got = bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.85, true).expect("high phat moves");
+        let got = bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.85, true, None).expect("high phat moves");
         assert!((got - 300).abs() <= 2);
+        // With an unguarded internal-priming A-tract (-4.0 logits) at 300, B3 log-odds becomes
+        // ln(14.8) - 4.0 = -1.30 < 0 -> refuses to move annotated 3' end inward onto internal priming!
+        let atract = |_: i64| -4.0;
+        assert_eq!(bayes_decide_ext(&two_reads, 500, true, 50, 50, 0.25, 0.85, true, Some(&atract)), None);
+        // Conversely, with a canonical AATAAA PAS (+2.2 logits), borderline B3 evidence moves cleanly.
+        let three_reads = [t(300, 1.0, false), t(300, 1.0, false), t(300, 1.0, false)];
+        assert_eq!(bayes_decide_ext(&three_reads, 500, true, 50, 50, 0.25, 0.25, false, None), None);
+        let pas = |_: i64| 2.2;
+        assert!(bayes_decide_ext(&three_reads, 500, true, 50, 50, 0.25, 0.25, false, Some(&pas)).is_some());
     }
 
     #[test]
@@ -4966,7 +5007,7 @@ mod ont_end_tests {
             end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
         };
         let out = identify_locus(
             &locus, &g, &[full_path.clone()], &[0], 64.0, "g0", &em, &seg_lens, 5394.0,
@@ -5112,7 +5153,7 @@ mod ont_end_tests {
             end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), ghost.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
@@ -5185,7 +5226,7 @@ mod ont_end_tests {
             end_atom_frac: 0.02, end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pas_priors: false,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), novel_with_unique.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,

@@ -281,6 +281,8 @@ pub fn merge_cohort_locus(n_samples: usize, members: &[(usize, &BuiltLocus)]) ->
                         seg: nu,
                         downstream_a_frac: m.downstream_a_frac,
                         max_a_run: m.max_a_run,
+                        pas_logodds: m.pas_logodds,
+                        internal_priming_atract: m.internal_priming_atract,
                     });
                 }
             }

@@ -151,7 +151,12 @@ impl Transaction {
         ensure!(!target.is_dir(),"file output is an existing directory: {}",target.display());
         ensure!(self.mappings.iter().all(|(_,p)|p!=&target),"output paths must be distinct: {}",target.display());
         ensure!(self.force || !target.exists(),"output already exists: {}; use --force to replace it",target.display());
-        let staged=self.stage.join(format!("file{}",self.mappings.len()));
+        let staged = match target.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                self.stage.join(format!("file{}.{ext}", self.mappings.len()))
+            }
+            _ => self.stage.join(format!("file{}", self.mappings.len())),
+        };
         self.mappings.push((staged.clone(),target.clone()));
         self.journal.lock.outputs.push((staged.clone(),target));
         crate::recovery::write_atomic(&self.lock,&self.journal.lock)?;self.journal.save()?;Ok(staged)
@@ -441,6 +446,23 @@ mod tests {
         assert_eq!(fs::read(&output).unwrap(),b"old");
         assert_eq!(fs::read(append(&output,".manifest.json")).unwrap(),old_manifest);
         assert!(!staging_dir.exists());assert!(!append(&output,".manifest.json.lock").exists());
+    }
+
+    #[test]
+    fn stage_file_preserves_gzip_extension() {
+        let f=Fixture::new();
+        let output=f.0.join("sample.loci.jsonl.gz");
+        let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();
+        let stage=tx.stage_file(&output).unwrap();
+        assert_eq!(stage.extension().and_then(|e| e.to_str()), Some("gz"));
+        tx.execute(|| {
+            let mut w = crate::validation::create_loci_writer(&stage)?;
+            w.write_all(b"{\"ok\":true}\n")?;
+            w.flush()?;
+            Ok(json!({}))
+        }).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert!(bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b, "published .gz must carry gzip magic bytes");
     }
 
     #[test]

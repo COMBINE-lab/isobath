@@ -483,6 +483,7 @@ pub fn run(
             novel_terminal_end_fallback: None,
             novel_locus_min_mapq_frac: None,
             over_cap_lambda_scale: None,
+            pas_priors: None,
         };
         crate::assemble::run(args, false, false, total_threads, invocation.clone())
             .with_context(|| format!("doctor check failed: {label}"))?;

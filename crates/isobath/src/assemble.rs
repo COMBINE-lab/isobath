@@ -142,6 +142,10 @@ pub struct Args {
     /// Override over-cap lambda scale multiplier.
     #[arg(long, help_heading = "Advanced tuning")]
     pub over_cap_lambda_scale: Option<f64>,
+
+    /// v0.3: zero-parameter FASTA PAS hexamer log-odds and upstream-PAS-gated A-tract 3'-end priors.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub pas_priors: Option<bool>,
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -288,6 +292,11 @@ impl Args {
             "--refine-ends".into(), self.refine_ends.unwrap_or(false).to_string().into(),
             "--intervals".into(), self.intervals.unwrap_or(false).to_string().into(),
         ]);
+
+        let pas_priors_val = self.pas_priors.unwrap_or(p.is_modern());
+        if p.is_modern() || self.pas_priors.is_some() {
+            solve.extend(["--pas-priors".into(), pas_priors_val.to_string().into()]);
+        }
 
         if self.is_single_operating_point() {
             solve.extend(["--clean-names".into(), "true".into()]);
@@ -575,6 +584,7 @@ mod tests {
             assert_eq!(solve.end_anchor, "bayes");
             assert_eq!(solve.bayes_target, "adaptive");
             assert!(solve.phase_junction_pairs);
+            assert!(solve.pas_priors);
             assert_eq!(solve.novel_prior, "embedded-r4");
             assert_eq!(solve.catalog_tier, "off");
             assert_eq!(solve.lambda, "64");
