@@ -135,14 +135,15 @@ isobath train-prior -b reads.bam -g annotation.gtf -r genome.fa -p ont -o custom
 | `isobath-solve` | EM, support selection, pricing, column generation, identification |
 | `isobath-sim` | synthetic loci and read simulation, for tests |
 | `isobath-eval` | matching and scoring against a truth annotation |
-| `isobath` | the command-line binary |
+| `isobath` | high-level Rust library API (assembly, cohort, calibration, priors) |
+| `isobath-cli` | the `isobath` command-line binary (with `mimalloc`) |
 
 Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the policy behind them in
 `dev-notes/crate_policy.md`.
 
 ## Acknowledgments & Attribution
 
-The upstream sequence-aware splice-graph hygiene and 3'-end sequence-prior stages introduced on the `v0.3` branch draw on two open-source assemblers:
+The upstream sequence-aware splice-graph calibration and 3'-end sequence-prior stages introduced in `v0.3.0` draw on two open-source assemblers:
 
 - **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License): read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`, `mend.hpp`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration and gene-level `foreign` motif relaxation (`isobath-locus::splice_cal`, `likeness.hpp`, `slips.hpp`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`, `tails.hpp`), and MAPQ-based filtering of unannotated novel loci (`doubt`). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39).
 - **[Confluence](https://github.com/allthingsgenome/confluence)** (Carlos Guzman; MIT License): the non-canonical 50 bp local flanking fractional-depth guard (`>= 1.5%`) and antisense `CT-AC` strand-flip suppression (`filters.rs`), the zero-parameter upstream-PAS-gated downstream A-tract internal-priming prior (`FastaPriors`, grounded in Beaudoing et al. 2000, *Genome Res.* 10:1001–1010 and Tian et al. 2005, *Nucleic Acids Res.* 33:201–212), 2-for-2 bubble-crossover swap moves in support selection (`safe_fdsc.rs`), and the `r > 0.85` affinity-gated replicate-coupling principle in `solve-cohort` (`irls.rs`).

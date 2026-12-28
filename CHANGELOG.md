@@ -2,7 +2,7 @@
 
 All notable changes to `isobath` are documented in this file.
 
-## Unreleased (v0.3 branch)
+## 0.3.0 (unreleased)
 
 - **Sequence-aware splice-graph calibration (enabled by default in `pacbio`, `ont`, and `ont-drna` presets):**
   - **128-bit Myers/Hyyrö read-level junction mending & micro-exon rescue (`--mend-junctions true --annot-snap-tol 0`)**: locally realigns misaligned read introns within 32 bp of annotated introns and rescues skipped `<=32 bp` micro-exons, replacing blind 10 bp annotation snapping so genuine NAGNAG and near-annotated alternative splice sites are preserved while alignment errors are repaired. Adapted from [WEFT](https://github.com/openevidence/weft) (`mend.hpp`, MIT License) using Myers (1999) and Hyyrö (2003) bit-parallel edit distance.
