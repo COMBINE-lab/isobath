@@ -2300,130 +2300,127 @@ impl BayesPhat {
         raw.clamp(1e-6, 1.0 - 1e-6)
     }
 }
-/// Estimate `BayesPhat` from the built loci. For each annotated transcript, gather the raw termini of
-/// reads whose intron chain is a contiguous sub-chain of the annotated chain and that reach its terminal
-/// exon on a side; if that annotated end is corroborated (≥1 such terminus within `tol`), add the
-/// terminus counts (numerator within `tol`, denominator all) to the side's length bin.
-pub(crate) fn estimate_bayes_phat(loci: &[BuiltLocus], tol: i64) -> BayesPhat {
-    let zero = [[(0.0f64, 0.0f64); 5]; 2];
-    let counts = loci.par_iter().map(|l| {
-        let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
-        let graph = SpliceGraph::from_export(&l.graph);
-        let forward = l.spec.strand == '+';
-        let seg_lo: FxHashMap<SegId, (i64, i64)> = l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
-        for (_tid, ap) in &l.annotated_paths {
-            let ex = path_to_exons(&graph, ap);
-            if ex.len() < 2 { continue; }
-            let k = intron_chain(&ex);
-            if k.is_empty() { continue; }
-            let (first_donor, last_acc) = (k[0].0, k[k.len() - 1].1);
-            let length: f64 = ex.iter().map(|&(s, e)| (e - s) as f64).sum();
-            let bin = bayes_len_bin(length);
-            let mut left: Vec<(i64, f64)> = Vec::new();
-            let mut right: Vec<(i64, f64)> = Vec::new();
-            for c in &l.classes {
-                let has_terms = !c.termini.is_empty();
-                let has_q = c.gstart_q > 0 || c.gend_q > 0;
-                if !has_terms && !has_q { continue; }
-                let ci = seg_path_introns(&c.chain, &seg_lo);
-                if !is_contig_sub(&ci, &k) { continue; }
-                if has_terms {
-                    for &(gs, ge) in &c.termini {
-                        if gs < first_donor { left.push((gs, 1.0)); }
-                        if ge > last_acc { right.push((ge, 1.0)); }
-                    }
-                } else {
-                    if c.gstart_q < first_donor { left.push((c.gstart_q, c.count)); }
-                    if c.gend_q > last_acc { right.push((c.gend_q, c.count)); }
+fn accumulate_bayes_phat_annot(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
+    let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
+    if l.annotated_paths.is_empty() {
+        return acc;
+    }
+    let graph = SpliceGraph::from_export(&l.graph);
+    let forward = l.spec.strand == '+';
+    let seg_lo: FxHashMap<SegId, (i64, i64)> = l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
+    for (_tid, ap) in &l.annotated_paths {
+        let ex = path_to_exons(&graph, ap);
+        if ex.len() < 2 { continue; }
+        let k = intron_chain(&ex);
+        if k.is_empty() { continue; }
+        let (first_donor, last_acc) = (k[0].0, k[k.len() - 1].1);
+        let length: f64 = ex.iter().map(|&(s, e)| (e - s) as f64).sum();
+        let bin = bayes_len_bin(length);
+        let mut left: Vec<(i64, f64)> = Vec::new();
+        let mut right: Vec<(i64, f64)> = Vec::new();
+        for c in &l.classes {
+            let has_terms = !c.termini.is_empty();
+            let has_q = c.gstart_q > 0 || c.gend_q > 0;
+            if !has_terms && !has_q { continue; }
+            let ci = seg_path_introns(&c.chain, &seg_lo);
+            if !is_contig_sub(&ci, &k) { continue; }
+            if has_terms {
+                for &(gs, ge) in &c.termini {
+                    if gs < first_donor { left.push((gs, 1.0)); }
+                    if ge > last_acc { right.push((ge, 1.0)); }
                 }
-            }
-            let ann_left = ex[0].0;
-            let ann_right = ex.last().unwrap().1;
-            // side 0 = 5', 1 = 3' (transcript-oriented)
-            let sides: [(usize, &Vec<(i64, f64)>, i64); 2] = if forward {
-                [(0, &left, ann_left), (1, &right, ann_right)]
             } else {
-                [(0, &right, ann_right), (1, &left, ann_left)]
-            };
-            for (side, terms, ann) in sides {
-                if terms.is_empty() { continue; }
-                if !terms.iter().any(|&(p, _)| (p - ann).abs() <= tol) { continue; } // B1-corroborated only
-                let num: f64 = terms.iter().filter(|&&(p, _)| (p - ann).abs() <= tol).map(|&(_, w)| w).sum();
-                let den: f64 = terms.iter().map(|&(_, w)| w).sum();
-                acc[side][bin].0 += num;
-                acc[side][bin].1 += den;
+                if c.gstart_q < first_donor { left.push((c.gstart_q, c.count)); }
+                if c.gend_q > last_acc { right.push((c.gend_q, c.count)); }
             }
         }
-        acc
-    }).reduce(|| zero, |mut a, b| {
-        for s in 0..2 { for bi in 0..5 { a[s][bi].0 += b[s][bi].0; a[s][bi].1 += b[s][bi].1; } }
-        a
-    });
-    let mut counts = counts;
+        let ann_left = ex[0].0;
+        let ann_right = ex.last().unwrap().1;
+        let sides: [(usize, &Vec<(i64, f64)>, i64); 2] = if forward {
+            [(0, &left, ann_left), (1, &right, ann_right)]
+        } else {
+            [(0, &right, ann_right), (1, &left, ann_left)]
+        };
+        for (side, terms, ann) in sides {
+            if terms.is_empty() { continue; }
+            if !terms.iter().any(|&(p, _)| (p - ann).abs() <= tol) { continue; }
+            let num: f64 = terms.iter().filter(|&&(p, _)| (p - ann).abs() <= tol).map(|&(_, w)| w).sum();
+            let den: f64 = terms.iter().map(|&(_, w)| w).sum();
+            acc[side][bin].0 += num;
+            acc[side][bin].1 += den;
+        }
+    }
+    acc
+}
+
+fn accumulate_bayes_phat_denovo(l: &BuiltLocus, tol: i64) -> [[(f64, f64); 5]; 2] {
+    let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
+    let Some(ap) = crate::calibration::denovo_calibration_path(l, 20) else { return acc; };
+    let graph = SpliceGraph::from_export(&l.graph);
+    let forward = l.spec.strand == '+';
+    let seg_lo: FxHashMap<SegId, (i64, i64)> = l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
+    let ex = path_to_exons(&graph, &ap);
+    if ex.len() < 2 { return acc; }
+    let k = intron_chain(&ex);
+    if k.is_empty() { return acc; }
+    let (first_donor, last_acc) = (k[0].0, k[k.len() - 1].1);
+    let length: f64 = ex.iter().map(|&(s, e)| (e - s) as f64).sum();
+    let bin = bayes_len_bin(length);
+    let mut left: Vec<OntTerm> = Vec::new();
+    let mut right: Vec<OntTerm> = Vec::new();
+    for c in &l.classes {
+        let has_terms = !c.termini.is_empty();
+        let has_q = c.gstart_q > 0 || c.gend_q > 0;
+        if !has_terms && !has_q { continue; }
+        let ci = seg_path_introns(&c.chain, &seg_lo);
+        if !is_contig_sub(&ci, &k) { continue; }
+        if has_terms {
+            for &(gs, ge) in &c.termini {
+                if gs < first_donor { left.push(OntTerm { pos: gs, w: 1.0, polya: c.polya }); }
+                if ge > last_acc { right.push(OntTerm { pos: ge, w: 1.0, polya: c.polya }); }
+            }
+        } else {
+            if c.gstart_q < first_donor { left.push(OntTerm { pos: c.gstart_q, w: c.count, polya: c.polya }); }
+            if c.gend_q > last_acc { right.push(OntTerm { pos: c.gend_q, w: c.count, polya: c.polya }); }
+        }
+    }
+    let sides: [(usize, &Vec<OntTerm>, bool); 2] = if forward {
+        [(0, &left, false), (1, &right, true)]
+    } else {
+        [(0, &right, true), (1, &left, false)]
+    };
+    for (side, terms, outward_hi) in sides {
+        let den: f64 = terms.iter().map(|t| t.w).sum();
+        if den < 5.0 { continue; }
+        let emp = ont_select_end(terms, outward_hi, den, 3.0, 0.10, tol)
+            .or_else(|| {
+                let mut by_bin: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
+                for t in terms { *by_bin.entry(t.pos.div_euclid(20)).or_insert(0.0) += t.w; }
+                by_bin.into_iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(b, _)| b * 20 + 10)
+            });
+        let Some(emp_pos) = emp else { continue };
+        let num: f64 = terms.iter().filter(|t| (t.pos - emp_pos).abs() <= tol).map(|t| t.w).sum();
+        acc[side][bin].0 += num;
+        acc[side][bin].1 += den;
+    }
+    acc
+}
+
+fn merge_bayes_counts(mut a: [[(f64, f64); 5]; 2], b: [[(f64, f64); 5]; 2]) -> [[(f64, f64); 5]; 2] {
+    for s in 0..2 {
+        for bi in 0..5 {
+            a[s][bi].0 += b[s][bi].0;
+            a[s][bi].1 += b[s][bi].1;
+        }
+    }
+    a
+}
+
+fn finalize_bayes_phat(mut counts: [[(f64, f64); 5]; 2], denovo_counts: [[(f64, f64); 5]; 2]) -> BayesPhat {
     let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| counts[s][b].1)).sum();
     if annot_den < 200.0 {
-        let denovo_counts = loci.par_iter().map(|l| {
-            let mut acc = [[(0.0f64, 0.0f64); 5]; 2];
-            let Some(ap) = crate::calibration::denovo_calibration_path(l, 20) else { return acc; };
-            let graph = SpliceGraph::from_export(&l.graph);
-            let forward = l.spec.strand == '+';
-            let seg_lo: FxHashMap<SegId, (i64, i64)> = l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
-            let ex = path_to_exons(&graph, &ap);
-            if ex.len() < 2 { return acc; }
-            let k = intron_chain(&ex);
-            if k.is_empty() { return acc; }
-            let (first_donor, last_acc) = (k[0].0, k[k.len() - 1].1);
-            let length: f64 = ex.iter().map(|&(s, e)| (e - s) as f64).sum();
-            let bin = bayes_len_bin(length);
-            let mut left: Vec<OntTerm> = Vec::new();
-            let mut right: Vec<OntTerm> = Vec::new();
-            for c in &l.classes {
-                let has_terms = !c.termini.is_empty();
-                let has_q = c.gstart_q > 0 || c.gend_q > 0;
-                if !has_terms && !has_q { continue; }
-                let ci = seg_path_introns(&c.chain, &seg_lo);
-                if !is_contig_sub(&ci, &k) { continue; }
-                if has_terms {
-                    for &(gs, ge) in &c.termini {
-                        if gs < first_donor { left.push(OntTerm { pos: gs, w: 1.0, polya: c.polya }); }
-                        if ge > last_acc { right.push(OntTerm { pos: ge, w: 1.0, polya: c.polya }); }
-                    }
-                } else {
-                    if c.gstart_q < first_donor { left.push(OntTerm { pos: c.gstart_q, w: c.count, polya: c.polya }); }
-                    if c.gend_q > last_acc { right.push(OntTerm { pos: c.gend_q, w: c.count, polya: c.polya }); }
-                }
-            }
-            let sides: [(usize, &Vec<OntTerm>, bool); 2] = if forward {
-                [(0, &left, false), (1, &right, true)]
-            } else {
-                [(0, &right, true), (1, &left, false)]
-            };
-            for (side, terms, outward_hi) in sides {
-                let den: f64 = terms.iter().map(|t| t.w).sum();
-                if den < 5.0 { continue; }
-                let emp = ont_select_end(terms, outward_hi, den, 3.0, 0.10, tol)
-                    .or_else(|| {
-                        let mut by_bin: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
-                        for t in terms { *by_bin.entry(t.pos.div_euclid(20)).or_insert(0.0) += t.w; }
-                        by_bin.into_iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                            .map(|(b, _)| b * 20 + 10)
-                    });
-                let Some(emp_pos) = emp else { continue };
-                let num: f64 = terms.iter().filter(|t| (t.pos - emp_pos).abs() <= tol).map(|t| t.w).sum();
-                acc[side][bin].0 += num;
-                acc[side][bin].1 += den;
-            }
-            acc
-        }).reduce(|| zero, |mut a, b| {
-            for s in 0..2 { for bi in 0..5 { a[s][bi].0 += b[s][bi].0; a[s][bi].1 += b[s][bi].1; } }
-            a
-        });
-        for s in 0..2 {
-            for bi in 0..5 {
-                counts[s][bi].0 += denovo_counts[s][bi].0;
-                counts[s][bi].1 += denovo_counts[s][bi].1;
-            }
-        }
+        counts = merge_bayes_counts(counts, denovo_counts);
     }
     let mut pooled = [0.0f64; 2];
     for s in 0..2 {
@@ -2432,6 +2429,22 @@ pub(crate) fn estimate_bayes_phat(loci: &[BuiltLocus], tol: i64) -> BayesPhat {
         pooled[s] = if den >= 1.0 { num / den } else { 0.5 };
     }
     BayesPhat { counts, pooled }
+}
+
+/// Estimate `BayesPhat` from the built loci. For each annotated transcript, gather the raw termini of
+/// reads whose intron chain is a contiguous sub-chain of the annotated chain and that reach its terminal
+/// exon on a side; if that annotated end is corroborated (≥1 such terminus within `tol`), add the
+/// terminus counts (numerator within `tol`, denominator all) to the side's length bin.
+pub(crate) fn estimate_bayes_phat(loci: &[BuiltLocus], tol: i64) -> BayesPhat {
+    let zero = [[(0.0f64, 0.0f64); 5]; 2];
+    let counts = loci.par_iter().map(|l| accumulate_bayes_phat_annot(l, tol)).reduce(|| zero, merge_bayes_counts);
+    let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| counts[s][b].1)).sum();
+    let denovo_counts = if annot_den < 200.0 {
+        loci.par_iter().map(|l| accumulate_bayes_phat_denovo(l, tol)).reduce(|| zero, merge_bayes_counts)
+    } else {
+        zero
+    };
+    finalize_bayes_phat(counts, denovo_counts)
 }
 /// Per-side Bayesian end decision for a KNOWN (annotated) chain. `ann` is the annotated end. Returns
 /// Some(new pos) or None (keep ann). B1: a terminus within `tol` corroborates → keep. B2: reads extend
@@ -2787,6 +2800,7 @@ fn interval_decimal(value: f64, digits: usize, upper: bool) -> String {
 /// A fixed number of worker iterators dynamically claim whole loci. This bounds
 /// expensive simultaneous fits without allocating another thread pool or assigning
 /// one potentially unbalanced static chunk to each worker.
+#[cfg(test)]
 fn bounded_locus_map<T: Send>(order: &[usize], jobs: usize, compute: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = jobs.min(rayon::current_num_threads()).min(order.len());
@@ -3117,30 +3131,127 @@ pub(crate) fn seed_observed_chains(
 
 pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     a.validate()?;
+    anyhow::ensure!(std::env::var_os("ISOBATH_NO_READ_ENDS").is_none(), "ISOBATH_NO_READ_ENDS is no longer supported; use explicit --refine-ends false");
+    anyhow::ensure!(a.trunc_kernel == "exp", "joint likelihood supports --trunc-kernel exp; histogram scores require an explicit legacy ablation");
     let t_start = std::time::Instant::now();
     let cal_sp = if !a.emit_candidates_only {
         let sp = crate::ui::spinner("Calibrating model");
-        sp.set_message("loading loci & estimating library parameters...");
+        sp.set_message("scanning loci & estimating library parameters...");
         Some(sp)
     } else {
         None
     };
-    let loci = crate::validation::read_loci(&a.loci, true)?;
-    anyhow::ensure!(loci.iter().all(|l| l.observation_version == 2),
-        "solve-loci requires observation_version=2; rebuild loci from BAM with this executable. Use the archived executable for legacy ablations.");
-    anyhow::ensure!(!a.refine_ends || loci.iter().all(|l|l.end_refinements.is_some()), "--refine-ends true requires exact snapped-target end_refinements metadata; rebuild loci or use --refine-ends false for graph endpoints");
-    anyhow::ensure!(std::env::var_os("ISOBATH_NO_READ_ENDS").is_none(), "ISOBATH_NO_READ_ENDS is no longer supported; use explicit --refine-ends false");
-    anyhow::ensure!(loci.iter().all(|l| l.end_support.is_some()), "loci lack independent snapped-target end support; rebuild with the current builder");
-    anyhow::ensure!(loci.iter().flat_map(|l| &l.classes).all(|c| c.alts.is_empty() && c.err_alts.is_empty()),
-        "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
-    anyhow::ensure!(a.trunc_kernel == "exp", "joint likelihood supports --trunc-kernel exp; histogram scores require an explicit legacy ablation");
-    tracing::info!("{} loci parsed in {:.1}s", loci.len(), t_start.elapsed().as_secs_f64());
+
+    // Pass 1 (streaming calibration scan): stream loci in bounded chunks, validate every locus,
+    // accumulate exact BayesPhat count tables (160 bytes), keep only the top `locus_jobs_capacity`
+    // heaviest loci by `n_paths` for zero-barrier heavy-first scheduling in Pass 2, and retain only
+    // stripped single-isoform calibration loci so peak RAM stays small on whole-genome libraries.
+    const STREAM_CHUNK_SIZE: usize = 512;
+    let thread_budget = rayon::current_num_threads();
+    let locus_jobs_capacity = if a.locus_jobs == 0 { thread_budget } else { a.locus_jobs.min(thread_budget) };
+    let need_phat = a.end_anchor == "bayes" || a.emit_candidates || (a.novel_prior != "none" && !a.novel_prior.is_empty());
+    let zero_bayes = [[(0.0f64, 0.0f64); 5]; 2];
+    let mut bayes_annot = zero_bayes;
+    let mut bayes_denovo = zero_bayes;
+    let mut seen_ids: FxHashSet<String> = FxHashSet::default();
+    let mut n_total_loci = 0usize;
+    let mut denovo_run = true;
+    let mut export_cands: Vec<(f64, String)> = Vec::new();
+    let mut annot_calib_loci: Vec<BuiltLocus> = Vec::new();
+    let mut denovo_calib_loci: Vec<BuiltLocus> = Vec::new();
+    let mut heavy_loci: Vec<(f64, usize, BuiltLocus)> = Vec::with_capacity(locus_jobs_capacity);
+
+    crate::validation::for_each_loci_chunk(&a.loci, true, true, STREAM_CHUNK_SIZE, |start_idx, chunk| {
+        if need_phat {
+            let ba = chunk.par_iter().map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+            bayes_annot = merge_bayes_counts(bayes_annot, ba);
+            let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
+            if annot_den < 200.0 {
+                let bd = chunk.par_iter().map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+                bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
+            }
+        }
+        for (offset, mut l) in chunk.into_iter().enumerate() {
+            let global_idx = start_idx + offset;
+            anyhow::ensure!(
+                seen_ids.insert(l.spec.id.clone()),
+                "{}:{}: duplicate locus id {}",
+                a.loci.display(),
+                global_idx + 1,
+                l.spec.id
+            );
+            anyhow::ensure!(l.observation_version == 2,
+                "solve-loci requires observation_version=2; rebuild loci from BAM with this executable. Use the archived executable for legacy ablations.");
+            anyhow::ensure!(!a.refine_ends || l.end_refinements.is_some(), "--refine-ends true requires exact snapped-target end_refinements metadata; rebuild loci or use --refine-ends false for graph endpoints");
+            anyhow::ensure!(l.end_support.is_some(), "loci lack independent snapped-target end support; rebuild with the current builder");
+            anyhow::ensure!(l.classes.iter().all(|c| c.alts.is_empty() && c.err_alts.is_empty()),
+                "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
+
+            n_total_loci += 1;
+            if !l.annotated_paths.is_empty() {
+                denovo_run = false;
+            }
+            if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
+                export_cands.push((l.n_paths, l.spec.id.clone()));
+            }
+            // Keep the top `locus_jobs_capacity` loci by descending `n_paths` so Pass 2 launches
+            // the heaviest loci at t = 0 with zero chunk barriers.
+            if locus_jobs_capacity > 0 && l.n_paths > 1.0 {
+                if heavy_loci.len() < locus_jobs_capacity {
+                    heavy_loci.push((l.n_paths, global_idx, l.clone()));
+                } else if let Some((min_pos, &(min_np, _, _))) = heavy_loci
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.0.partial_cmp(&b.1.0).unwrap_or(std::cmp::Ordering::Equal))
+                {
+                    if l.n_paths > min_np {
+                        heavy_loci[min_pos] = (l.n_paths, global_idx, l.clone());
+                    }
+                }
+            }
+            if l.annotated_paths.len() == 1 && l.n_reads >= a.em_min_reads {
+                // Strip read-level/metadata vectors unused by end-model & noise calibration.
+                l.end_refinements = None;
+                l.phased_junction_pairs = None;
+                l.junction_seq_meta = None;
+                l.end_seq_meta = None;
+                for c in &mut l.classes {
+                    c.termini = Vec::new();
+                }
+                annot_calib_loci.push(l);
+                if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI && !denovo_calib_loci.is_empty() {
+                    denovo_calib_loci.clear();
+                    denovo_calib_loci.shrink_to_fit();
+                }
+            } else if annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+                && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
+            {
+                l.end_refinements = None;
+                l.phased_junction_pairs = None;
+                l.end_seq_meta = None;
+                for c in &mut l.classes {
+                    c.termini = Vec::new();
+                }
+                denovo_calib_loci.push(l);
+            }
+        }
+        Ok(())
+    })?;
+    drop(seen_ids);
+    let calib_loci: Vec<BuiltLocus> = if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI {
+        drop(denovo_calib_loci);
+        annot_calib_loci
+    } else {
+        annot_calib_loci.extend(denovo_calib_loci);
+        annot_calib_loci
+    };
+    tracing::info!("{} loci scanned in {:.1}s ({} retained for calibration)", n_total_loci, t_start.elapsed().as_secs_f64(), calib_loci.len());
     let mut effective_alpha=a.cell_jitter_alpha;
     let mut fitted_channel_background:Option<(f64,f64)>=None;
     let mut channel_calibration_summary=serde_json::Value::Null;
     let (mut em, used) = if a.fit_cell_jitter {
         let config=crate::calibration::ChannelCalibrationConfig{alphas:crate::validation::list("cell-jitter-alphas",&a.cell_jitter_alphas,false)?,background_eps:a.channel_calibration_noise_eps,max_loci:a.channel_calibration_max_loci,dependent_ends:a.dependent_ends};
-        let (model,alpha,report)=crate::calibration::fit_joint_channel(&loci,a.em_min_reads,&config).map_err(anyhow::Error::msg).context("all-row channel nuisance calibration")?;
+        let (model,alpha,report)=crate::calibration::fit_joint_channel(&calib_loci,a.em_min_reads,&config).map_err(anyhow::Error::msg).context("all-row channel nuisance calibration")?;
         effective_alpha=alpha;
         fitted_channel_background=Some((report.background_eps,report.final_background_polya_rate));
         channel_calibration_summary=serde_json::json!({"mode":"all_selected_physical_rows_fixed_graph_walk_contamination","selected_alpha":alpha,"selected_dependent_ends":report.selected_dependent_ends,"case_weights":model.joint_cases(),"case_log_odds_ratio":model.joint_cases().log_odds_ratio(),"background_eps":report.background_eps,"background_polya_rate":report.final_background_polya_rate,"loci":report.loci.len(),"dropped_selected_rows":report.dropped_selected_rows,"coordinate_converged":report.final_coordinate_converged});
@@ -3149,7 +3260,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     } else { match a.explicit_end_model()? {
         Some(em) => (em, 0),
         None => {
-            let (em, used) = estimate_end_model_with(&loci, a.em_min_reads, &a.trunc_kernel, a.calib_reference()?);
+            let (em, used) = estimate_end_model_with(&calib_loci, a.em_min_reads, &a.trunc_kernel, a.calib_reference()?);
             if used < 5 {
                 tracing::warn!("only {used} single-isoform loci; falling back to the default end model");
                 (EndModel::default(), used)
@@ -3160,20 +3271,18 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     }};
     em.validate_joint().map_err(anyhow::Error::msg)?;
     if a.five_prime_mixture {
-        let (fitted, report) = crate::calibration::fit_joint_mixture(&loci, a.em_min_reads, em);
+        let (fitted, report) = crate::calibration::fit_joint_mixture(&calib_loci, a.em_min_reads, em);
         std::fs::write(format!("{}.mixture5.json", a.out.display()), serde_json::to_vec_pretty(&report)?)?;
         em = fitted;
     }
     em.validate_joint().map_err(anyhow::Error::msg)?;
-    // q depends on the graph, observations and fitted poly(A) rate, not candidate paths.
-    // Retain the vectors computed for validation and reuse them across every matrix rebuild.
     let background_polya_rate=fitted_channel_background.map_or(em.polya_rate(),|(_,pa)|pa);
-    let background_q:Vec<Vec<f64>>=loci.par_iter().map(|l| {
+    let calib_background_q:Vec<Vec<f64>>=calib_loci.par_iter().map(|l| {
         if l.classes.is_empty() && l.graph.segments.is_empty() { return Ok(Vec::new()); }
         graph_walk_noise(&l.graph,&l.classes,1000.0,background_polya_rate).map_err(anyhow::Error::msg)
             .with_context(||format!("invalid physical observations in {}",l.spec.id))
     }).collect::<anyhow::Result<_>>()?;
-    let channels:Vec<Option<CellJitterChannel>>=loci.par_iter().map(|l| {
+    let calib_channels:Vec<Option<CellJitterChannel>>=calib_loci.par_iter().map(|l| {
         if effective_alpha==0.0 || (l.classes.is_empty() && l.graph.segments.is_empty()) {Ok(None)} else {CellJitterChannel::new(&l.graph,&l.classes,effective_alpha).map(Some).map_err(anyhow::Error::msg).with_context(||format!("cell-jitter channel for locus {}",l.spec.id))}
     }).collect::<anyhow::Result<_>>()?;
     if effective_alpha>0.0 || a.fit_cell_jitter {tracing::info!(alpha=effective_alpha,all_row_channel_calibration=a.fit_cell_jitter,background_polya_rate,"experimental endpoint-cell channel and resolved calibration scope");}
@@ -3193,12 +3302,12 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
         std::fs::write(format!("{}.endmodel.txt", a.out.display()), txt)?;
     }
-    let (noise_eps, n_eps) = if let Some((eps,_))=fitted_channel_background {(eps,0)} else if a.noise_eps > 0.0 { (a.noise_eps, 0) } else { estimate_noise_eps(&loci, a.em_min_reads) };
+    let (noise_eps, n_eps) = if let Some((eps,_))=fitted_channel_background {(eps,0)} else if a.noise_eps > 0.0 { (a.noise_eps, 0) } else { estimate_noise_eps(&calib_loci, a.em_min_reads) };
     tracing::info!("background weight eps = {noise_eps:.4} (from {n_eps} single-isoform loci; 0 = fixed by flag)");
     std::fs::write(format!("{}.noise.txt", a.out.display()), format!("eps\t{noise_eps}\nsingle_isoform_loci\t{n_eps}\nmodel\t{}\ncalibration_source\t{}\nbackground_polya_rate\t{}\n", a.noise_model,if a.fit_cell_jitter {"fixed_channel_calibration"}else{"identity_calibration_or_explicit"},background_polya_rate))?;
 
     // Identification-layer parameters.
-    let (free_eps, n_free_eps) = if a.identify { estimate_layer_eps(&loci, a.em_min_reads, &a.identify_noise, &em, noise_eps, &background_q, &channels) } else { (f64::NAN, 0) };
+    let (free_eps, n_free_eps) = if a.identify { estimate_layer_eps(&calib_loci, a.em_min_reads, &a.identify_noise, &em, noise_eps, &calib_background_q, &calib_channels) } else { (f64::NAN, 0) };
     let layer_eps = match a.identify_eps.as_str() {
         "chain" => noise_eps,
         "free" => free_eps,
@@ -3211,9 +3320,12 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         s => (s.parse::<f64>().context("--identify-delta")?, 0.0),
     };
     let end_confirm = a.end_confirm != "none";
-    let (ratio_cal, ratio_pa_cal, n_ratio, n_ratio_pa) = if a.identify && end_confirm { calibrate_end_null(&loci, a.em_min_reads, &em, layer_eps, a.snap_window, a.end_alpha) } else { (f64::NAN, f64::NAN, 0, 0) };
-    // A calibrated quantile far above 1 means the kernel predicts ~0 reads at interior peaks and the
-    // calibration set is dominated by genuine ends; fall back to the fixed floor.
+    let (ratio_cal, ratio_pa_cal, n_ratio, n_ratio_pa) = if a.identify && end_confirm { calibrate_end_null(&calib_loci, a.em_min_reads, &em, layer_eps, a.snap_window, a.end_alpha) } else { (f64::NAN, f64::NAN, 0, 0) };
+    // Release calibration memory completely before Pass 2 begins.
+    drop(calib_loci);
+    drop(calib_background_q);
+    drop(calib_channels);
+
     let degenerate = |q: f64| !q.is_finite() || q > a.end_ratio_max_calibrated;
     let ratio_star = if end_confirm && degenerate(ratio_cal) { a.end_ratio_floor } else { ratio_cal.max(a.end_ratio_floor) };
     let ratio_pa_star = if end_confirm && degenerate(ratio_pa_cal) { a.end_ratio_floor } else { ratio_pa_cal.max(a.end_ratio_floor) };
@@ -3230,10 +3342,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             ),
         )?;
     }
-    // R3 phase-7 / R4.1: self-calibrate p̂ once per run (for --end-anchor bayes and/or GBDT features).
-    let need_phat = a.end_anchor == "bayes" || a.emit_candidates || (a.novel_prior != "none" && !a.novel_prior.is_empty());
     let bayes_phat: Option<BayesPhat> = if need_phat {
-        let ph = estimate_bayes_phat(&loci, a.end_cluster_tol);
+        let ph = finalize_bayes_phat(bayes_annot, bayes_denovo);
         if a.end_anchor == "bayes" {
             let bin_labels = ["<=1kb", "1-2kb", "2-3kb", "3-5kb", ">5kb"];
             let side_labels = ["5prime", "3prime"];
@@ -3256,7 +3366,6 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", kappa_end: a.kappa_end, alpha_end: a.alpha_end, a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_atom_frac: a.end_atom_frac, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref(), pas_priors: a.pas_priors };
 
     let lambdas = crate::validation::list("lambda",&a.lambda,false)?;
-    // (label, annotated factor, annotated bonus)
     let mut priors: Vec<(String, f64, f64)> = if a.include_free { vec![("free".to_string(), 1.0, 0.0)] } else { Vec::new() };
     for f in crate::validation::list("guided-factors",&a.guided_factors,true)? {
         let name = if f == 0.25 { "guided".to_string() } else { format!("g{}", f) };
@@ -3265,8 +3374,6 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     for b in crate::validation::list("annotation-bonus",&a.annotation_bonus,true)? {
         priors.push((format!("b{}", b), 0.0, b));
     }
-    // r2dev_12/14: evidence-calibrated per-path prior. Loaded once; None = off (bit-identical base).
-    // "embedded" (default) = the model compiled into the binary; "" / "none" = off; else a file path.
     let (novel_prior_model, novel_prior_source, novel_prior_model_sha256) = match a.novel_prior.as_str() {
         "" | "none" => (None, "none".to_string(), None),
         "embedded" => (
@@ -3299,11 +3406,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             identify_shift = novel_prior_shift, depth_aware = a.novel_prior_depth_aware,
             "novel-prior enabled");
     }
-    // Loci selected for exact-oracle export: largest path counts under the cap, with reads.
     let export_set: std::collections::HashSet<String> = {
-        let mut v: Vec<(f64, &str)> = loci.iter().filter(|l| l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20).map(|l| (l.n_paths, l.spec.id.as_str())).collect();
-        v.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
-        v.into_iter().take(a.export_problems).map(|(_, id)| id.to_string()).collect()
+        export_cands.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        export_cands.into_iter().take(a.export_problems).map(|(_, id)| id).collect()
     };
     if !export_set.is_empty() {
         std::fs::create_dir_all(format!("{}.problems", a.out.display()))?;
@@ -3330,40 +3435,521 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         };
         crate::ui::step_done("Calibrated model", &cal_detail);
     }
-    // Cost per locus spans several orders of magnitude, and the few most expensive loci of a human
-    // transcriptome each take longer than a whole thread's share of everything else. Whichever
-    // thread picks one up late sets the wall clock, so the handful of worst offenders are moved to
-    // the front. The rest keep genomic order deliberately: sorting everything by cost concentrates
-    // the expensive work in one contiguous block, and the work splitter hands out contiguous ranges,
-    // so a full sort measures slower than no sorting at all. Genomic order mixes cheap and expensive
-    // loci, which is what the splitter wants. Results are put back into input order before anything
-    // is written, so output is unaffected either way.
-    let thread_budget = rayon::current_num_threads();
-    let locus_jobs_capacity = if a.locus_jobs == 0 { thread_budget } else { a.locus_jobs.min(thread_budget) };
-    let locus_jobs_resolved = locus_jobs_capacity.min(loci.len());
+    let locus_jobs_resolved = locus_jobs_capacity.min(n_total_loci);
     tracing::info!(requested=a.locus_jobs,resolved=locus_jobs_resolved,thread_budget,
-        "concurrent whole-locus solve limit (loaded-library memory is separate)");
-    let n_front = locus_jobs_resolved;
-    let mut by_cost: Vec<usize> = (0..loci.len()).collect();
-    by_cost.sort_by(|&x, &y| loci[y].n_paths.partial_cmp(&loci[x].n_paths).unwrap_or(std::cmp::Ordering::Equal));
-    let front: Vec<usize> = by_cost.into_iter().take(n_front).collect();
-    let in_front: std::collections::HashSet<usize> = front.iter().copied().collect();
-    let mut order: Vec<usize> = front;
-    order.extend((0..loci.len()).filter(|i| !in_front.contains(i)));
-    let denovo_run = loci.iter().all(|l| l.annotated_paths.is_empty());
-    let completed=std::sync::atomic::AtomicUsize::new(0);
+        "concurrent whole-locus solve limit (bounded continuous streaming pipeline)");
+    let completed = std::sync::atomic::AtomicUsize::new(0);
     let solve_pb = if !a.emit_candidates_only {
-        crate::ui::progress_bar(loci.len() as u64, "Solving loci", "loci")
+        crate::ui::progress_bar(n_total_loci as u64, "Solving loci", "loci")
     } else {
         indicatif::ProgressBar::hidden()
     };
-    let export_errors=std::sync::Mutex::new(Vec::<String>::new());
-    let mut tagged: Vec<(usize, LocusResult, LocusTiming)> = bounded_locus_map(&order, locus_jobs_capacity, |li| {
-            let timer=std::time::Instant::now();
-            tracing::debug!(locus=%loci[li].spec.id,classes=loci[li].classes.len(),graph_paths=loci[li].n_paths,"locus solve started");
-            let mut timing=LocusTiming::default();
-            let mut compute=|| -> LocusResult {
-            let l = &loci[li];
+
+    // Open streaming output writers before Pass 2 so every chunk is flushed and released immediately.
+    let use_clean_names = a.clean_names && lambdas.len() == 1 && priors.len() == 1 && a.identify;
+    let mut cand_writer = if a.emit_candidates || a.emit_candidates_only {
+        let mut cw = BufWriter::new(File::create(format!("{}.candidates.tsv", a.out.display()))?);
+        write!(cw, "locus\tchrom\tstrand\tpath\tis_annotated\tis_multiexon\tell")?;
+        for name in crate::novel_prior::FEATURE_NAMES { write!(cw, "\t{name}")?; }
+        writeln!(cw, "\texons")?;
+        Some(cw)
+    } else {
+        None
+    };
+    let mut timing_writer = if !a.emit_candidates_only {
+        let mut w = BufWriter::new(File::create(format!("{}.timing.tsv", a.out.display()))?);
+        writeln!(w, "locus\tn_classes\tn_graph_paths\tn_candidates\tselection_runs\tidentification_runs\tcandidate_generation_micros\tselection_setup_micros\tsupport_selection_micros\tidentification_micros\tother_micros\ttotal_micros")?;
+        Some(w)
+    } else {
+        None
+    };
+    let mut obj_writer = if !a.emit_candidates_only {
+        let mut w = BufWriter::new(File::create(format!("{}.objective.tsv", a.out.display()))?);
+        writeln!(w, "locus\tlambda\tprior\tpenalized\tloglik\tn_selected\tn_candidates\tfit_converged\tfit_optimality_gap\tfit_iters\tsearch_nonconverged\tsearch_max_gap\tsearch_bound_decisions\tinitial_fit_reused\tfit_status")?;
+        Some(w)
+    } else {
+        None
+    };
+    let mut tsv = if !a.emit_candidates_only {
+        let mut w = BufWriter::new(File::create(format!("{}.paths.tsv", a.out.display()))?);
+        writeln!(w, "locus\tchrom\tstrand\tlambda\tprior\tpath\ttheta\tnovel_junctions\tnovel_ends\tannotated_id\tn_compatible\texons")?;
+        Some(w)
+    } else {
+        None
+    };
+    let mut skipped = if !a.emit_candidates_only {
+        let mut w = BufWriter::new(File::create(format!("{}.loci.tsv", a.out.display()))?);
+        writeln!(w, "locus\tn_paths\tskipped")?;
+        Some(w)
+    } else {
+        None
+    };
+    let mut gtfs: std::collections::BTreeMap<(String, String), BufWriter<File>> = Default::default();
+    let gtf_path_for = |key: &(String, String)| -> String {
+        if use_clean_names {
+            if key.1.ends_with("-rep") {
+                return format!("{}.gtf", a.out.display());
+            } else if key.1.ends_with("-id") {
+                return format!("{}.identified.gtf", a.out.display());
+            } else if key.1.ends_with("-fam") {
+                return format!("{}.all_members.gtf", a.out.display());
+            }
+        }
+        format!("{}.lambda{}.{}.gtf", a.out.display(), key.0, key.1)
+    };
+    let open_gtf = |gtfs: &mut std::collections::BTreeMap<(String, String), BufWriter<File>>, key: (String, String)| -> anyhow::Result<()> {
+        if !gtfs.contains_key(&key) {
+            let f = File::create(gtf_path_for(&key))?;
+            gtfs.insert(key, BufWriter::new(f));
+        }
+        Ok(())
+    };
+    if !a.emit_candidates_only {
+        for &lambda in &lambdas {
+            for (prior, _, _) in &priors {
+                if !use_clean_names {
+                    open_gtf(&mut gtfs, (lambda.to_string(), prior.clone()))?;
+                }
+                if a.identify {
+                    for tier in ["id", "rep", "fam"] {
+                        open_gtf(&mut gtfs, (lambda.to_string(), format!("{prior}-{tier}")))?;
+                    }
+                }
+            }
+        }
+    }
+    let mut colgen_writer: Option<BufWriter<File>> = None;
+    let mut columns_writer = if !a.emit_candidates_only && a.colgen_dump_columns {
+        let mut w = BufWriter::new(File::create(format!("{}.columns.tsv", a.out.display()))?);
+        writeln!(w, "locus\tpath")?;
+        Some(w)
+    } else {
+        None
+    };
+    let mut counts_writers: std::collections::BTreeMap<String, BufWriter<File>> = Default::default();
+    let mut id_writers = if !a.emit_candidates_only && a.identify {
+        for &lambda in &lambdas {
+            for (prior, _, _) in &priors {
+                let key = format!("lambda{lambda}.{prior}");
+                let counts_path = if use_clean_names {
+                    format!("{}.counts.tsv", a.out.display())
+                } else {
+                    format!("{}.{}.counts.tsv", a.out.display(), key)
+                };
+                let mut file = BufWriter::new(File::create(counts_path)?);
+                writeln!(file, "transcript_id\tassigned_read_count\tquantification_target\tfamily_id\tlocus\ttheta\ttheta_lo\ttheta_hi\tinterval_delta\tinterval_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap\tmerged_end_variant_ids")?;
+                counts_writers.insert(key, file);
+            }
+        }
+        let mut mtsv = BufWriter::new(File::create(format!("{}.mass.tsv", a.out.display()))?);
+        writeln!(mtsv, "locus\tlambda\tprior\ttotal_modeled_reads\treported_assigned_reads\tunreported_assigned_reads\tbackground_assigned_reads\tunexplained_reads\teps\tfit_converged\tfit_optimality_gap\tnuisance_nonconverged\tnuisance_max_gap\tfit_status")?;
+        let mut atsv = BufWriter::new(File::create(format!("{}.abundance.tsv", a.out.display()))?);
+        writeln!(atsv, "transcript_id\tlocus\tlambda\tprior\ttheta\tassigned_read_count\ttier\tfamily_id\tquantification_target\tmerged_into")?;
+        let mut itsv = BufWriter::new(File::create(format!("{}.identify.tsv", a.out.display()))?);
+        writeln!(itsv, "locus\tchrom\tstrand\tlambda\tprior\tpath\tannotated_id\tin_selection\texcluded\ttier\tevidence\tlrt\tdelta\ttheta\ttheta_reported\ttheta_lo\ttheta_hi\tn_compatible\tn_unique\tnovel_junctions\tnovel_ends\tunconfirmed_ends\tfamily\tover_cap\texons\tlrt_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap")?;
+        let mut ftsv = BufWriter::new(File::create(format!("{}.families.tsv", a.out.display()))?);
+        writeln!(ftsv, "locus\tlambda\tprior\tfamily\tmembers\trepresentative\tjoint_lrt\treported\ttheta\tassigned_read_count\ttheta_lo\ttheta_hi\tquantification_target\tlrt_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap")?;
+        let mut etsv = BufWriter::new(File::create(format!("{}.ends.tsv", a.out.display()))?);
+        writeln!(etsv, "locus\tlambda\tprior\tseg\tis_start\tn\tn_polya\texpected\texpected_polya\tratio\tconfirmed")?;
+        Some((mtsv, atsv, itsv, ftsv, etsv))
+    } else {
+        None
+    };
+
+    #[derive(Default)]
+    struct SolveCounters {
+        n_loci: usize,
+        n_cand: usize,
+        slow_loci: usize,
+        reported_total: usize,
+        reported_annotated: usize,
+        reported_novel: usize,
+        families_reported: usize,
+        selection_nonconverged: usize,
+        selection_no_supported_signal: usize,
+        selection_infeasible_background_only: usize,
+        initial_fit_runs: usize,
+        initial_fit_reuses: usize,
+        initial_analytic_bg_evals: usize,
+        initial_analytic_bg_reuses: usize,
+        search_bound_decisions: usize,
+        search_nonconverged_fits: usize,
+        id_nonconverged: usize,
+        id_no_signal: usize,
+        id_infeasible: usize,
+        id_infeasible_bg_only: usize,
+        nuisance_nonconverged: usize,
+        pricing_truncated: usize,
+        pricing_master_nonconverged: usize,
+        skipped_over_cap: usize,
+    }
+    let mut ctrs = SolveCounters::default();
+
+    // Pass 2 (bounded continuous streaming pipeline with heavy-first pre-seed and zero chunk barriers):
+    //   Reader thread -> sync_channel(2 * workers) -> Rayon workers -> done channel -> Writer thread (BTreeMap reorder).
+    heavy_loci.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    let heavy_indices: FxHashSet<usize> = heavy_loci.iter().map(|(_, idx, _)| *idx).collect();
+
+    enum WorkItem {
+        Heavy(usize, BuiltLocus),
+        Raw(usize, String),
+    }
+    struct DoneItem {
+        idx: usize,
+        locus_id: String,
+        n_classes: usize,
+        n_paths: f64,
+        is_unannotated: bool,
+        result: LocusResult,
+        timing: LocusTiming,
+    }
+
+    let n_workers = locus_jobs_capacity.max(1);
+    let (tx_work, rx_work) = std::sync::mpsc::sync_channel::<WorkItem>(n_workers * 2);
+    let rx_work = std::sync::Mutex::new(rx_work);
+    let (tx_done, rx_done) = std::sync::mpsc::channel::<anyhow::Result<DoneItem>>();
+    let export_errors = std::sync::Mutex::new(Vec::<String>::new());
+
+    let loci_path_ref = &a.loci;
+    let a_ref = &a;
+    let lp_ref = &lp;
+    let lambdas_ref = &lambdas;
+    let priors_ref = &priors;
+    let novel_prior_ref = novel_prior_model.as_ref();
+    let export_set_ref = &export_set;
+    let completed_ref = &completed;
+    let solve_pb_ref = &solve_pb;
+    let export_errors_ref = &export_errors;
+
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let reader_handle = scope.spawn(move || -> anyhow::Result<()> {
+            for (_, idx, locus) in heavy_loci {
+                if tx_work.send(WorkItem::Heavy(idx, locus)).is_err() {
+                    return Ok(());
+                }
+            }
+            use std::io::BufRead;
+            let mut reader = crate::validation::open_loci_reader(loci_path_ref)?;
+            let mut idx = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader
+                    .read_line(&mut line)
+                    .with_context(|| format!("{}:{}: read line", loci_path_ref.display(), idx + 1))?;
+                if n == 0 {
+                    break;
+                }
+                if !heavy_indices.contains(&idx) {
+                    if tx_work.send(WorkItem::Raw(idx, line)).is_err() {
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            Ok(())
+        });
+
+        let writer_handle = scope.spawn(|| -> anyhow::Result<()> {
+            let mut reorder: std::collections::BTreeMap<usize, DoneItem> = std::collections::BTreeMap::new();
+            let mut next_write = 0usize;
+            let mut write_one = |item: DoneItem| -> anyhow::Result<()> {
+                let DoneItem {
+                    locus_id,
+                    n_classes,
+                    n_paths,
+                    is_unannotated: is_unannotated_locus,
+                    result: (calls, layers, (id, np, sk), colgen_row, objs, cand_rows),
+                    timing: t,
+                    ..
+                } = item;
+                ctrs.n_loci += 1;
+                if t.total_micros >= 30_000_000 {
+                    ctrs.slow_loci += 1;
+                }
+                if sk {
+                    ctrs.skipped_over_cap += 1;
+                }
+                if let Some(cw) = cand_writer.as_mut() {
+                    for c in &cand_rows {
+                        write!(cw, "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}", c.locus, c.chrom, c.strand, c.path,
+                            c.feat.is_annotated, c.feat.is_multiexon, c.ell)?;
+                        for v in &c.feat.values {
+                            if v.is_finite() { write!(cw, "\t{v:.6}")?; } else { write!(cw, "\tNA")?; }
+                        }
+                        writeln!(cw, "\t{}", c.exons)?;
+                        ctrs.n_cand += 1;
+                    }
+                }
+                if a_ref.emit_candidates_only {
+                    return Ok(());
+                }
+                if let Some(w) = timing_writer.as_mut() {
+                    writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", locus_id, n_classes, n_paths, t.n_candidates, t.selection_runs, t.identification_runs, t.candidate_generation_micros, t.selection_setup_micros, t.support_selection_micros, t.identification_micros, t.other_micros(), t.total_micros)?;
+                }
+                if let Some(ow) = obj_writer.as_mut() {
+                    for r in &objs {
+                        if r.n_selected > 0 && !r.fit_converged { ctrs.selection_nonconverged += 1; }
+                        if r.n_selected == 0 {
+                            ctrs.selection_no_supported_signal += 1;
+                            if !r.fit_converged { ctrs.selection_infeasible_background_only += 1; }
+                            if r.initial_fit_reused { ctrs.initial_analytic_bg_reuses += 1; } else { ctrs.initial_analytic_bg_evals += 1; }
+                        } else if r.initial_fit_reused {
+                            ctrs.initial_fit_reuses += 1;
+                        } else {
+                            ctrs.initial_fit_runs += 1;
+                        }
+                        ctrs.search_bound_decisions += r.search_bound_decisions;
+                        ctrs.search_nonconverged_fits += r.search_nonconverged;
+                        writeln!(ow, "{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{:.10}\t{}\t{}\t{:.10}\t{}\t{}\t{}", r.locus, r.lambda, r.prior, r.penalized, r.loglik, r.n_selected, r.n_candidates, r.fit_converged, r.fit_optimality_gap, r.fit_iters, r.search_nonconverged, r.search_max_gap, r.search_bound_decisions, r.initial_fit_reused, r.fit_status())?;
+                    }
+                }
+                if let Some(r) = colgen_row.as_ref() {
+                    if r.truncated { ctrs.pricing_truncated += 1; }
+                    ctrs.pricing_master_nonconverged += r.master_nonconverged;
+                    if colgen_writer.is_none() {
+                        let mut cw = BufWriter::new(File::create(format!("{}.colgen.tsv", a_ref.out.display()))?);
+                        writeln!(cw, "locus\tn_paths\tn_columns\tn_annotated\trounds\tpricing_calls\tmax_states\ttruncated\tfinal_gap\tbest_rejected_gain\trepaired\tmicros\ttermination\tfinal_gap_valid\tmaster_nonconverged\tmaster_max_gap\tfinal_master_converged\tfinal_master_gap\tmatrix_micros\tmaster_micros\tpricing_micros")?;
+                        colgen_writer = Some(cw);
+                    }
+                    if let Some(cw) = colgen_writer.as_mut() {
+                        writeln!(
+                            cw,
+                            "{}\t{:.6e}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{:.10}\t{}\t{:.10}\t{}\t{}\t{}",
+                            r.locus, r.n_paths, r.n_columns, r.n_annotated, r.rounds, r.pricing_calls, r.max_states, r.truncated, r.final_gap, r.best_rejected_gain, r.repaired, r.micros, r.termination, r.final_gap_valid,
+                            r.master_nonconverged, r.master_max_gap, r.final_master_converged, r.final_master_gap, r.matrix_micros, r.master_micros, r.pricing_micros
+                        )?;
+                    }
+                    if let Some(cw) = columns_writer.as_mut() {
+                        for p in &r.columns {
+                            writeln!(cw, "{}\t{}", r.locus, p)?;
+                        }
+                    }
+                }
+                if let Some(sw) = skipped.as_mut() {
+                    writeln!(sw, "{id}\t{np}\t{sk}")?;
+                }
+                if let Some(tw) = tsv.as_mut() {
+                    for c in &calls {
+                        if !use_clean_names {
+                            let key = (format!("{}", c.lambda), c.prior.clone());
+                            open_gtf(&mut gtfs, key.clone())?;
+                            let w = gtfs.get_mut(&key).unwrap();
+                            let tid = tid_of(&c.locus, &c.path);
+                            let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
+                            writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\";", c.chrom, s0 + 1, e0, c.strand, c.locus, tid, c.theta)?;
+                            for (s, e) in &c.exons {
+                                writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
+                            }
+                        }
+                        writeln!(
+                            tw,
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{:.1}\t{}",
+                            c.locus,
+                            c.chrom,
+                            c.strand,
+                            c.lambda,
+                            c.prior,
+                            c.path.0.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("-"),
+                            c.theta,
+                            c.novel_junctions,
+                            c.novel_ends,
+                            c.annotated_id.clone().unwrap_or_else(|| ".".into()),
+                            c.n_compatible,
+                            c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",")
+                        )?;
+                    }
+                }
+                if let Some((mtsv, atsv, itsv, ftsv, etsv)) = id_writers.as_mut() {
+                    for lo in &layers {
+                        let mass = &lo.mass;
+                        match mass.fit_status {
+                            "iteration_limit" => ctrs.id_nonconverged += 1,
+                            "no_signal_candidate" => ctrs.id_no_signal += 1,
+                            "infeasible" => ctrs.id_infeasible += 1,
+                            "infeasible_background_only" => ctrs.id_infeasible_bg_only += 1,
+                            _ => {}
+                        }
+                        ctrs.nuisance_nonconverged += mass.nuisance_nonconverged;
+                        writeln!(mtsv, "{}\t{}\t{}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.10}\t{}\t{:.10}\t{}", mass.locus,mass.lambda,mass.prior,mass.total,mass.reported,mass.unreported,mass.background,mass.unexplained,mass.eps,mass.fit_converged,mass.fit_optimality_gap,mass.nuisance_nonconverged,mass.nuisance_max_gap,mass.fit_status)?;
+                        let (dedup_suppressed, dedup_extra, dedup_merged, dedup_merged_into) = if a_ref.dedup_end_variants {
+                            dedup_reported(
+                                &lo.calls,
+                                a_ref.end_cluster_tol,
+                                a_ref.end_min_dist.round() as i64,
+                                denovo_run && is_unannotated_locus,
+                            )
+                        } else {
+                            (std::collections::HashSet::new(), std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new())
+                        };
+                        for (ci, c) in lo.calls.iter().enumerate() {
+                            let is_suppressed = dedup_suppressed.contains(&ci);
+                            let merged_into = if is_suppressed {
+                                dedup_merged_into.get(&ci)
+                                    .map(|&seed| tid_of(&lo.calls[seed].locus, &lo.calls[seed].path))
+                                    .unwrap_or_else(|| ".".into())
+                            } else {
+                                ".".into()
+                            };
+                            let (extra_assigned, extra_theta) = dedup_extra.get(&ci).copied().unwrap_or((0.0, 0.0));
+                            let reported_assigned = c.assigned_reads_reported + extra_assigned;
+                            let reported_theta = c.theta_reported + extra_theta;
+                            let merged_ids = dedup_merged.get(&ci).map(|v| v.join(",")).unwrap_or_else(|| ".".into());
+                            let tier_name = match c.tier {
+                                TIER_IDENTIFIED => "identified",
+                                TIER_REPRESENTATIVE => "representative",
+                                TIER_MEMBER => "member",
+                                _ => "none",
+                            };
+                            let evidence = match c.tier {
+                                TIER_IDENTIFIED => "discrete",
+                                TIER_REPRESENTATIVE if c.by_share => "read share",
+                                TIER_REPRESENTATIVE if c.n_unique < 1.0 && c.lrt > c.delta => "positional",
+                                TIER_REPRESENTATIVE => "family",
+                                TIER_MEMBER => "member",
+                                _ => ".",
+                            };
+                            let tid = tid_of(&c.locus, &c.path);
+                            let family_id = c.family.map(|f| format!("{}.{}",c.locus,f)).unwrap_or_else(||".".into());
+                            let target = if c.tier == TIER_REPRESENTATIVE { "family" } else { "transcript" };
+                            writeln!(atsv, "{}\t{}\t{}\t{}\t{:.10}\t{:.8}\t{}\t{}\ttranscript\t{}",tid,c.locus,c.lambda,c.prior,c.theta,c.assigned_reads,tier_name,family_id,merged_into)?;
+                            if !is_suppressed && (c.tier == TIER_IDENTIFIED || c.tier == TIER_REPRESENTATIVE || c.catalog_promoted) {
+                                if (c.lambda - lambdas_ref[0]).abs() < 1e-12 && c.prior == priors_ref[0].0 {
+                                    ctrs.reported_total += 1;
+                                    if c.annotated_id.is_some() { ctrs.reported_annotated += 1; } else { ctrs.reported_novel += 1; }
+                                }
+                                let w = counts_writers.get_mut(&format!("lambda{}.{}",c.lambda,c.prior)).expect("initialized count table");
+                                writeln!(w,"{}\t{:.8}\t{}\t{}\t{}\t{:.10}\t{}\t{}\t{:.10}\tfull_candidate_support_conditional\t{}\t{}\t{:.10}\t{}",tid,reported_assigned,target,family_id,c.locus,reported_theta,interval_decimal(c.theta_lo,8,false),interval_decimal(c.theta_hi,8,true),c.interval_delta,c.interval_status,c.interval_nonconverged_fits,c.interval_max_optimality_gap,merged_ids)?;
+                            }
+                            let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
+                            let mut attrs = format!(
+                                "gene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\"; theta_lo \"{}\"; theta_hi \"{}\"; tier \"{}\"; evidence \"{}\"; lrt \"{:.2}\"; delta \"{:.2}\"; n_unique \"{:.0}\"; annotated_id \"{}\"; family \"{}\";",
+                                c.locus,
+                                tid,
+                                if c.tier == TIER_MEMBER { c.theta } else { reported_theta },
+                                interval_decimal(c.theta_lo,6,false),
+                                interval_decimal(c.theta_hi,6,true),
+                                tier_name,
+                                evidence,
+                                c.lrt,
+                                c.delta,
+                                c.n_unique,
+                                c.annotated_id.clone().unwrap_or_else(|| ".".into()),
+                                c.family.map(|f| format!("{}.{}", c.locus, f)).unwrap_or_else(|| ".".into())
+                            );
+                            attrs.push_str(&format!(" assigned_read_count \"{:.8}\"; quantification_target \"{}\"; interval_target \"{}\"; interval_delta \"{:.10}\"; interval_scope \"full_candidate_support_conditional\";", if c.tier == TIER_MEMBER {c.assigned_reads} else {reported_assigned},target,target,c.interval_delta));
+                            attrs.push_str(&format!(" lrt_scope \"conservative_likelihood_drop_lower_bound\"; interval_status \"{}\"; interval_nonconverged_fits \"{}\"; interval_max_optimality_gap \"{:.10}\"; merged_end_variant_ids \"{}\";",c.interval_status,c.interval_nonconverged_fits,c.interval_max_optimality_gap,merged_ids));
+                            if c.catalog_promoted { attrs.push_str(" catalog_promoted \"true\";"); }
+                            let suffixes: &[&str] = if is_suppressed {
+                                &["fam"]
+                            } else if c.catalog_promoted {
+                                &["id", "rep", "fam"]
+                            } else {
+                                match c.tier {
+                                    TIER_IDENTIFIED => &["id", "rep", "fam"],
+                                    TIER_REPRESENTATIVE => &["rep", "fam"],
+                                    TIER_MEMBER => &["fam"],
+                                    _ => &[],
+                                }
+                            };
+                            for suf in suffixes {
+                                let key = (format!("{}", c.lambda), format!("{}-{}", c.prior, suf));
+                                open_gtf(&mut gtfs, key.clone())?;
+                                let w = gtfs.get_mut(&key).unwrap();
+                                writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\t{}", c.chrom, s0 + 1, e0, c.strand, attrs)?;
+                                for (s, e) in &c.exons {
+                                    writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
+                                }
+                            }
+                            if !is_suppressed {
+                                writeln!(
+                                    itsv,
+                                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\tconservative_likelihood_drop_lower_bound\t{}\t{}\t{:.10}",
+                                    c.locus,
+                                    c.chrom,
+                                    c.strand,
+                                    c.lambda,
+                                    c.prior,
+                                    c.path.0.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("-"),
+                                    c.annotated_id.clone().unwrap_or_else(|| ".".into()),
+                                    c.in_selection,
+                                    c.excluded,
+                                    tier_name,
+                                    evidence,
+                                    c.lrt,
+                                    c.delta,
+                                    c.theta,
+                                    c.theta_reported,
+                                    interval_decimal(c.theta_lo,4,false),
+                                    interval_decimal(c.theta_hi,4,true),
+                                    c.n_compatible,
+                                    c.n_unique,
+                                    c.novel_junctions,
+                                    c.novel_ends,
+                                    c.unconfirmed_ends,
+                                    c.family.map(|f| f.to_string()).unwrap_or_else(|| ".".into()),
+                                    c.over_cap,
+                                    c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(","),
+                                    c.interval_status, c.interval_nonconverged_fits, c.interval_max_optimality_gap
+                                )?;
+                            }
+                        }
+                        for f in &lo.families {
+                            if f.reported && (f.lambda - lambdas_ref[0]).abs() < 1e-12 && f.prior == priors_ref[0].0 {
+                                ctrs.families_reported += 1;
+                            }
+                            writeln!(ftsv, "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.10}\t{:.8}\t{}\t{}\tfamily\tconservative_likelihood_drop_lower_bound\t{}\t{}\t{:.10}", f.locus, f.lambda, f.prior, f.id, f.members, f.representative, f.joint_lrt, f.reported, f.theta, f.assigned_reads, interval_decimal(f.theta_lo,8,false), interval_decimal(f.theta_hi,8,true), f.interval_status, f.interval_nonconverged_fits, f.interval_max_optimality_gap)?;
+                        }
+                        for e in &lo.ends {
+                            let ratio = if e.expected > 0.0 { e.n / e.expected } else { f64::INFINITY };
+                            writeln!(etsv, "{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{}", e.locus, e.lambda, e.prior, e.seg, e.is_start, e.n, e.n_polya, e.expected, e.expected_polya, ratio, e.confirmed)?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            for msg in rx_done {
+                let item = msg?;
+                reorder.insert(item.idx, item);
+                while let Some(ready) = reorder.remove(&next_write) {
+                    write_one(ready)?;
+                    next_write += 1;
+                }
+            }
+            for (_, ready) in reorder {
+                write_one(ready)?;
+            }
+            Ok(())
+        });
+
+        let solve_one = |idx: usize, locus: BuiltLocus| -> anyhow::Result<DoneItem> {
+            let l = &locus;
+            let timer = std::time::Instant::now();
+            tracing::debug!(locus=%l.spec.id,classes=l.classes.len(),graph_paths=l.n_paths,"locus solve started");
+            let bg_q: Vec<f64> = if l.classes.is_empty() && l.graph.segments.is_empty() {
+                Vec::new()
+            } else {
+                graph_walk_noise(&l.graph, &l.classes, 1000.0, background_polya_rate)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("invalid physical observations in {}", l.spec.id))?
+            };
+            let channel: Option<CellJitterChannel> = if effective_alpha == 0.0 || (l.classes.is_empty() && l.graph.segments.is_empty()) {
+                None
+            } else {
+                Some(
+                    CellJitterChannel::new(&l.graph, &l.classes, effective_alpha)
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| format!("cell-jitter channel for locus {}", l.spec.id))?,
+                )
+            };
+            let mut timing = LocusTiming::default();
+            let mut compute = || -> LocusResult {
+            let a = a_ref;
+            let lp = lp_ref;
+            let lambdas = lambdas_ref;
+            let priors = priors_ref;
+            let novel_prior_model = novel_prior_ref;
+            let export_set = export_set_ref;
+            let export_errors = export_errors_ref;
             let graph = SpliceGraph::from_export(&l.graph);
             let mut calls = Vec::new();
             let mut layers = Vec::new();
@@ -3371,9 +3957,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let mut colgen_row = None;
             let (seg_lens, exonic_len) = segment_lengths(l);
             let build_lik = |ps: &[Path]| -> LikMatrix {
-                let lik = match channels[li].as_ref() {Some(channel)=>LikMatrix::build_with_channel(&LikelihoodModel::L1(em),&l.classes,ps,&|s|seg_lens[s as usize],channel),None=>LikMatrix::build(&LikelihoodModel::L1(em), &l.classes, ps, &|s| seg_lens[s as usize])};
+                let lik = match channel.as_ref() {Some(ch)=>LikMatrix::build_with_channel(&LikelihoodModel::L1(em),&l.classes,ps,&|s|seg_lens[s as usize],ch),None=>LikMatrix::build(&LikelihoodModel::L1(em), &l.classes, ps, &|s| seg_lens[s as usize])};
                 match a.noise_model.as_str() {
-                    "graph-walk" => lik.with_background(noise_eps, background_q[li].clone()).expect("validated background parameters"),
+                    "graph-walk" => lik.with_background(noise_eps, bg_q.clone()).expect("validated background parameters"),
                     "empirical" => lik.with_empirical_noise(noise_eps),
                     "uniform" => lik.with_uniform_noise(noise_eps),
                     "span-k" | "span" => {
@@ -3434,10 +4020,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     // Annotated-only identification: the candidate list is the annotated paths.
                     let ann_paths: Vec<Path> = l.annotated_paths.iter().map(|(_, p)| p.clone()).collect();
                     timing.n_candidates=ann_paths.len();
-                    for &m in &lambdas {
-                        for (prior, _, _) in &priors {
+                    for &m in lambdas {
+                        for (prior, _, _) in priors {
                             let identification_timer=std::time::Instant::now();
-                            layers.push(identify_locus(l, &graph, &ann_paths, &[], m, prior, &em, &seg_lens, exonic_len, &lp, &background_q[li], channels[li].as_ref(), true, &[], 0.0));
+                            layers.push(identify_locus(l, &graph, &ann_paths, &[], m, prior, &em, &seg_lens, exonic_len, lp, &bg_q, channel.as_ref(), true, &[], 0.0));
                             timing.identification_micros+=identification_timer.elapsed().as_micros(); timing.identification_runs+=1;
                         }
                     }
@@ -3501,7 +4087,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                         // Column generation: seed with the annotated transcripts, price at the fit.
                         let n_total: f64 = l.classes.iter().map(|c| c.count).sum();
                         let bic0 = 0.5 * n_total.max(1.0).ln() * lambdas.iter().cloned().fold(f64::INFINITY, f64::min) * a.over_cap_lambda_scale;
-                        let mut ctx = match channels[li].as_ref() {Some(channel)=>PricingCtx::new_with_channel(&l.graph,&l.classes,&em,channel),None=>PricingCtx::new(&l.graph, &l.classes, &em)};
+                        let mut ctx = match channel.as_ref() {Some(ch)=>PricingCtx::new_with_channel(&l.graph,&l.classes,&em,ch),None=>PricingCtx::new(&l.graph, &l.classes, &em)};
                         if let Some(ref allowed) = phased_allowed {
                             let pairs_vec: Vec<_> = allowed.iter().copied().collect();
                             ctx = ctx.with_phased_pairs(&pairs_vec);
@@ -3568,10 +4154,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             timing.n_candidates=paths.len();
             if paths.is_empty() {
                 if a.identify {
-                    for &m in &lambdas {
-                        for (prior,_,_) in &priors {
+                    for &m in lambdas {
+                        for (prior,_,_) in priors {
                             let identification_timer=std::time::Instant::now();
-                            layers.push(identify_locus(l,&graph,&paths,&[],m,prior,&em,&seg_lens,exonic_len,&lp,&background_q[li],channels[li].as_ref(),use_colgen, &[], 0.0));
+                            layers.push(identify_locus(l,&graph,&paths,&[],m,prior,&em,&seg_lens,exonic_len,lp,&bg_q,channel.as_ref(),use_colgen, &[], 0.0));
                             timing.identification_micros+=identification_timer.elapsed().as_micros(); timing.identification_runs+=1;
                         }
                     }
@@ -3687,7 +4273,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             }
             let mut selection_cache=SelectionCache::new(&lik,sel_cfg.em);
             timing.selection_setup_micros+=setup_timer.elapsed().as_micros();
-            for &m in &lambdas {
+            for &m in lambdas {
                 for (prior, factor, bonus) in priors.iter().map(|(n, f, b)| (n.as_str(), *f, *b)) {
                     let selection_timer=std::time::Instant::now();
                     let mut pen = PenaltyConfig { lambda0: bic.lambda0 * m * lambda_scale, annotated_factor: factor, annotated_bonus: bonus, ..bic }.penalties(&novelty);
@@ -3753,410 +4339,126 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     }
                     if a.identify {
                         let identification_timer=std::time::Instant::now();
-                        layers.push(identify_locus(l, &graph, &paths, &sel.support, m, prior, &em, &seg_lens, exonic_len, &lp, &background_q[li], channels[li].as_ref(), false, &ell, novel_prior_shift));
+                        layers.push(identify_locus(l, &graph, &paths, &sel.support, m, prior, &em, &seg_lens, exonic_len, lp, &bg_q, channel.as_ref(), false, &ell, novel_prior_shift));
                         timing.identification_micros+=identification_timer.elapsed().as_micros(); timing.identification_runs+=1;
                     }
                 }
             }
             (calls, layers, (l.spec.id.clone(), l.n_paths, false), colgen_row, objs, cand_rows)
             };
-            let result=compute();
-            timing.total_micros=timer.elapsed().as_micros();
-            let done=completed.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
-            solve_pb.inc(1);
-            let columns=result.4.iter().map(|r|r.n_candidates).max().unwrap_or(0);
-            tracing::debug!(locus=%loci[li].spec.id,classes=loci[li].classes.len(),columns,seconds=timer.elapsed().as_secs_f64(),"locus solve completed");
-            if done%1000==0 || done==loci.len() { tracing::info!(completed=done,total=loci.len(),elapsed_seconds=t_solve.elapsed().as_secs_f64(),"locus solve progress"); }
-            if timing.total_micros>=30_000_000 {
-                tracing::info!(locus=%loci[li].spec.id,classes=loci[li].classes.len(),graph_paths=loci[li].n_paths,columns=timing.n_candidates,
+            let result = compute();
+            timing.total_micros = timer.elapsed().as_micros();
+            let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            solve_pb_ref.inc(1);
+            let columns = result.4.iter().map(|r| r.n_candidates).max().unwrap_or(0);
+            tracing::debug!(locus=%l.spec.id,classes=l.classes.len(),columns,seconds=timer.elapsed().as_secs_f64(),"locus solve completed");
+            if done % 1000 == 0 || done == n_total_loci { tracing::info!(completed=done,total=n_total_loci,elapsed_seconds=t_solve.elapsed().as_secs_f64(),"locus solve progress"); }
+            if timing.total_micros >= 30_000_000 {
+                tracing::info!(locus=%l.spec.id,classes=l.classes.len(),graph_paths=l.n_paths,columns=timing.n_candidates,
                     total_seconds=timing.total_micros as f64/1e6,candidate_seconds=timing.candidate_generation_micros as f64/1e6,
                     selection_setup_seconds=timing.selection_setup_micros as f64/1e6,selection_seconds=timing.support_selection_micros as f64/1e6,
                     identification_seconds=timing.identification_micros as f64/1e6,"slow locus completed");
             }
-            (li,result,timing)
+            Ok(DoneItem {
+                idx,
+                locus_id: l.spec.id.clone(),
+                n_classes: l.classes.len(),
+                n_paths: l.n_paths,
+                is_unannotated: l.annotated_paths.is_empty(),
+                result,
+                timing,
+            })
+        };
+
+        let rx_work_ref = &rx_work;
+        let solve_one_ref = &solve_one;
+        rayon::scope(|rscope| {
+            for _ in 0..n_workers {
+                let tx = tx_done.clone();
+                rscope.spawn(move |_| loop {
+                    let item = match rx_work_ref.lock().unwrap().recv() {
+                        Ok(item) => item,
+                        Err(_) => break,
+                    };
+                    let out = match item {
+                        WorkItem::Heavy(idx, locus) => solve_one_ref(idx, locus),
+                        WorkItem::Raw(idx, raw) => serde_json::from_str::<BuiltLocus>(&raw)
+                            .with_context(|| format!("{}:{}: invalid locus JSON", loci_path_ref.display(), idx + 1))
+                            .and_then(|locus| solve_one_ref(idx, locus)),
+                    };
+                    let is_err = out.is_err();
+                    if tx.send(out).is_err() || is_err {
+                        break;
+                    }
+                });
+            }
         });
-    let errors=export_errors.into_inner().map_err(|_|anyhow::anyhow!("problem-export error collector poisoned"))?;
-    anyhow::ensure!(errors.is_empty(),"{}",errors.join("; "));
-    tagged.sort_by_key(|&(li, _, _)| li);
-    let (results,timings):(Vec<LocusResult>,Vec<LocusTiming>) = tagged.into_iter().map(|(_,r,t)|(r,t)).unzip();
-    solve_pb.finish_and_clear();
-    if !a.emit_candidates_only {
-        crate::ui::step_done(
-            "Solved loci",
-            &format!(
-                "{} loci ({})",
-                crate::ui::fmt_int(results.len() as u64),
-                crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
-            ),
-        );
-    }
-    tracing::info!("solved {} loci in {:.1}s (setup took {:.1}s)", results.len(), t_solve.elapsed().as_secs_f64(), t_start.elapsed().as_secs_f64() - t_solve.elapsed().as_secs_f64());
+        drop(tx_done);
 
-    if a.emit_candidates_only {
-        let mut cw = BufWriter::new(File::create(format!("{}.candidates.tsv", a.out.display()))?);
-        write!(cw, "locus\tchrom\tstrand\tpath\tis_annotated\tis_multiexon\tell")?;
-        for name in crate::novel_prior::FEATURE_NAMES { write!(cw, "\t{name}")?; }
-        writeln!(cw, "\texons")?;
-        let mut n_cand = 0usize;
-        for (_, _, _, _, _, cand_rows) in &results {
-            for c in cand_rows {
-                write!(cw, "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}", c.locus, c.chrom, c.strand, c.path,
-                    c.feat.is_annotated, c.feat.is_multiexon, c.ell)?;
-                for v in &c.feat.values {
-                    if v.is_finite() { write!(cw, "\t{v:.6}")?; } else { write!(cw, "\tNA")?; }
-                }
-                writeln!(cw, "\t{}", c.exons)?;
-                n_cand += 1;
-            }
-        }
-        cw.flush()?;
-        return Ok(serde_json::json!({"loci": results.len(), "candidates_emitted": n_cand, "candidates_only": true}));
-    }
-
-    {
-        let mut out=BufWriter::new(File::create(format!("{}.timing.tsv",a.out.display()))?);
-        writeln!(out,"locus\tn_classes\tn_graph_paths\tn_candidates\tselection_runs\tidentification_runs\tcandidate_generation_micros\tselection_setup_micros\tsupport_selection_micros\tidentification_micros\tother_micros\ttotal_micros")?;
-        for (l,t) in loci.iter().zip(&timings) {
-            writeln!(out,"{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",l.spec.id,l.classes.len(),l.n_paths,t.n_candidates,t.selection_runs,t.identification_runs,t.candidate_generation_micros,t.selection_setup_micros,t.support_selection_micros,t.identification_micros,t.other_micros(),t.total_micros)?;
-        }
-        out.flush()?;
-    }
-
-    {
-        let mut ow = BufWriter::new(File::create(format!("{}.objective.tsv", a.out.display()))?);
-        writeln!(ow, "locus\tlambda\tprior\tpenalized\tloglik\tn_selected\tn_candidates\tfit_converged\tfit_optimality_gap\tfit_iters\tsearch_nonconverged\tsearch_max_gap\tsearch_bound_decisions\tinitial_fit_reused\tfit_status")?;
-        for r in results.iter().flat_map(|r| r.4.iter()) {
-            writeln!(ow, "{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{:.10}\t{}\t{}\t{:.10}\t{}\t{}\t{}", r.locus, r.lambda, r.prior, r.penalized, r.loglik, r.n_selected, r.n_candidates,r.fit_converged,r.fit_optimality_gap,r.fit_iters,r.search_nonconverged,r.search_max_gap,r.search_bound_decisions,r.initial_fit_reused,r.fit_status())?;
-        }
-        ow.flush()?;
-    }
-
-    let mut tsv = BufWriter::new(File::create(format!("{}.paths.tsv", a.out.display()))?);
-    writeln!(tsv, "locus\tchrom\tstrand\tlambda\tprior\tpath\ttheta\tnovel_junctions\tnovel_ends\tannotated_id\tn_compatible\texons")?;
-    let mut skipped = BufWriter::new(File::create(format!("{}.loci.tsv", a.out.display()))?);
-    writeln!(skipped, "locus\tn_paths\tskipped")?;
-    let use_clean_names = a.clean_names && lambdas.len() == 1 && priors.len() == 1 && a.identify;
-    let mut gtfs: std::collections::BTreeMap<(String, String), BufWriter<File>> = Default::default();
-    let gtf_path_for = |key: &(String, String)| -> String {
-        if use_clean_names {
-            if key.1.ends_with("-rep") {
-                return format!("{}.gtf", a.out.display());
-            } else if key.1.ends_with("-id") {
-                return format!("{}.identified.gtf", a.out.display());
-            } else if key.1.ends_with("-fam") {
-                return format!("{}.all_members.gtf", a.out.display());
-            }
-        }
-        format!("{}.lambda{}.{}.gtf", a.out.display(), key.0, key.1)
-    };
-    let open_gtf = |gtfs: &mut std::collections::BTreeMap<(String, String), BufWriter<File>>, key: (String, String)| -> anyhow::Result<()> {
-        if !gtfs.contains_key(&key) {
-            let f = File::create(gtf_path_for(&key))?;
-            gtfs.insert(key, BufWriter::new(f));
-        }
+        let reader_res = reader_handle.join().map_err(|_| anyhow::anyhow!("streaming loci reader thread panicked"))?;
+        let writer_res = writer_handle.join().map_err(|_| anyhow::anyhow!("streaming loci writer thread panicked"))?;
+        reader_res?;
+        writer_res?;
         Ok(())
-    };
-    for &lambda in &lambdas {
-        for (prior,_,_) in &priors {
-            if !use_clean_names {
-                open_gtf(&mut gtfs,(lambda.to_string(),prior.clone()))?;
-            }
-            if a.identify {
-                for tier in ["id","rep","fam"] { open_gtf(&mut gtfs,(lambda.to_string(),format!("{prior}-{tier}")))?; }
-            }
-        }
-    }
-    if results.iter().any(|r| r.3.is_some()) {
-        let mut cw = BufWriter::new(File::create(format!("{}.colgen.tsv", a.out.display()))?);
-        writeln!(cw, "locus\tn_paths\tn_columns\tn_annotated\trounds\tpricing_calls\tmax_states\ttruncated\tfinal_gap\tbest_rejected_gain\trepaired\tmicros\ttermination\tfinal_gap_valid\tmaster_nonconverged\tmaster_max_gap\tfinal_master_converged\tfinal_master_gap\tmatrix_micros\tmaster_micros\tpricing_micros")?;
-        for r in results.iter().filter_map(|r| r.3.as_ref()) {
-            writeln!(
-                cw,
-                "{}\t{:.6e}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{:.10}\t{}\t{:.10}\t{}\t{}\t{}",
-                r.locus, r.n_paths, r.n_columns, r.n_annotated, r.rounds, r.pricing_calls, r.max_states, r.truncated, r.final_gap, r.best_rejected_gain, r.repaired, r.micros, r.termination, r.final_gap_valid,
-                r.master_nonconverged,r.master_max_gap,r.final_master_converged,r.final_master_gap,r.matrix_micros,r.master_micros,r.pricing_micros
-            )?;
-        }
-        cw.flush()?;
-    }
-    if a.colgen_dump_columns {
-        let mut cw = BufWriter::new(File::create(format!("{}.columns.tsv", a.out.display()))?);
-        writeln!(cw, "locus\tpath")?;
-        for r in results.iter().filter_map(|r| r.3.as_ref()) {
-            for p in &r.columns {
-                writeln!(cw, "{}\t{}", r.locus, p)?;
-            }
-        }
-        cw.flush()?;
-    }
-    for (calls, _, (id, np, sk), _, _, _) in &results {
-        writeln!(skipped, "{id}\t{np}\t{sk}")?;
-        for c in calls {
-            if !use_clean_names {
-                let key = (format!("{}", c.lambda), c.prior.clone());
-                open_gtf(&mut gtfs, key.clone())?;
-                let w = gtfs.get_mut(&key).unwrap();
-                let tid = tid_of(&c.locus, &c.path);
-                let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
-                writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\";", c.chrom, s0 + 1, e0, c.strand, c.locus, tid, c.theta)?;
-                for (s, e) in &c.exons {
-                    writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
-                }
-            }
-            writeln!(
-                tsv,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{:.1}\t{}",
-                c.locus,
-                c.chrom,
-                c.strand,
-                c.lambda,
-                c.prior,
-                c.path.0.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("-"),
-                c.theta,
-                c.novel_junctions,
-                c.novel_ends,
-                c.annotated_id.clone().unwrap_or_else(|| ".".into()),
-                c.n_compatible,
-                c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",")
-            )?;
-        }
-    }
-    tsv.flush()?;
+    })?;
+    let errors = export_errors.into_inner().map_err(|_| anyhow::anyhow!("problem-export error collector poisoned"))?;
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
 
-    // r2dev_12: per-candidate feature table for training the prior (one row per candidate path).
-    if a.emit_candidates {
-        let mut cw = BufWriter::new(File::create(format!("{}.candidates.tsv", a.out.display()))?);
-        write!(cw, "locus\tchrom\tstrand\tpath\tis_annotated\tis_multiexon\tell")?;
-        for name in crate::novel_prior::FEATURE_NAMES { write!(cw, "\t{name}")?; }
-        writeln!(cw, "\texons")?;
-        for (_, _, _, _, _, cand_rows) in &results {
-            for c in cand_rows {
-                write!(cw, "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}", c.locus, c.chrom, c.strand, c.path,
-                    c.feat.is_annotated, c.feat.is_multiexon, c.ell)?;
-                for v in &c.feat.values {
-                    if v.is_finite() { write!(cw, "\t{v:.6}")?; } else { write!(cw, "\tNA")?; }
-                }
-                writeln!(cw, "\t{}", c.exons)?;
-            }
-        }
-        cw.flush()?;
+    solve_pb.finish_and_clear();
+    if let Some(mut cw) = cand_writer { cw.flush()?; }
+    if a.emit_candidates_only {
+        return Ok(serde_json::json!({"loci": ctrs.n_loci, "candidates_emitted": ctrs.n_cand, "candidates_only": true}));
     }
-
-    let mut reported_total = 0usize;
-    let mut reported_annotated = 0usize;
-    let mut reported_novel = 0usize;
-    let mut families_reported = 0usize;
-    if a.identify {
-        let mut counts = std::collections::BTreeMap::new();
-        for &lambda in &lambdas {
-            for (prior,_,_) in &priors {
-                let key = format!("lambda{lambda}.{prior}");
-                let counts_path = if use_clean_names {
-                    format!("{}.counts.tsv", a.out.display())
-                } else {
-                    format!("{}.{}.counts.tsv", a.out.display(), key)
-                };
-                let mut file = BufWriter::new(File::create(counts_path)?);
-                writeln!(file, "transcript_id\tassigned_read_count\tquantification_target\tfamily_id\tlocus\ttheta\ttheta_lo\ttheta_hi\tinterval_delta\tinterval_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap\tmerged_end_variant_ids")?;
-                counts.insert(key, file);
-            }
-        }
-        let mut mtsv = BufWriter::new(File::create(format!("{}.mass.tsv", a.out.display()))?);
-        writeln!(mtsv, "locus\tlambda\tprior\ttotal_modeled_reads\treported_assigned_reads\tunreported_assigned_reads\tbackground_assigned_reads\tunexplained_reads\teps\tfit_converged\tfit_optimality_gap\tnuisance_nonconverged\tnuisance_max_gap\tfit_status")?;
-        let mut atsv = BufWriter::new(File::create(format!("{}.abundance.tsv", a.out.display()))?);
-        writeln!(atsv, "transcript_id\tlocus\tlambda\tprior\ttheta\tassigned_read_count\ttier\tfamily_id\tquantification_target\tmerged_into")?;
-        let mut itsv = BufWriter::new(File::create(format!("{}.identify.tsv", a.out.display()))?);
-        writeln!(itsv, "locus\tchrom\tstrand\tlambda\tprior\tpath\tannotated_id\tin_selection\texcluded\ttier\tevidence\tlrt\tdelta\ttheta\ttheta_reported\ttheta_lo\ttheta_hi\tn_compatible\tn_unique\tnovel_junctions\tnovel_ends\tunconfirmed_ends\tfamily\tover_cap\texons\tlrt_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap")?;
-        let mut ftsv = BufWriter::new(File::create(format!("{}.families.tsv", a.out.display()))?);
-        writeln!(ftsv, "locus\tlambda\tprior\tfamily\tmembers\trepresentative\tjoint_lrt\treported\ttheta\tassigned_read_count\ttheta_lo\ttheta_hi\tquantification_target\tlrt_scope\tinterval_status\tinterval_nonconverged_fits\tinterval_max_optimality_gap")?;
-        let mut etsv = BufWriter::new(File::create(format!("{}.ends.tsv", a.out.display()))?);
-        writeln!(etsv, "locus\tlambda\tprior\tseg\tis_start\tn\tn_polya\texpected\texpected_polya\tratio\tconfirmed")?;
-        let unannotated_loci: FxHashSet<&str> = loci.iter()
-            .filter(|l| l.annotated_paths.is_empty())
-            .map(|l| l.spec.id.as_str())
-            .collect();
-        for (_, layers, _, _, _, _) in &results {
-            for lo in layers {
-                let mass = &lo.mass;
-                writeln!(mtsv, "{}\t{}\t{}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.10}\t{}\t{:.10}\t{}", mass.locus,mass.lambda,mass.prior,mass.total,mass.reported,mass.unreported,mass.background,mass.unexplained,mass.eps,mass.fit_converged,mass.fit_optimality_gap,mass.nuisance_nonconverged,mass.nuisance_max_gap,mass.fit_status)?;
-                let (dedup_suppressed, dedup_extra, dedup_merged, dedup_merged_into) = if a.dedup_end_variants {
-                    dedup_reported(
-                        &lo.calls,
-                        a.end_cluster_tol,
-                        a.end_min_dist.round() as i64,
-                        denovo_run && unannotated_loci.contains(mass.locus.as_str()),
-                    )
-                } else {
-                    (std::collections::HashSet::new(), std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new())
-                };
-                for (ci, c) in lo.calls.iter().enumerate() {
-                    // r2dev_09 change 2: a suppressed row is no longer skipped outright. It is still
-                    // dropped from the reported outputs (counts.tsv, -id.gtf, -rep.gtf, identify.tsv —
-                    // 08 behaviour: its mass rides on the keeper), but it IS written to the abundance
-                    // ledger with its OWN full-fit count and to -fam.gtf so the full-fit member ledger
-                    // stays complete. `merged_into` names the keeper whose reported count absorbed it.
-                    let is_suppressed = dedup_suppressed.contains(&ci);
-                    let merged_into = if is_suppressed {
-                        dedup_merged_into.get(&ci)
-                            .map(|&seed| tid_of(&lo.calls[seed].locus, &lo.calls[seed].path))
-                            .unwrap_or_else(|| ".".into())
-                    } else {
-                        ".".into()
-                    };
-                    let (extra_assigned, extra_theta) = dedup_extra.get(&ci).copied().unwrap_or((0.0, 0.0));
-                    let reported_assigned = c.assigned_reads_reported + extra_assigned;
-                    let reported_theta = c.theta_reported + extra_theta;
-                    let merged_ids = dedup_merged.get(&ci).map(|v| v.join(",")).unwrap_or_else(|| ".".into());
-                    let tier_name = match c.tier {
-                        TIER_IDENTIFIED => "identified",
-                        TIER_REPRESENTATIVE => "representative",
-                        TIER_MEMBER => "member",
-                        _ => "none",
-                    };
-                    let evidence = match c.tier {
-                        TIER_IDENTIFIED => "discrete",
-                        TIER_REPRESENTATIVE if c.by_share => "read share",
-                        TIER_REPRESENTATIVE if c.n_unique < 1.0 && c.lrt > c.delta => "positional",
-                        TIER_REPRESENTATIVE => "family",
-                        TIER_MEMBER => "member",
-                        _ => ".",
-                    };
-                    let tid = tid_of(&c.locus, &c.path);
-                    let family_id = c.family.map(|f| format!("{}.{}",c.locus,f)).unwrap_or_else(||".".into());
-                    let target = if c.tier == TIER_REPRESENTATIVE { "family" } else { "transcript" };
-                    writeln!(atsv, "{}\t{}\t{}\t{}\t{:.10}\t{:.8}\t{}\t{}\ttranscript\t{}",tid,c.locus,c.lambda,c.prior,c.theta,c.assigned_reads,tier_name,family_id,merged_into)?;
-                    if !is_suppressed && (c.tier == TIER_IDENTIFIED || c.tier == TIER_REPRESENTATIVE || c.catalog_promoted) {
-                        if (c.lambda - lambdas[0]).abs() < 1e-12 && c.prior == priors[0].0 {
-                            reported_total += 1;
-                            if c.annotated_id.is_some() { reported_annotated += 1; } else { reported_novel += 1; }
-                        }
-                        let w = counts.get_mut(&format!("lambda{}.{}",c.lambda,c.prior)).expect("initialized count table");
-                        writeln!(w,"{}\t{:.8}\t{}\t{}\t{}\t{:.10}\t{}\t{}\t{:.10}\tfull_candidate_support_conditional\t{}\t{}\t{:.10}\t{}",tid,reported_assigned,target,family_id,c.locus,reported_theta,interval_decimal(c.theta_lo,8,false),interval_decimal(c.theta_hi,8,true),c.interval_delta,c.interval_status,c.interval_nonconverged_fits,c.interval_max_optimality_gap,merged_ids)?;
-                    }
-                    let (s0, e0) = (c.exons[0].0, c.exons.last().unwrap().1);
-                    let mut attrs = format!(
-                        "gene_id \"{}\"; transcript_id \"{}\"; theta \"{:.6}\"; theta_lo \"{}\"; theta_hi \"{}\"; tier \"{}\"; evidence \"{}\"; lrt \"{:.2}\"; delta \"{:.2}\"; n_unique \"{:.0}\"; annotated_id \"{}\"; family \"{}\";",
-                        c.locus,
-                        tid,
-                        if c.tier == TIER_MEMBER { c.theta } else { reported_theta },
-                        interval_decimal(c.theta_lo,6,false),
-                        interval_decimal(c.theta_hi,6,true),
-                        tier_name,
-                        evidence,
-                        c.lrt,
-                        c.delta,
-                        c.n_unique,
-                        c.annotated_id.clone().unwrap_or_else(|| ".".into()),
-                        c.family.map(|f| format!("{}.{}", c.locus, f)).unwrap_or_else(|| ".".into())
-                    );
-                    attrs.push_str(&format!(" assigned_read_count \"{:.8}\"; quantification_target \"{}\"; interval_target \"{}\"; interval_delta \"{:.10}\"; interval_scope \"full_candidate_support_conditional\";", if c.tier == TIER_MEMBER {c.assigned_reads} else {reported_assigned},target,target,c.interval_delta));
-                    attrs.push_str(&format!(" lrt_scope \"conservative_likelihood_drop_lower_bound\"; interval_status \"{}\"; interval_nonconverged_fits \"{}\"; interval_max_optimality_gap \"{:.10}\"; merged_end_variant_ids \"{}\";",c.interval_status,c.interval_nonconverged_fits,c.interval_max_optimality_gap,merged_ids));
-                    // R3 phase-6a: mark catalog-promoted rows so the reported GTFs identify the tier
-                    // (only ever appended under `--catalog-tier on`; OFF stays byte-identical).
-                    if c.catalog_promoted { attrs.push_str(" catalog_promoted \"true\";"); }
-                    let suffixes: &[&str] = if is_suppressed {
-                        // Suppressed rows are representative-tier; keep them only in the -fam.gtf member
-                        // ledger (so it matches the abundance ledger), drop from the reported -rep/-id.
-                        &["fam"]
-                    } else if c.catalog_promoted {
-                        // R3 phase-6a: a catalog-promoted annotated chain joins the reported set
-                        // (id/rep) at its own fitted ends, alongside the member ledger (fam).
-                        &["id", "rep", "fam"]
-                    } else {
-                        match c.tier {
-                            TIER_IDENTIFIED => &["id", "rep", "fam"],
-                            TIER_REPRESENTATIVE => &["rep", "fam"],
-                            TIER_MEMBER => &["fam"],
-                            _ => &[],
-                        }
-                    };
-                    for suf in suffixes {
-                        let key = (format!("{}", c.lambda), format!("{}-{}", c.prior, suf));
-                        open_gtf(&mut gtfs, key.clone())?;
-                        let w = gtfs.get_mut(&key).unwrap();
-                        writeln!(w, "{}\tisobath\ttranscript\t{}\t{}\t.\t{}\t.\t{}", c.chrom, s0 + 1, e0, c.strand, attrs)?;
-                        for (s, e) in &c.exons {
-                            writeln!(w, "{}\tisobath\texon\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\";", c.chrom, s + 1, e, c.strand, c.locus, tid)?;
-                        }
-                    }
-                    if !is_suppressed {
-                    writeln!(
-                        itsv,
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\tconservative_likelihood_drop_lower_bound\t{}\t{}\t{:.10}",
-                        c.locus,
-                        c.chrom,
-                        c.strand,
-                        c.lambda,
-                        c.prior,
-                        c.path.0.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("-"),
-                        c.annotated_id.clone().unwrap_or_else(|| ".".into()),
-                        c.in_selection,
-                        c.excluded,
-                        tier_name,
-                        evidence,
-                        c.lrt,
-                        c.delta,
-                        c.theta,
-                        c.theta_reported,
-                        interval_decimal(c.theta_lo,4,false),
-                        interval_decimal(c.theta_hi,4,true),
-                        c.n_compatible,
-                        c.n_unique,
-                        c.novel_junctions,
-                        c.novel_ends,
-                        c.unconfirmed_ends,
-                        c.family.map(|f| f.to_string()).unwrap_or_else(|| ".".into()),
-                        c.over_cap,
-                        c.exons.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(","),
-                        c.interval_status, c.interval_nonconverged_fits, c.interval_max_optimality_gap
-                    )?;
-                    }
-                }
-                for f in &lo.families {
-                    if f.reported && (f.lambda - lambdas[0]).abs() < 1e-12 && f.prior == priors[0].0 {
-                        families_reported += 1;
-                    }
-                    writeln!(ftsv, "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.10}\t{:.8}\t{}\t{}\tfamily\tconservative_likelihood_drop_lower_bound\t{}\t{}\t{:.10}", f.locus, f.lambda, f.prior, f.id, f.members, f.representative, f.joint_lrt, f.reported, f.theta, f.assigned_reads, interval_decimal(f.theta_lo,8,false), interval_decimal(f.theta_hi,8,true), f.interval_status, f.interval_nonconverged_fits, f.interval_max_optimality_gap)?;
-                }
-                for e in &lo.ends {
-                    let ratio = if e.expected > 0.0 { e.n / e.expected } else { f64::INFINITY };
-                    writeln!(etsv, "{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{}", e.locus, e.lambda, e.prior, e.seg, e.is_start, e.n, e.n_polya, e.expected, e.expected_polya, ratio, e.confirmed)?;
-                }
-            }
-        }
+    if let Some(mut w) = timing_writer { w.flush()?; }
+    if let Some(mut w) = obj_writer { w.flush()?; }
+    if let Some(mut w) = colgen_writer { w.flush()?; }
+    if let Some(mut w) = columns_writer { w.flush()?; }
+    if let Some(mut w) = tsv { w.flush()?; }
+    if let Some(mut w) = skipped { w.flush()?; }
+    if let Some((mut mtsv, mut atsv, mut itsv, mut ftsv, mut etsv)) = id_writers {
         mtsv.flush()?; atsv.flush()?; itsv.flush()?; ftsv.flush()?; etsv.flush()?;
-        for writer in counts.values_mut() { writer.flush()?; }
     }
-    tsv.flush()?; skipped.flush()?;
+    for writer in counts_writers.values_mut() { writer.flush()?; }
     for writer in gtfs.values_mut() { writer.flush()?; }
+
+    crate::ui::step_done(
+        "Solved loci",
+        &format!(
+            "{} loci ({})",
+            crate::ui::fmt_int(ctrs.n_loci as u64),
+            crate::ui::fmt_secs(t_solve.elapsed().as_secs_f64())
+        ),
+    );
+    tracing::info!("solved {} loci in {:.1}s (setup took {:.1}s)", ctrs.n_loci, t_solve.elapsed().as_secs_f64(), t_start.elapsed().as_secs_f64() - t_solve.elapsed().as_secs_f64());
+
     Ok(serde_json::json!({
         "novel_prior":{"source":novel_prior_source,"model_sha256":novel_prior_model_sha256,
             "identify_shift":novel_prior_shift,"depth_aware":a.novel_prior_depth_aware,
             "features":novel_prior_model.as_ref().map(|m|m.features.len())},
         "locus_jobs":{"requested":a.locus_jobs,"resolved":locus_jobs_resolved,"capacity":locus_jobs_capacity,
-            "thread_budget":thread_budget,"scope":"whole_locus_solves_in_existing_pool; loaded_library_and_calibration_memory_not_bounded"},
-        "slow_loci_ge30_seconds":timings.iter().filter(|t|t.total_micros>=30_000_000).count(),"timing_units":"elapsed_microseconds_per_locus; parallel_locus_times_overlap","cell_jitter_alpha":effective_alpha,"cell_jitter_end_model_calibration":if a.fit_cell_jitter {"all_selected_physical_rows_with_channel"}else{"identity_channel"},"channel_calibration":channel_calibration_summary,"background_eps":noise_eps,"background_polya_rate":background_polya_rate,"loci":loci.len(),"operating_points":lambdas.len()*priors.len(),
-        "reported_total":reported_total,"reported_annotated":reported_annotated,"reported_novel":reported_novel,"families_reported":families_reported,
-        "selection_nonconverged":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected>0 && !r.fit_converged).count(),
-        "selection_no_supported_signal":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0).count(),
-        "selection_infeasible_background_only":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0 && !r.fit_converged).count(),
+            "thread_budget":thread_budget,"scope":"streaming_chunked_whole_locus_solves"},
+        "slow_loci_ge30_seconds":ctrs.slow_loci,"timing_units":"elapsed_microseconds_per_locus; parallel_locus_times_overlap","cell_jitter_alpha":effective_alpha,"cell_jitter_end_model_calibration":if a.fit_cell_jitter {"all_selected_physical_rows_with_channel"}else{"identity_channel"},"channel_calibration":channel_calibration_summary,"background_eps":noise_eps,"background_polya_rate":background_polya_rate,"loci":ctrs.n_loci,"operating_points":lambdas.len()*priors.len(),
+        "reported_total":ctrs.reported_total,"reported_annotated":ctrs.reported_annotated,"reported_novel":ctrs.reported_novel,"families_reported":ctrs.families_reported,
+        "selection_nonconverged":ctrs.selection_nonconverged,
+        "selection_no_supported_signal":ctrs.selection_no_supported_signal,
+        "selection_infeasible_background_only":ctrs.selection_infeasible_background_only,
         "selection_domain":"Nonempty signal support when any signal column is supported; otherwise analytic normalized q-only model. Absence is not compared with the nonempty penalized objective.",
-        "initial_fit_runs":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected>0 && !r.initial_fit_reused).count(),
-        "initial_fit_reuses":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected>0 && r.initial_fit_reused).count(),
-        "initial_analytic_background_evaluations":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0 && !r.initial_fit_reused).count(),
-        "initial_analytic_background_reuses":results.iter().flat_map(|r|&r.4).filter(|r|r.n_selected==0 && r.initial_fit_reused).count(),
+        "initial_fit_runs":ctrs.initial_fit_runs,
+        "initial_fit_reuses":ctrs.initial_fit_reuses,
+        "initial_analytic_background_evaluations":ctrs.initial_analytic_bg_evals,
+        "initial_analytic_background_reuses":ctrs.initial_analytic_bg_reuses,
         "initial_fit_timing_scope":"included_once_per_locus_in_selection_setup_micros",
         "search_nonconverged_scope":"executed_unresolved_fits; cached_initial_fit_counted_once_on_first_use",
-        "search_bound_decisions":results.iter().flat_map(|r|&r.4).map(|r|r.search_bound_decisions).sum::<usize>(),
-        "search_nonconverged_fits":results.iter().flat_map(|r|&r.4).map(|r|r.search_nonconverged).sum::<usize>(),
-        "identification_nonconverged":results.iter().flat_map(|r|&r.1).filter(|r|r.mass.fit_status=="iteration_limit").count(),
-        "identification_no_signal_candidate":results.iter().flat_map(|r|&r.1).filter(|r|r.mass.fit_status=="no_signal_candidate").count(),
-        "identification_infeasible":results.iter().flat_map(|r|&r.1).filter(|r|r.mass.fit_status=="infeasible").count(),
-        "identification_infeasible_background_only":results.iter().flat_map(|r|&r.1).filter(|r|r.mass.fit_status=="infeasible_background_only").count(),
-        "nuisance_nonconverged_fits":results.iter().flat_map(|r|&r.1).map(|r|r.mass.nuisance_nonconverged).sum::<usize>(),
-        "pricing_truncated_loci":results.iter().filter_map(|r|r.3.as_ref()).filter(|r|r.truncated).count(),
-        "pricing_master_nonconverged_fits":results.iter().filter_map(|r|r.3.as_ref()).map(|r|r.master_nonconverged).sum::<usize>(),
-        "skipped_over_path_cap":results.iter().filter(|r|r.2.2).count()
+        "search_bound_decisions":ctrs.search_bound_decisions,
+        "search_nonconverged_fits":ctrs.search_nonconverged_fits,
+        "identification_nonconverged":ctrs.id_nonconverged,
+        "identification_no_signal_candidate":ctrs.id_no_signal,
+        "identification_infeasible":ctrs.id_infeasible,
+        "identification_infeasible_background_only":ctrs.id_infeasible_bg_only,
+        "nuisance_nonconverged_fits":ctrs.nuisance_nonconverged,
+        "pricing_truncated_loci":ctrs.pricing_truncated,
+        "pricing_master_nonconverged_fits":ctrs.pricing_master_nonconverged,
+        "skipped_over_path_cap":ctrs.skipped_over_cap
     }))
 }
 

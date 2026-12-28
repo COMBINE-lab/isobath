@@ -585,7 +585,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                 }
                 let sq = fetch_seq!(&loci[li], &reads);
                 batch.push((loci[li].clone(), reads, sq));
-                if batch.len() >= 256 {
+                if batch.len() >= 64 {
                     flush_batch!();
                 }
             }
@@ -623,7 +623,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     n_novel_assigned += nreads.len();
                     let sq = fetch_seq!(&spec, &nreads);
                     batch.push((spec, nreads, sq));
-                    if batch.len() >= 256 {
+                    if batch.len() >= 64 {
                         flush_batch!();
                     }
                 }
