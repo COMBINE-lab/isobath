@@ -4295,7 +4295,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                             }
                         }
                     }
-                    let sel = selection_cache.select_forced(&pen, sel_cfg, &forced);
+                    let sel = selection_cache.select_forced_with_paths(&pen, sel_cfg, &forced, Some(&paths));
                     timing.support_selection_micros+=selection_timer.elapsed().as_micros(); timing.selection_runs+=1;
                     objs.push(ObjRow {
                         locus: l.spec.id.clone(),

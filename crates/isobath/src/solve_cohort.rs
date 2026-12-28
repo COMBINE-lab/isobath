@@ -18,7 +18,7 @@ use isobath_likelihood::{graph_walk_noise, CellJitterChannel, EndModel, LikMatri
 use isobath_locus::cohort::{group_cohort_loci, CohortLocus};
 use isobath_locus::BuiltLocus;
 use isobath_reads::ReadClass;
-use isobath_solve::cohort_solve::{cohort_identify, cohort_select};
+use isobath_solve::cohort_solve::{apply_replicate_map_em, cohort_identify, cohort_select_with_paths};
 use isobath_solve::colgen::{generate_columns, ColgenConfig};
 use isobath_solve::pricing::{PriceConfig, PricingCtx};
 use isobath_solve::{
@@ -135,6 +135,11 @@ pub struct Args {
     pub end_ratio_floor: f64,
     #[arg(long, default_value_t = 20.0)]
     pub end_ratio_max_calibrated: f64,
+    /// Affinity-gated Dirichlet-MAP EM replicate coupling strength (pseudo-reads at r=1.0; 0 = off).
+    /// Strictly zero coupling when junction-expression or within-locus PSI correlation <= 0.85,
+    /// protecting differential transcript usage across tissues (adapted from Confluence `irls.rs`, MIT License).
+    #[arg(long, default_value_t = 0.0)]
+    pub replicate_coupling: f64,
 }
 
 impl Args {
@@ -225,6 +230,7 @@ impl Args {
         number("novel-min-theta", self.novel_min_theta, 0.0, 1.0)?;
         number("min-unique", self.min_unique, 0.0, f64::MAX)?;
         number("catalog-min-count", self.catalog_min_count, 0.0, f64::MAX)?;
+        number("replicate-coupling", self.replicate_coupling, 0.0, f64::MAX)?;
         Ok(())
     }
 }
@@ -581,13 +587,32 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         "merged cohort loci"
     );
 
+    // 2b. Compute junction-expression + within-locus PSI affinity matrix for optional replicate coupling.
+    let affinity_weights: Vec<Vec<(usize, f64)>> = if a.replicate_coupling > 0.0 && k_samples >= 2 {
+        let (weights, corrs) = compute_cohort_affinity(&cohort_loci, k_samples, a.replicate_coupling);
+        for s in 0..k_samples {
+            for sp in (s + 1)..k_samples {
+                let (r_jxn, r_psi) = corrs[s][sp];
+                let eta = weights[s].iter().find(|&&(j, _)| j == sp).map(|&(_, e)| e).unwrap_or(0.0);
+                tracing::info!(
+                    sample_a = %sample_names[s], sample_b = %sample_names[sp],
+                    r_jxn, r_psi, eta,
+                    "cohort replicate affinity"
+                );
+            }
+        }
+        weights
+    } else {
+        vec![Vec::new(); k_samples]
+    };
+
     // 3. Solve every CohortLocus in parallel.
     let t_solve = std::time::Instant::now();
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let total_loci = cohort_loci.len();
     let cohort_pb = crate::ui::progress_bar(total_loci as u64, "Solving cohort loci", "loci");
     let all_calls: Vec<Vec<CohortCall>> = cohort_loci.par_iter().map(|cl| {
-        let res = solve_one_cohort_locus(cl, &calibs, novel_prior_model.as_ref(), novel_prior_shift, &a);
+        let res = solve_one_cohort_locus(cl, &calibs, novel_prior_model.as_ref(), novel_prior_shift, &affinity_weights, &a);
         let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         cohort_pb.inc(1);
         if done % 2000 == 0 || done == total_loci {
@@ -724,11 +749,104 @@ fn write_gtf_entry(w: &mut impl Write, c: &CohortCall, tid: &str, tier: &str) ->
     Ok(())
 }
 
+fn pearson_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 3 {
+        return 0.0;
+    }
+    let mx = xs[..n].iter().sum::<f64>() / n as f64;
+    let my = ys[..n].iter().sum::<f64>() / n as f64;
+    let (mut num, mut vx, mut vy) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        num += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let den = (vx * vy).sqrt();
+    if den > 1e-12 { (num / den).clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// Compute pairwise sample affinity across expressed splice junctions (`r_jxn` on `ln(1 + reads)`)
+/// and within-locus relative junction proportions (`r_psi` across multi-junction loci, invariant to
+/// gene expression so DTU drops `r_psi`). Returns `(affinity_weights, corr_matrix)` where
+/// `eta > 0` iff BOTH `r_jxn > 0.85` AND `r_psi > 0.85` (adapted from Confluence `irls.rs`, MIT License).
+fn compute_cohort_affinity(
+    cohort_loci: &[CohortLocus],
+    k_samples: usize,
+    tau: f64,
+) -> (Vec<Vec<(usize, f64)>>, Vec<Vec<(f64, f64)>>) {
+    let mut jxn_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+    let mut psi_vecs: Vec<Vec<f64>> = vec![Vec::new(); k_samples];
+
+    for cl in cohort_loci {
+        let graph = SpliceGraph::from_export(&cl.graph);
+        let mut by_jxn: FxHashMap<(SegId, SegId), Vec<f64>> = FxHashMap::default();
+        let mut locus_spliced = vec![0.0f64; k_samples];
+        for s in 0..k_samples {
+            for c in &cl.sample_classes[s] {
+                let mut any_j = false;
+                for w in c.chain.windows(2) {
+                    if matches!(graph.edge_kind(w[0], w[1]), Some(EdgeKind::Junction { .. })) {
+                        any_j = true;
+                        by_jxn
+                            .entry((w[0], w[1]))
+                            .or_insert_with(|| vec![0.0; k_samples])[s] += c.count;
+                    }
+                }
+                if any_j {
+                    locus_spliced[s] += c.count;
+                }
+            }
+        }
+        let multi_jxn = by_jxn.len() >= 2;
+        for counts in by_jxn.values() {
+            let pooled: f64 = counts.iter().sum();
+            if pooled < 5.0 {
+                continue;
+            }
+            for s in 0..k_samples {
+                jxn_vecs[s].push(counts[s].ln_1p());
+            }
+            if multi_jxn && locus_spliced.iter().all(|&t| t >= 5.0) {
+                for s in 0..k_samples {
+                    psi_vecs[s].push((counts[s] / locus_spliced[s]).min(1.0));
+                }
+            }
+        }
+    }
+
+    let mut weights: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k_samples];
+    let mut corrs: Vec<Vec<(f64, f64)>> = vec![vec![(0.0, 0.0); k_samples]; k_samples];
+    for s in 0..k_samples {
+        corrs[s][s] = (1.0, 1.0);
+        for sp in (s + 1)..k_samples {
+            let r_jxn = pearson_corr(&jxn_vecs[s], &jxn_vecs[sp]);
+            let r_psi = if psi_vecs[s].len() >= 5 {
+                pearson_corr(&psi_vecs[s], &psi_vecs[sp])
+            } else {
+                r_jxn
+            };
+            corrs[s][sp] = (r_jxn, r_psi);
+            corrs[sp][s] = (r_jxn, r_psi);
+            let r_min = r_jxn.min(r_psi);
+            if r_min > 0.85 {
+                let eta = tau * ((r_min - 0.85) / 0.15).min(1.0);
+                weights[s].push((sp, eta));
+                weights[sp].push((s, eta));
+            }
+        }
+    }
+    (weights, corrs)
+}
+
 fn solve_one_cohort_locus(
     cl: &CohortLocus,
     calibs: &[SampleCalib],
     novel_prior_model: Option<&crate::novel_prior::NovelPriorModel>,
     novel_prior_shift: f64,
+    affinity_weights: &[Vec<(usize, f64)>],
     a: &Args,
 ) -> Vec<CohortCall> {
     let k_samples = calibs.len();
@@ -998,7 +1116,7 @@ fn solve_one_cohort_locus(
         ..SelectConfig::default()
     };
     let forced: Vec<usize> = (0..paths.len()).filter(|&p| novelty[p].annotated_transcript).collect();
-    let sel = cohort_select(&lik_refs, &pen, sel_cfg, &forced);
+    let sel = cohort_select_with_paths(&lik_refs, &pen, sel_cfg, &forced, Some(&paths));
 
     // Identification candidate set: annotated paths ∪ cohort-selected paths.
     let mut id_paths: Vec<Path> = Vec::new();
@@ -1170,6 +1288,9 @@ fn solve_one_cohort_locus(
         annotated_unique_read: true,
     };
     let mut id = cohort_identify(&id_lik_refs, &id_cands, &id_cfg, a.sample_df_penalty);
+    if a.replicate_coupling > 0.0 && affinity_weights.iter().any(|w| !w.is_empty()) {
+        apply_replicate_map_em(&id_lik_refs, &mut id, affinity_weights, 200);
+    }
 
     // R4.2: BIC-penalized same-intron-chain end-profile rescue for singleton annotated cohort loci.
     if n_total > 0.0 {
@@ -1320,4 +1441,79 @@ fn solve_one_cohort_locus(
     // Suppress unused import warning when EdgeKind is only used conditionally.
     let _ = EdgeKind::Adjacent;
     calls
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+    use isobath_graph::Segment;
+    use isobath_locus::LocusSpec;
+
+    fn mk_dtu_locus(id: &str, c_s0: (f64, f64), c_s1: (f64, f64), c_s2: (f64, f64)) -> CohortLocus {
+        // 4 segments: 0 -> 1 -> 3 (inclusion) and 0 -> 2 -> 3 (alternative exon).
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 100, end: 200 },
+            Segment { id: 1, start: 300, end: 400 },
+            Segment { id: 2, start: 500, end: 600 },
+            Segment { id: 3, start: 700, end: 800 },
+        ]);
+        g.add_edge(0, 1, EdgeKind::Junction { annotated: true });
+        g.add_edge(1, 3, EdgeKind::Junction { annotated: true });
+        g.add_edge(0, 2, EdgeKind::Junction { annotated: true });
+        g.add_edge(2, 3, EdgeKind::Junction { annotated: true });
+        g.add_source(0, true);
+        g.add_sink(3, true);
+        let mk_classes = |(n_a, n_b): (f64, f64)| -> Vec<ReadClass> {
+            vec![
+                ReadClass {
+                    chain: vec![0, 1, 3], polya: true, count: n_a, gstart_q: 100, gend_q: 800,
+                    n_reads: n_a as u32, alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+                ReadClass {
+                    chain: vec![0, 2, 3], polya: true, count: n_b, gstart_q: 100, gend_q: 800,
+                    n_reads: n_b as u32, alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+            ]
+        };
+        CohortLocus {
+            spec: LocusSpec {
+                id: id.into(), chrom: "chr1".into(), strand: '+',
+                start: 100, end: 800, transcripts: vec![],
+            },
+            graph: g.export(),
+            annotated_paths: vec![],
+            annotated_original_exons: None,
+            sample_classes: vec![mk_classes(c_s0), mk_classes(c_s1), mk_classes(c_s2)],
+            sample_n_reads: vec![(c_s0.0 + c_s0.1) as usize, (c_s1.0 + c_s1.1) as usize, (c_s2.0 + c_s2.1) as usize],
+            sample_present: vec![true; 3],
+            junction_seq_meta: None,
+            end_seq_meta: None,
+            phased_junction_pairs: vec![],
+        }
+    }
+
+    #[test]
+    fn affinity_gate_couples_replicates_and_blocks_dtu_condition() {
+        // Sample 0 & 1 are biological replicates (same isoform usage across 6 loci with varied expression).
+        // Sample 2 has identical gene-level expression to Sample 0/1, but inverted isoform ratios (pure DTU!).
+        let loci = vec![
+            mk_dtu_locus("L1", (90.0, 10.0), (88.0, 12.0), (10.0, 90.0)),
+            mk_dtu_locus("L2", (20.0, 80.0), (22.0, 78.0), (80.0, 20.0)),
+            mk_dtu_locus("L3", (180.0, 20.0), (175.0, 25.0), (20.0, 180.0)),
+            mk_dtu_locus("L4", (40.0, 160.0), (44.0, 156.0), (160.0, 40.0)),
+            mk_dtu_locus("L5", (450.0, 50.0), (440.0, 60.0), (50.0, 450.0)),
+            mk_dtu_locus("L6", (15.0, 85.0), (14.0, 86.0), (85.0, 15.0)),
+        ];
+        let (weights, corrs) = compute_cohort_affinity(&loci, 3, 5.0);
+        // Samples 0 & 1 (replicates): high r_jxn & r_psi -> coupled!
+        assert!(corrs[0][1].0 > 0.95 && corrs[0][1].1 > 0.95);
+        assert!(weights[0].iter().any(|&(sp, eta)| sp == 1 && eta > 3.5));
+        assert!(weights[1].iter().any(|&(sp, eta)| sp == 0 && eta > 3.5));
+        // Sample 2 (pure DTU despite identical gene totals): r_psi strongly negative -> strictly ZERO coupling!
+        assert!(corrs[0][2].1 < 0.0, "DTU pair must have negative PSI correlation, got {:?}", corrs[0][2]);
+        assert!(weights[2].is_empty(), "DTU sample must receive strictly zero replicate coupling");
+        assert!(weights[0].iter().all(|&(sp, _)| sp != 2));
+    }
 }

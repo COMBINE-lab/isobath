@@ -56,6 +56,10 @@ isobath solve-cohort -s samples.tsv -o cohort_out/uhrr_3plat -t 16
 
 For high-depth or noisy multi-platform cohorts where higher discovery stringency is desired, you can raise `--lambda` (for example `--lambda 256` instead of the default `64`).
 
+### Optional affinity-gated replicate coupling
+
+By default (`--replicate-coupling 0`), every sample's abundance simplex is fitted completely independently via MLE to guarantee zero shrinkage bias across tissues or conditions. For cohorts containing biological replicates (or matched cross-platform libraries of the same RNA), pass `--replicate-coupling 5.0` to apply Dirichlet-MAP EM shrinkage strictly between sample pairs whose junction-expression correlation (`r_jxn`) and within-locus relative junction-proportion correlation (`r_psi`) **both** exceed `0.85`. Distinct tissues or conditions with differential transcript usage (`r_psi <= 0.85`) automatically receive strictly zero coupling (adapted from [Confluence](https://github.com/allthingsgenome/confluence), MIT License).
+
 ## Cohort outputs
 
 `solve-cohort` writes a unified cohort annotation and matched per-sample matrices (see [Output files](/isobath/reference/output/) for full schemas):

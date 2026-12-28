@@ -98,6 +98,7 @@ Joint multi-sample and cross-platform cohort discovery and per-sample quantifica
 | `--sample-df-penalty <FLOAT>` | `0.5` | Extra identification threshold penalty (nats) per additional compatible sample. |
 | `--phase-junction-pairs <BOOL>` | `true` | Enforce pooled pairwise consecutive-junction phasing. |
 | `--novel-min-theta <FLOAT>` | `0.01` | Minimum signal fraction (pooled or max-sample) for novel reported calls. |
+| `--replicate-coupling <FLOAT>` | `0.0` | Optional affinity-gated Dirichlet-MAP EM replicate coupling strength (pseudo-reads at `r = 1.0`, e.g. `5.0`; strictly zero coupling whenever `r_jxn <= 0.85` or `r_psi <= 0.85`). |
 
 ## `isobath train-prior`
 
