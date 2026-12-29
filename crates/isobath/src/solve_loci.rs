@@ -313,6 +313,19 @@ pub struct Args {
     /// (adapted from Confluence `FastaPriors`, MIT License; Beaudoing et al. 2000; Tian et al. 2005).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub pas_priors: bool,
+    /// v0.4: model an explicit uniform-span, non-poly(A) unspliced gene-body pre-mRNA component
+    /// inside multi-exon locus mixtures (selection, identification, and quantification) whenever
+    /// intronic unspliced reads are present, and decouple global contamination `eps` from
+    /// intron-overlapping unspliced reads.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub pre_mrna_model: bool,
+    /// v0.4: routing for unannotated loci (`annotated_paths.is_empty()`) in guided runs:
+    /// "legacy" keeps guided prior/lambda; "auto" uses the annotation-free prior and `over_cap=1`
+    /// on unannotated loci and lowers lambda to `<= 16` when the annotation is sparse (>= 15% of
+    /// expressed loci unannotated); "denovo" always uses the annotation-free prior, `over_cap=1`,
+    /// and `lambda <= 16` on unannotated loci.
+    #[arg(long, default_value = "legacy")]
+    pub unannotated_locus_mode: String,
     /// R4 WS2: constrain candidate enumeration and column-generation pricing to pairwise-phased
     /// consecutive junction pairs (observed in >= --min-phase-pair-reads reads or annotated).
     /// Eliminates chimeric junction recombinations and accelerates ONT loci. Default false = R3 bit-identical.
@@ -531,6 +544,10 @@ impl Args {
             let value = self.identify_delta.parse().context("--identify-delta expects bic, ebic, or a nonnegative multiplier")?;
             number("identify-delta",value,0.0,f64::MAX)?;
         }
+        anyhow::ensure!(
+            matches!(self.unannotated_locus_mode.as_str(), "legacy" | "auto" | "denovo"),
+            "--unannotated-locus-mode must be legacy, auto, or denovo"
+        );
         self.explicit_end_model()?;
         Ok(())
     }
@@ -764,6 +781,187 @@ pub fn estimate_noise_eps(loci: &[BuiltLocus], min_reads: usize) -> (f64, usize)
     }
     fracs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     (fracs[fracs.len() / 2].clamp(0.005, 0.5), fracs.len())
+}
+
+/// Background weight estimate decoupled from unspliced intronic pre-mRNA: on multi-exon
+/// single-isoform calibration loci, unspliced reads incompatible with the spliced reference path
+/// whose genomic span overlaps an intron of `ref_path` (intronic / exon-intron nascent pre-mRNA)
+/// are tracked separately rather than counted as splice/alignment contamination `bad`. Non-intronic
+/// mismatches still count toward `bad`, leaving clean exonic libraries unchanged. Returns
+/// `(eps, n_loci, median_pre_mrna_frac)`.
+pub fn estimate_noise_eps_decoupled(loci: &[BuiltLocus], min_reads: usize) -> (f64, usize, f64) {
+    let targets = crate::calibration::calibration_targets(loci, min_reads);
+    let mut fracs: Vec<f64> = Vec::new();
+    let mut pre_fracs: Vec<f64> = Vec::new();
+    for (li, ref_path) in &targets {
+        let l = &loci[*li];
+        let path = ref_path;
+        let graph = SpliceGraph::from_export(&l.graph);
+        let forward = l.spec.strand == '+';
+        let seg_coords: FxHashMap<SegId, (i64, i64)> =
+            l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
+        let mut ref_introns: Vec<(i64, i64)> = Vec::new();
+        for w in path.0.windows(2) {
+            if matches!(graph.edge_kind(w[0], w[1]), Some(isobath_graph::EdgeKind::Junction { .. })) {
+                if let (Some(&(s0, e0)), Some(&(s1, e1))) = (seg_coords.get(&w[0]), seg_coords.get(&w[1])) {
+                    let (d, a) = if forward { (e0, s1) } else { (e1, s0) };
+                    if d < a {
+                        ref_introns.push((d, a));
+                    }
+                }
+            }
+        }
+        let path_ext: Path = if path.0.is_empty() {
+            path.clone()
+        } else {
+            let mut left_rev: Vec<SegId> = Vec::new();
+            let mut cur = path.first();
+            while let Some(prev) = graph.adjacent_prev(cur) {
+                cur = prev;
+                left_rev.push(cur);
+            }
+            let mut right_fwd: Vec<SegId> = Vec::new();
+            let mut cur = path.last();
+            while let Some(next) = graph.adjacent_next(cur) {
+                cur = next;
+                right_fwd.push(cur);
+            }
+            if left_rev.is_empty() && right_fwd.is_empty() {
+                path.clone()
+            } else {
+                let mut v = Vec::with_capacity(left_rev.len() + path.0.len() + right_fwd.len());
+                v.extend(left_rev.iter().rev().copied());
+                v.extend_from_slice(&path.0);
+                v.extend_from_slice(&right_fwd);
+                Path(v)
+            }
+        };
+        let (mut n_all, mut n_non_intronic, mut bad, mut n_pre) = (0.0, 0.0, 0.0, 0.0);
+        for c in &l.classes {
+            n_all += c.count;
+            let ok = std::iter::once(&c.chain).chain(c.alts.iter()).any(|ch| path_ext.contains_chain(ch));
+            if ok {
+                n_non_intronic += c.count;
+            } else {
+                let is_spliced = c.chain.windows(2).any(|w| {
+                    matches!(graph.edge_kind(w[0], w[1]), Some(isobath_graph::EdgeKind::Junction { .. }))
+                });
+                let overlaps_ref_intron = if !is_spliced && !ref_introns.is_empty() {
+                    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+                    for s in &c.chain {
+                        if let Some(&(s0, e0)) = seg_coords.get(s) {
+                            lo = lo.min(s0);
+                            hi = hi.max(e0);
+                        }
+                    }
+                    lo < hi && ref_introns.iter().any(|&(d, a)| lo < a && hi > d)
+                } else {
+                    false
+                };
+                if overlaps_ref_intron {
+                    n_pre += c.count;
+                } else {
+                    n_non_intronic += c.count;
+                    bad += c.count;
+                }
+            }
+        }
+        if n_all > 0.0 {
+            pre_fracs.push(n_pre / n_all);
+        }
+        if n_non_intronic >= 5.0 {
+            fracs.push(bad / n_non_intronic);
+        }
+    }
+    let pre_med = if pre_fracs.is_empty() {
+        0.0
+    } else {
+        pre_fracs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        pre_fracs[pre_fracs.len() / 2]
+    };
+    if fracs.is_empty() {
+        return (0.02, 0, pre_med);
+    }
+    fracs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (fracs[fracs.len() / 2].clamp(0.005, 0.5), fracs.len(), pre_med)
+}
+
+/// Build the normalized uniform-span, non-poly(A) unspliced pre-mRNA likelihood column for a
+/// multi-exon locus. Returns `None` if the locus has no splice junctions or fewer than 2.0
+/// unspliced intronic / exon-intron boundary reads (so clean poly(A) mRNA loci are untouched).
+fn pre_mrna_column(l: &BuiltLocus, graph: &SpliceGraph, em: &EndModel) -> Option<Vec<f64>> {
+    if l.classes.is_empty() || l.graph.segments.is_empty() {
+        return None;
+    }
+    let forward = l.spec.strand == '+';
+    let seg_coords: FxHashMap<SegId, (i64, i64)> =
+        l.graph.segments.iter().map(|s| (s.id, (s.start, s.end))).collect();
+    let mut introns: Vec<(i64, i64)> = Vec::new();
+    for &(u, v, kind) in &l.graph.edges {
+        if matches!(kind, isobath_graph::EdgeKind::Junction { .. }) {
+            if let (Some(&(s0, e0)), Some(&(s1, e1))) = (seg_coords.get(&u), seg_coords.get(&v)) {
+                let (d, a) = if forward { (e0, s1) } else { (e1, s0) };
+                if d < a {
+                    introns.push((d, a));
+                }
+            }
+        }
+    }
+    if introns.is_empty() {
+        return None;
+    }
+    introns.sort_unstable();
+    introns.dedup();
+
+    let mut n_intronic_unspliced = 0.0f64;
+    let mut is_unspliced_class = vec![false; l.classes.len()];
+    for (ci, c) in l.classes.iter().enumerate() {
+        let is_spliced = c.chain.windows(2).any(|w| {
+            matches!(graph.edge_kind(w[0], w[1]), Some(isobath_graph::EdgeKind::Junction { .. }))
+        });
+        if is_spliced {
+            continue;
+        }
+        is_unspliced_class[ci] = true;
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for s in &c.chain {
+            if let Some(&(s0, e0)) = seg_coords.get(s) {
+                lo = lo.min(s0);
+                hi = hi.max(e0);
+            }
+        }
+        if lo < hi && introns.iter().any(|&(d, a)| lo < a && hi > d) {
+            n_intronic_unspliced += c.count;
+        }
+    }
+    if n_intronic_unspliced < 2.0 {
+        return None;
+    }
+
+    let span_lo = l.graph.segments.iter().map(|s| s.start).min().unwrap_or(0);
+    let span_hi = l.graph.segments.iter().map(|s| s.end).max().unwrap_or(span_lo + 1);
+    let span_len = (span_hi - span_lo).max(1) as f64;
+    let cell_w = isobath_reads::OFFSET_BIN as f64;
+    let scale_u = em.scale5.max(1000.0);
+    let p_end3 = (cell_w / span_len).min(1.0);
+    let z_len = exp_window_mass(0.0, span_len, scale_u).max(1e-12);
+
+    let mut col = vec![0.0f64; l.classes.len()];
+    let mut any_pos = false;
+    for (ci, c) in l.classes.iter().enumerate() {
+        if !is_unspliced_class[ci] {
+            continue;
+        }
+        let r_len = ((c.gend_q - c.gstart_q).max(1) as f64).clamp(cell_w, span_len);
+        let p_len = (exp_window_mass((r_len - cell_w).max(0.0), r_len, scale_u) / z_len).max(1e-12);
+        let p_pa = if c.polya { em.polya_fp } else { 1.0 - em.polya_fp };
+        let val = p_end3 * p_len * p_pa;
+        if val > 0.0 && val.is_finite() {
+            col[ci] = val;
+            any_pos = true;
+        }
+    }
+    any_pos.then_some(col)
 }
 
 /// Segment lengths indexed by segment id, and the locus's exonic length.
@@ -1164,11 +1362,12 @@ struct LayerParams<'a> {
     bayes_novel_read_anchored: bool,
     bayes_adaptive_target: bool,
     bayes_phat: Option<&'a BayesPhat>,
+    pre_mrna_model: bool,
 }
 
 struct MassRow {
     locus: String, lambda: f64, prior: String,
-    total: f64, reported: f64, unreported: f64, background: f64, unexplained: f64, eps: f64,
+    total: f64, reported: f64, unreported: f64, pre_mrna: f64, background: f64, unexplained: f64, eps: f64,
     fit_converged: bool, fit_optimality_gap: f64, nuisance_nonconverged: usize, nuisance_max_gap: f64,
     fit_status: &'static str,
 }
@@ -1236,7 +1435,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
             cand_ann.push(None);
         }
     }
-    let mut out = LocusLayerOut { calls: Vec::new(), families: Vec::new(), ends: Vec::new(), mass: MassRow { locus: l.spec.id.clone(), lambda, prior: prior.to_owned(), total: l.classes.iter().map(|c| c.count).sum(), reported:0.0, unreported:0.0, background:0.0, unexplained:0.0, eps:lp.eps, fit_converged:false, fit_optimality_gap:f64::NAN, nuisance_nonconverged:0, nuisance_max_gap:0.0,fit_status:if l.classes.is_empty(){"no_reads"}else{"no_signal_candidate"} } };
+    let mut out = LocusLayerOut { calls: Vec::new(), families: Vec::new(), ends: Vec::new(), mass: MassRow { locus: l.spec.id.clone(), lambda, prior: prior.to_owned(), total: l.classes.iter().map(|c| c.count).sum(), reported:0.0, unreported:0.0, pre_mrna:0.0, background:0.0, unexplained:0.0, eps:lp.eps, fit_converged:false, fit_optimality_gap:f64::NAN, nuisance_nonconverged:0, nuisance_max_gap:0.0,fit_status:if l.classes.is_empty(){"no_reads"}else{"no_signal_candidate"} } };
     if cand_idx.is_empty() || l.classes.is_empty() {
         let lik=layer_matrix(lp.measure,em,&l.classes,&[],seg_lens,exonic_len,lp.eps,&l.graph,Some(cached_q),channel);
         let id=identify(&lik,&[],&IdentifyConfig{intervals:false,..IdentifyConfig::default()});
@@ -1365,12 +1564,25 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
         // cand_idx[k] maps candidate k back to it. 0 for annotated candidates and when no model is set
         // (prior_ell all zero / empty), leaving the plain threshold.
         let delta_shift = if annotated { 0.0 } else { prior_ell.get(cand_idx[k]).copied().unwrap_or(0.0) * prior_shift };
-        infos.push(CandInfo { annotated, excluded, containers, rank: 0, novel_junctions: novelty[k].novel_junctions, novel_ends: novelty[k].novel_ends, delta_shift });
+        infos.push(CandInfo { annotated, excluded, containers, rank: 0, novel_junctions: novelty[k].novel_junctions, novel_ends: novelty[k].novel_ends, delta_shift, nuisance: false });
         unconfirmed_ends.push(fragment_of.map(|(_, u)| u).unwrap_or(0));
     }
 
     let owned: Vec<Path> = cand_paths.iter().map(|p| (*p).clone()).collect();
-    let lik = layer_matrix(lp.measure, em, &l.classes, &owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q),channel);
+    let base_lik = layer_matrix(lp.measure, em, &l.classes, &owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q),channel);
+    let pre_col = if lp.pre_mrna_model { pre_mrna_column(l, graph, em) } else { None };
+    let sink_idx = pre_col.as_ref().map(|_| cand_paths.len());
+    let lik = match pre_col.as_ref() {
+        Some(col) => base_lik.with_extra_column(col),
+        None => base_lik,
+    };
+    let mut id_infos = infos.clone();
+    if sink_idx.is_some() {
+        // Explicit gene-body unspliced pre-mRNA nuisance component competes directly against
+        // intronic mono-exon candidates in full fit and leave-one-out LRTs, while never entering
+        // transcript families or suppressing real transcripts' unique read counts.
+        id_infos.push(CandInfo { nuisance: true, ..CandInfo::default() });
+    }
     let cfg = IdentifyConfig { delta: bic * lp.delta_mult, ebic_gamma: lp.ebic_gamma, link_min_reads: lp.link_min_reads, min_unique: lp.min_unique, intervals: lp.intervals, interval_delta: lp.interval_delta, min_share: lp.min_share, novel_min_theta: lp.novel_min_theta, annotated_delta_scale: lp.annotated_delta_scale, annotated_unique_read: lp.annotated_unique_read, ..IdentifyConfig::default() };
     // v0.2: In guided loci (n_ann > 0), a short combinatorial unannotated candidate with zero
     // unique reads can absorb 5'-truncated reads during the full fit, fail its novel-prior bar
@@ -1382,7 +1594,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
     } else {
         cfg
     };
-    let mut id = identify(&lik, &infos, &pass1_cfg);
+    let mut id = identify(&lik, &id_infos, &pass1_cfg);
     let mut dropped_ghost = vec![false; cand_paths.len()];
     if has_ann_and_novel {
         let has_ann_compat = (0..n_ann).any(|k| !infos[k].excluded && id.n_compatible[k] > 0.0);
@@ -1408,14 +1620,22 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                     }
                 }
                 let kept_owned: Vec<Path> = kept.iter().map(|&k| owned[k].clone()).collect();
-                let kept_infos: Vec<CandInfo> = kept.iter().map(|&k| {
+                let mut kept_infos: Vec<CandInfo> = kept.iter().map(|&k| {
                     let mut ci = infos[k].clone();
                     ci.containers = ci.containers.iter().filter_map(|&g| old_to_new[g]).collect();
                     ci
                 }).collect();
-                let kept_lik = layer_matrix(lp.measure, em, &l.classes, &kept_owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q), channel);
+                let kept_base = layer_matrix(lp.measure, em, &l.classes, &kept_owned, seg_lens, exonic_len, lp.eps, &l.graph, Some(cached_q), channel);
+                let kept_sink_new = pre_col.as_ref().map(|_| kept.len());
+                let kept_lik = match pre_col.as_ref() {
+                    Some(col) => {
+                        kept_infos.push(CandInfo { nuisance: true, ..CandInfo::default() });
+                        kept_base.with_extra_column(col)
+                    }
+                    None => kept_base,
+                };
                 let id2 = identify(&kept_lik, &kept_infos, &cfg);
-                let np = cand_paths.len();
+                let np = id_infos.len();
                 id.fit_converged = id2.fit_converged;
                 id.fit_optimality_gap = id2.fit_optimality_gap;
                 id.nuisance_nonconverged = id2.nuisance_nonconverged;
@@ -1425,6 +1645,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                 id.assigned_reads = vec![0.0; np];
                 id.assigned_reads_reported = vec![0.0; np];
                 id.background_assigned_reads = id2.background_assigned_reads;
+                id.nuisance_assigned_reads = id2.nuisance_assigned_reads;
                 id.unreported_assigned_reads = id2.unreported_assigned_reads;
                 id.unexplained_reads = id2.unexplained_reads;
                 id.eps = id2.eps;
@@ -1441,7 +1662,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                 id.interval_status = vec!["not_computed".into(); np];
                 id.interval_nonconverged_fits = vec![0; np];
                 id.interval_max_optimality_gap = vec![f64::NAN; np];
-                for (new_k, &old_k) in kept.iter().enumerate() {
+                let copy_slot = |id: &mut isobath_solve::Identification, old_k: usize, new_k: usize| {
                     id.theta[old_k] = id2.theta[new_k];
                     id.theta_reported[old_k] = id2.theta_reported[new_k];
                     id.assigned_reads[old_k] = id2.assigned_reads[new_k];
@@ -1457,17 +1678,37 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                     id.interval_status[old_k] = id2.interval_status[new_k].clone();
                     id.interval_nonconverged_fits[old_k] = id2.interval_nonconverged_fits[new_k];
                     id.interval_max_optimality_gap[old_k] = id2.interval_max_optimality_gap[new_k];
+                };
+                for (new_k, &old_k) in kept.iter().enumerate() {
+                    copy_slot(&mut id, old_k, new_k);
                 }
+                if let (Some(old_s), Some(new_s)) = (sink_idx, kept_sink_new) {
+                    copy_slot(&mut id, old_s, new_s);
+                }
+                let remap_idx = |m: usize| -> usize {
+                    if Some(m) == kept_sink_new { sink_idx.unwrap() } else { kept[m] }
+                };
                 id.families = id2.families.into_iter().map(|mut f| {
-                    f.members = f.members.into_iter().map(|m| kept[m]).collect();
-                    f.representative = kept[f.representative];
+                    f.members = f.members.into_iter().map(remap_idx).collect();
+                    f.representative = remap_idx(f.representative);
                     f
                 }).collect();
             } else if cfg.intervals && !pass1_cfg.intervals {
-                id = identify(&lik, &infos, &cfg);
+                id = identify(&lik, &id_infos, &cfg);
             }
         } else if cfg.intervals && !pass1_cfg.intervals {
-            id = identify(&lik, &infos, &cfg);
+            id = identify(&lik, &id_infos, &cfg);
+        }
+    }
+    // Renormalize `theta_reported` over real transcripts so mature isoform shares exclude the
+    // nuisance unspliced pre-mRNA component (its assigned reads are already accounted as
+    // background inside `identify`).
+    if let Some(sidx) = sink_idx {
+        let mature_scale = (1.0 - id.theta[sidx]).max(1e-9);
+        if id.theta[sidx] > 0.0 {
+            for k in 0..cand_paths.len() {
+                id.theta_reported[k] = (id.theta_reported[k] / mature_scale).min(1.0);
+            }
         }
     }
     // R4.2: BIC-penalized same-intron-chain end-profile rescue for singleton annotated loci.
@@ -1523,6 +1764,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
                             id.assigned_reads[k] = ar[best_m];
                             id.assigned_reads_reported[k] = ar[best_m];
                             id.unreported_assigned_reads = 0.0;
+                            id.nuisance_assigned_reads = 0.0;
                             id.background_assigned_reads = bg;
                             id.unexplained_reads = unexp;
                         }
@@ -1537,7 +1779,7 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
         }
         else if !id.loglik.is_finite() {"infeasible"}
         else if id.fit_converged {"converged"} else {"iteration_limit"};
-    out.mass = MassRow { locus:l.spec.id.clone(), lambda, prior:prior.to_owned(), total:n_total, reported:id.assigned_reads_reported.iter().sum(), unreported:id.unreported_assigned_reads, background:id.background_assigned_reads, unexplained:id.unexplained_reads, eps:id.eps, fit_converged:id.fit_converged, fit_optimality_gap:id.fit_optimality_gap, nuisance_nonconverged:id.nuisance_nonconverged, nuisance_max_gap:id.nuisance_max_gap,fit_status };
+    out.mass = MassRow { locus:l.spec.id.clone(), lambda, prior:prior.to_owned(), total:n_total, reported:id.assigned_reads_reported.iter().sum(), unreported:id.unreported_assigned_reads, pre_mrna:id.nuisance_assigned_reads, background:id.background_assigned_reads, unexplained:id.unexplained_reads, eps:id.eps, fit_converged:id.fit_converged, fit_optimality_gap:id.fit_optimality_gap, nuisance_nonconverged:id.nuisance_nonconverged, nuisance_max_gap:id.nuisance_max_gap,fit_status };
 
     for (k, p) in cand_paths.iter().enumerate() {
         if id.tier[k] == TIER_NONE && id.n_compatible[k] == 0.0 {
@@ -3043,6 +3285,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let mut bayes_denovo = zero_bayes;
     let mut seen_ids: FxHashSet<String> = FxHashSet::default();
     let mut n_total_loci = 0usize;
+    let mut n_annot_loci = 0usize;
+    let mut n_unannot_ge5 = 0usize;
     let mut denovo_run = true;
     let mut export_cands: Vec<(f64, String)> = Vec::new();
     let mut annot_calib_loci: Vec<BuiltLocus> = Vec::new();
@@ -3054,7 +3298,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let ba = chunk.par_iter().map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
             bayes_annot = merge_bayes_counts(bayes_annot, ba);
             let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
-            if annot_den < 200.0 {
+            if annot_den < 200.0 || a.unannotated_locus_mode != "legacy" {
                 let bd = chunk.par_iter().map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
                 bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
             }
@@ -3076,7 +3320,12 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
 
             n_total_loci += 1;
-            if !l.annotated_paths.is_empty() {
+            if l.annotated_paths.is_empty() {
+                if l.n_reads >= 5 {
+                    n_unannot_ge5 += 1;
+                }
+            } else {
+                n_annot_loci += 1;
                 denovo_run = false;
             }
             if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
@@ -3107,11 +3356,15 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     c.termini = Vec::new();
                 }
                 annot_calib_loci.push(l);
-                if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI && !denovo_calib_loci.is_empty() {
+                if a.unannotated_locus_mode == "legacy"
+                    && annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
+                    && !denovo_calib_loci.is_empty()
+                {
                     denovo_calib_loci.clear();
                     denovo_calib_loci.shrink_to_fit();
                 }
-            } else if annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+            } else if (annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+                || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 1024))
                 && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
             {
                 l.end_refinements = None;
@@ -3126,7 +3379,24 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         Ok(())
     })?;
     drop(seen_ids);
-    let calib_loci: Vec<BuiltLocus> = if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI {
+    // Measure annotation sparsity using expressed loci with >= 5 reads so tiny 2-4 read
+    // intergenic clusters on complete annotations never trigger sparse-GTF mode.
+    let unannot_frac = n_unannot_ge5 as f64 / (n_annot_loci + n_unannot_ge5).max(1) as f64;
+    let sparse_gtf_detected = !denovo_run && n_unannot_ge5 >= 5 && unannot_frac >= 0.15;
+    let use_sparse_denovo_calib = sparse_gtf_detected
+        && a.unannotated_locus_mode != "legacy"
+        && denovo_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
+        && denovo_calib_loci.len() > annot_calib_loci.len();
+    let calib_loci: Vec<BuiltLocus> = if use_sparse_denovo_calib {
+        tracing::info!(
+            annot_calib = annot_calib_loci.len(),
+            denovo_calib = denovo_calib_loci.len(),
+            unannot_frac,
+            "sparse -G detected: calibrating end model and noise rate from single-chain unannotated loci"
+        );
+        drop(annot_calib_loci);
+        denovo_calib_loci
+    } else if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI {
         drop(denovo_calib_loci);
         annot_calib_loci
     } else {
@@ -3190,7 +3460,22 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
         std::fs::write(format!("{}.endmodel.txt", a.out.display()), txt)?;
     }
-    let (noise_eps, n_eps) = if let Some((eps,_))=fitted_channel_background {(eps,0)} else if a.noise_eps > 0.0 { (a.noise_eps, 0) } else { estimate_noise_eps(&calib_loci, a.em_min_reads) };
+    let (noise_eps, n_eps) = if let Some((eps,_))=fitted_channel_background {
+        (eps,0)
+    } else if a.noise_eps > 0.0 {
+        (a.noise_eps, 0)
+    } else if a.pre_mrna_model {
+        let (eps, n_e, pre_med) = estimate_noise_eps_decoupled(&calib_loci, a.em_min_reads);
+        tracing::info!(
+            eps,
+            single_isoform_loci = n_e,
+            median_unspliced_pre_mrna_frac = pre_med,
+            "decoupled contamination eps from unspliced intronic pre-mRNA"
+        );
+        (eps, n_e)
+    } else {
+        estimate_noise_eps(&calib_loci, a.em_min_reads)
+    };
     tracing::info!("background weight eps = {noise_eps:.4} (from {n_eps} single-isoform loci; 0 = fixed by flag)");
     std::fs::write(format!("{}.noise.txt", a.out.display()), format!("eps\t{noise_eps}\nsingle_isoform_loci\t{n_eps}\nmodel\t{}\ncalibration_source\t{}\nbackground_polya_rate\t{}\n", a.noise_model,if a.fit_cell_jitter {"fixed_channel_calibration"}else{"identity_calibration_or_explicit"},background_polya_rate))?;
 
@@ -3231,7 +3516,11 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         )?;
     }
     let bayes_phat: Option<BayesPhat> = if need_phat {
-        let ph = finalize_bayes_phat(bayes_annot, bayes_denovo);
+        let ph = if use_sparse_denovo_calib {
+            finalize_bayes_phat(zero_bayes, bayes_denovo)
+        } else {
+            finalize_bayes_phat(bayes_annot, bayes_denovo)
+        };
         if a.end_anchor == "bayes" {
             let bin_labels = ["<=1kb", "1-2kb", "2-3kb", "3-5kb", ">5kb"];
             let side_labels = ["5prime", "3prime"];
@@ -3251,7 +3540,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
         Some(ph)
     } else { None };
-    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref() };
+    let lp = LayerParams { refine_ends:a.refine_ends, measure: &a.identify_noise, eps: layer_eps, delta_mult, ebic_gamma, end_confirm, ratio_star, ratio_pa_star, snap_window: a.snap_window, link_min_reads: a.link_min_reads, end_min_polya: a.end_min_polya, min_unique: a.min_unique, intervals: a.intervals, interval_delta: a.interval_delta, min_share: a.identify_min_share, novel_min_theta: a.novel_min_theta, end_min_dist: a.end_min_dist, end_splice_tol: a.end_splice_tol, annotated_delta_scale: a.annotated_delta_scale, annotated_unique_read: a.annotated_unique_read, end_anchor: a.end_anchor == "read-anchored", a0_end: a.a0_end, end_atom_m: a.end_atom_m, end_cell_tol: a.end_cluster_tol, ont_anchored: a.end_anchor == "ont-anchored", k_ont: a.k_ont, eps_ont: a.eps_ont, k_pa: a.k_pa, ont_novel_ends_anchored: a.ont_novel_ends == "anchored", catalog_tier: a.catalog_tier == "on" || a.catalog_tier == "evidence", catalog_evidence: a.catalog_tier == "evidence", catalog_min_count: a.catalog_min_count, catalog_min_theta: a.catalog_min_theta, bayes: a.end_anchor == "bayes", bayes_pi: a.end_prior_err, bayes_novel_read_anchored: a.bayes_novel_ends == "read-anchored", bayes_adaptive_target: a.bayes_target == "adaptive", bayes_phat: bayes_phat.as_ref(), pre_mrna_model: a.pre_mrna_model };
 
     let lambdas = crate::validation::list("lambda",&a.lambda,false)?;
     let mut priors: Vec<(String, f64, f64)> = if a.include_free { vec![("free".to_string(), 1.0, 0.0)] } else { Vec::new() };
@@ -3288,6 +3577,33 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
     };
     let novel_prior_shift = if a.novel_prior_identify_shift { 1.0 } else { 0.0 };
+    let unannot_denovo_active = !denovo_run
+        && (a.unannotated_locus_mode == "denovo"
+            || (a.unannotated_locus_mode == "auto" && sparse_gtf_detected));
+    let unannot_use_denovo_prior = unannot_denovo_active && novel_prior_source == "embedded-r4";
+    let unannot_relax_lambda = unannot_denovo_active;
+    // On complete reference annotations (not sparse), enforce the historical >= 5-read minimum
+    // on unannotated NL* loci so emitting 2-4 read NL* loci during build-loci for sparse-GTF
+    // readiness adds zero intergenic noise on genome-complete GTFs.
+    let min_unannot_reads_guided: usize = if !denovo_run && !unannot_denovo_active { 5 } else { 0 };
+    let unannot_denovo_prior_model: Option<crate::novel_prior::NovelPriorModel> =
+        if unannot_use_denovo_prior {
+            Some(crate::novel_prior::NovelPriorModel::embedded_denovo()?)
+        } else {
+            None
+        };
+    if !denovo_run && a.unannotated_locus_mode != "legacy" {
+        tracing::info!(
+            mode = a.unannotated_locus_mode.as_str(),
+            n_annot_loci,
+            n_unannot_ge5,
+            unannot_frac,
+            sparse_gtf_detected,
+            unannot_denovo_active,
+            min_unannot_reads_guided,
+            "unannotated-locus routing configured"
+        );
+    }
     if let Some(m) = novel_prior_model.as_ref() {
         tracing::info!(features = m.features.len(), c_min = m.c_min, c_max = m.c_max,
             source = novel_prior_source.as_str(), sha256 = novel_prior_model_sha256.as_deref().unwrap_or(""),
@@ -3430,7 +3746,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             }
         }
         let mut mtsv = BufWriter::new(File::create(format!("{}.mass.tsv", a.out.display()))?);
-        writeln!(mtsv, "locus\tlambda\tprior\ttotal_modeled_reads\treported_assigned_reads\tunreported_assigned_reads\tbackground_assigned_reads\tunexplained_reads\teps\tfit_converged\tfit_optimality_gap\tnuisance_nonconverged\tnuisance_max_gap\tfit_status")?;
+        writeln!(mtsv, "locus\tlambda\tprior\ttotal_modeled_reads\treported_assigned_reads\tunreported_assigned_reads\tpre_mrna_assigned_reads\tbackground_assigned_reads\tunexplained_reads\teps\tfit_converged\tfit_optimality_gap\tnuisance_nonconverged\tnuisance_max_gap\tfit_status")?;
         let mut atsv = BufWriter::new(File::create(format!("{}.abundance.tsv", a.out.display()))?);
         writeln!(atsv, "transcript_id\tlocus\tlambda\tprior\ttheta\tassigned_read_count\ttier\tfamily_id\tquantification_target\tmerged_into")?;
         let mut itsv = BufWriter::new(File::create(format!("{}.identify.tsv", a.out.display()))?);
@@ -3656,13 +3972,13 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                             _ => {}
                         }
                         ctrs.nuisance_nonconverged += mass.nuisance_nonconverged;
-                        writeln!(mtsv, "{}\t{}\t{}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.10}\t{}\t{:.10}\t{}", mass.locus,mass.lambda,mass.prior,mass.total,mass.reported,mass.unreported,mass.background,mass.unexplained,mass.eps,mass.fit_converged,mass.fit_optimality_gap,mass.nuisance_nonconverged,mass.nuisance_max_gap,mass.fit_status)?;
+                        writeln!(mtsv, "{}\t{}\t{}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.10}\t{}\t{:.10}\t{}", mass.locus,mass.lambda,mass.prior,mass.total,mass.reported,mass.unreported,mass.pre_mrna,mass.background,mass.unexplained,mass.eps,mass.fit_converged,mass.fit_optimality_gap,mass.nuisance_nonconverged,mass.nuisance_max_gap,mass.fit_status)?;
                         let (dedup_suppressed, dedup_extra, dedup_merged, dedup_merged_into) = if a_ref.dedup_end_variants {
                             dedup_reported(
                                 &lo.calls,
                                 a_ref.end_cluster_tol,
                                 a_ref.end_min_dist.round() as i64,
-                                denovo_run && is_unannotated_locus,
+                                (denovo_run || unannot_denovo_active) && is_unannotated_locus,
                             )
                         } else {
                             (std::collections::HashSet::new(), std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new())
@@ -3836,11 +4152,14 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let novel_prior_model = novel_prior_ref;
             let export_set = export_set_ref;
             let export_errors = export_errors_ref;
-            let graph = SpliceGraph::from_export(&l.graph);
             let mut calls = Vec::new();
             let mut layers = Vec::new();
             let mut objs: Vec<ObjRow> = Vec::new();
             let mut colgen_row = None;
+            if l.annotated_paths.is_empty() && l.n_reads < min_unannot_reads_guided {
+                return (calls, layers, (l.spec.id.clone(), l.n_paths, false), None, objs, Vec::new());
+            }
+            let graph = SpliceGraph::from_export(&l.graph);
             let (seg_lens, exonic_len) = segment_lengths(l);
             let build_lik = |ps: &[Path]| -> LikMatrix {
                 let lik = match channel.as_ref() {Some(ch)=>LikMatrix::build_with_channel(&LikelihoodModel::L1(em),&l.classes,ps,&|s|seg_lens[s as usize],ch),None=>LikMatrix::build(&LikelihoodModel::L1(em), &l.classes, ps, &|s| seg_lens[s as usize])};
@@ -4063,10 +4382,20 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let lik = build_lik(&paths);
             let n = lik.total_count();
             let over_cap = is_over_cap_colgen(colgen_row.as_ref());
-            // Do not multiply pure de novo runs by over_cap_lambda_scale: without an annotated g0
-            // scaffold, every isoform is unannotated and a 16x multiplier collapses multi-isoform
-            // de novo genes to a single isoform. Guided runs keep exact frozen R4.2 behavior.
-            let lambda_scale = if over_cap && !denovo_run { a.over_cap_lambda_scale } else { 1.0 };
+            let is_unannot_locus = l.annotated_paths.is_empty();
+            let active_prior_model = if is_unannot_locus && unannot_denovo_prior_model.is_some() {
+                unannot_denovo_prior_model.as_ref()
+            } else {
+                novel_prior_model
+            };
+            // Do not multiply pure de novo runs (or sparse-GTF unannotated loci) by
+            // over_cap_lambda_scale: without an annotated g0 scaffold, every isoform is unannotated
+            // and a 4x-16x multiplier collapses multi-isoform genes to a single isoform.
+            let lambda_scale = if over_cap && !denovo_run && !(is_unannot_locus && unannot_denovo_active) {
+                a.over_cap_lambda_scale
+            } else {
+                1.0
+            };
             let bic = PenaltyConfig { lambda_junction: a.lambda_junction, lambda_end: a.lambda_end, ..PenaltyConfig::bic(n) };
             // The dense start must be able to hold the whole candidate set when it is small (as
             // after column generation), otherwise the search never sees columns ranked below 40.
@@ -4100,7 +4429,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     l.phased_junction_pairs.as_deref(),
                     bayes_phat.as_ref().map(|_| &comp_fn as &dyn Fn(f64) -> (f64, f64)))
             } else { Vec::new() };
-            let mut ell: Vec<f64> = if let Some(model) = novel_prior_model.as_ref() {
+            let mut ell: Vec<f64> = if let Some(model) = active_prior_model {
                 cand_features.iter().enumerate().map(|(p, f)|
                     if novelty[p].annotated_transcript { 0.0 } else { model.log_odds(f) }).collect()
             } else { vec![0.0; paths.len()] };
@@ -4157,15 +4486,31 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             if a.emit_candidates_only {
                 return (calls, layers, (l.spec.id.clone(), l.n_paths, false), colgen_row, objs, cand_rows);
             }
-            let mut selection_cache=SelectionCache::new(&lik,sel_cfg.em);
+            let sel_pre_col = if a.pre_mrna_model { pre_mrna_column(l, &graph, &em) } else { None };
+            let sel_sink_idx = sel_pre_col.as_ref().map(|_| paths.len());
+            let lik_for_sel = sel_pre_col.as_ref().map(|col| lik.with_extra_column(col));
+            let lik_sel_ref = lik_for_sel.as_ref().unwrap_or(&lik);
+            let paths_for_sel = if sel_sink_idx.is_some() {
+                let mut v = paths.clone();
+                v.push(Path(Vec::new()));
+                Some(v)
+            } else {
+                None
+            };
+            let mut forced_for_sel = forced.clone();
+            if let Some(sidx) = sel_sink_idx {
+                forced_for_sel.push(sidx);
+            }
+            let mut selection_cache=SelectionCache::new(lik_sel_ref,sel_cfg.em);
             timing.selection_setup_micros+=setup_timer.elapsed().as_micros();
             for &m in lambdas {
+                let m_eff = if is_unannot_locus && unannot_relax_lambda { m.min(16.0) } else { m };
                 for (prior, factor, bonus) in priors.iter().map(|(n, f, b)| (n.as_str(), *f, *b)) {
                     let selection_timer=std::time::Instant::now();
-                    let mut pen = PenaltyConfig { lambda0: bic.lambda0 * m * lambda_scale, annotated_factor: factor, annotated_bonus: bonus, ..bic }.penalties(&novelty);
+                    let mut pen = PenaltyConfig { lambda0: bic.lambda0 * m_eff * lambda_scale, annotated_factor: factor, annotated_bonus: bonus, ..bic }.penalties(&novelty);
                     // r2dev_12: replace the constant novel penalty of each unannotated candidate with
                     // c_p = clip(c_base - ℓ_p, c_min, c_max). Annotated paths (g0) are untouched.
-                    if let Some(model) = novel_prior_model.as_ref() {
+                    if let Some(model) = active_prior_model {
                         for p in 0..paths.len() {
                             if !novelty[p].annotated_transcript {
                                 let depth = if a.novel_prior_depth_aware {
@@ -4181,7 +4526,14 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                             }
                         }
                     }
-                    let sel = selection_cache.select_forced_with_paths(&pen, sel_cfg, &forced, Some(&paths));
+                    if sel_sink_idx.is_some() {
+                        pen.push(0.0);
+                    }
+                    let paths_slice = paths_for_sel.as_deref().unwrap_or(&paths);
+                    let mut sel = selection_cache.select_forced_with_paths(&pen, sel_cfg, &forced_for_sel, Some(paths_slice));
+                    if let Some(sidx) = sel_sink_idx {
+                        sel.support.retain(|&pi| pi != sidx);
+                    }
                     timing.support_selection_micros+=selection_timer.elapsed().as_micros(); timing.selection_runs+=1;
                     objs.push(ObjRow {
                         locus: l.spec.id.clone(),
@@ -4755,7 +5107,7 @@ mod ont_end_tests {
             ont_anchored: true, k_ont: 3, eps_ont: 0.05, k_pa: 3,
             ont_novel_ends_anchored: true,
             catalog_tier: false, catalog_evidence: false, catalog_min_count: 2.0, catalog_min_theta: 0.0,
-            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None,
+            bayes: false, bayes_pi: 0.25, bayes_novel_read_anchored: true, bayes_adaptive_target: false, bayes_phat: None, pre_mrna_model: false,
         }
     }
 
@@ -5137,7 +5489,7 @@ mod ont_end_tests {
             end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pre_mrna_model: false,
         };
         let out = identify_locus(
             &locus, &g, std::slice::from_ref(&full_path), &[0], 64.0, "g0", &em, &seg_lens, 5394.0,
@@ -5283,7 +5635,7 @@ mod ont_end_tests {
             end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pre_mrna_model: false,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), ghost.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
@@ -5356,7 +5708,7 @@ mod ont_end_tests {
             end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
             k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
             catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
-            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pre_mrna_model: false,
         };
         let out = identify_locus(
             &locus, &g, &[ann.clone(), novel_with_unique.clone()], &[1], 64.0, "g0", &em, &seg_lens, exonic_len,
@@ -5382,6 +5734,138 @@ mod ont_end_tests {
         assert!(!is_over_cap_colgen(None));
         assert!(!is_over_cap_colgen(Some(&mk("observed_pool"))));
         assert!(is_over_cap_colgen(Some(&mk("converged"))));
+    }
+
+    #[test]
+    fn pre_mrna_decoupled_eps_and_nuisance_column_suppress_intronic_decoy() {
+        use isobath_graph::{EdgeKind, Segment, SpliceGraph};
+        use isobath_locus::{BuiltLocus, LocusSpec};
+
+        // Multi-exon locus: exon0 [0,500) -> junction -> exon2 [5500,6000);
+        // intronic unspliced segment 1 at [2000,3200).
+        let mut g = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 500 },
+            Segment { id: 1, start: 2_000, end: 3_200 },
+            Segment { id: 2, start: 5_500, end: 6_000 },
+        ]);
+        g.add_edge(0, 2, EdgeKind::Junction { annotated: true });
+        g.add_source(0, true);
+        g.add_sink(2, true);
+        g.add_source(1, false);
+        g.add_sink(1, false);
+
+        let ann = Path(vec![0, 2]);
+        let intronic_mono = Path(vec![1]);
+        let classes = vec![
+            ReadClass {
+                chain: vec![0, 2], polya: true, count: 10.0, gstart_q: 0, gend_q: 6_000, n_reads: 10,
+                alts: vec![], err_alts: vec![], junction_error: 0.0,
+                at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+            },
+            ReadClass {
+                chain: vec![1], polya: false, count: 40.0, gstart_q: 2_000, gend_q: 3_200, n_reads: 40,
+                alts: vec![], err_alts: vec![], junction_error: 0.0,
+                at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+            },
+        ];
+        let em = EndModel {
+            t5: 0.5, t3: 0.1, polya_sens: 0.9, polya_fp: 0.01,
+            scale5: 1000.0, scale3: 500.0, mixture5: None, case_weights: None, k5: None, k3: None,
+        };
+        let export = g.export();
+        let locus = BuiltLocus {
+            observation_version: 2, end_overhang_tol: 50, n_end_overhang_corrected: 0,
+            spec: LocusSpec { id: "L_PRE".into(), chrom: "chr1".into(), start: 0, end: 6_000, strand: '+', transcripts: vec![] },
+            end_support: None, end_refinements: None, graph: export.clone(), classes: classes.clone(),
+            annotated_paths: vec![("ENST_ME".into(), ann.clone())],
+            annotated_original_exons: None, n_reads: 50, junction_correction: None,
+            n_unassignable: 0, n_paths: 2.0, end_refine: vec![], phased_junction_pairs: vec![].into(),
+            junction_seq_meta: None, end_seq_meta: None,
+        };
+
+        // Mechanism 2: standard eps hits 0.50 cap on 80% unspliced intronic pre-mRNA, while
+        // decoupled eps stays at the 0.005 floor and reports pre_frac = 0.80.
+        let (eps_old, _) = estimate_noise_eps(std::slice::from_ref(&locus), 10);
+        let (eps_new, n_cal, pre_med) = estimate_noise_eps_decoupled(std::slice::from_ref(&locus), 10);
+        assert!((eps_old - 0.5).abs() < 1e-6, "expected legacy eps to hit 0.5 cap, got {eps_old}");
+        assert_eq!(n_cal, 1);
+        assert!(eps_new <= 0.01, "expected decoupled eps near 0.005, got {eps_new}");
+        assert!((pre_med - 0.80).abs() < 1e-6, "expected pre_med 0.80, got {pre_med}");
+
+        // Mechanism 1: clean locus without intronic reads produces None.
+        let mut clean_locus = locus.clone();
+        clean_locus.classes.truncate(1);
+        assert!(pre_mrna_column(&clean_locus, &g, &em).is_none());
+
+        // With intronic unspliced reads, pre_mrna_column is Some, zero on spliced class, positive on unspliced.
+        let col = pre_mrna_column(&locus, &g, &em).expect("expected pre-mRNA column");
+        assert_eq!(col[0], 0.0);
+        assert!(col[1] > 0.0 && col[1].is_finite());
+
+        // identify_locus with pre_mrna_model=true preserves exact mass conservation and keeps
+        // mature annotated transcript reads uninflated (~10) while accounting intronic reads.
+        let q = graph_walk_noise(&export, &classes, 1000.0, em.polya_rate()).unwrap();
+        let seg_lens = vec![500.0, 1_200.0, 500.0];
+        let exonic_len: f64 = seg_lens.iter().sum();
+        let lp = LayerParams {
+            refine_ends: false, measure: "graph-walk", eps: eps_new, delta_mult: 1.0, ebic_gamma: 0.0,
+            end_confirm: false, ratio_star: 1.0, ratio_pa_star: 1.0, snap_window: 50.0,
+            link_min_reads: 1.0, end_min_polya: 1.0, min_unique: 1.0, intervals: false,
+            interval_delta: isobath_solve::DEFAULT_INTERVAL_DELTA, min_share: 0.0, novel_min_theta: 0.01,
+            end_min_dist: 100.0, end_splice_tol: 10, annotated_delta_scale: 0.5, annotated_unique_read: true,
+            end_anchor: false, a0_end: 5.0, end_atom_m: 3,
+            end_cell_tol: 50, ont_anchored: false, k_ont: 5, eps_ont: 0.1,
+            k_pa: 3, ont_novel_ends_anchored: false, catalog_tier: false, catalog_evidence: false,
+            catalog_min_count: 5.0, catalog_min_theta: 0.01, bayes: false, bayes_pi: 0.25,
+            bayes_novel_read_anchored: false, bayes_adaptive_target: true, bayes_phat: None, pre_mrna_model: true,
+        };
+        let out = identify_locus(
+            &locus, &g, &[ann.clone(), intronic_mono.clone()], &[], 64.0, "g0", &em, &seg_lens, exonic_len,
+            &lp, &q, None, false, &[0.0, 0.0], 0.0,
+        );
+        let ann_call = out.calls.iter().find(|c| c.annotated_id.as_deref() == Some("ENST_ME")).unwrap();
+        assert_eq!(ann_call.tier, TIER_IDENTIFIED);
+        assert!((ann_call.assigned_reads_reported - 10.0).abs() < 0.2, "mature reads should stay ~10, got {}", ann_call.assigned_reads_reported);
+        assert!(out.mass.pre_mrna > 30.0 && out.mass.pre_mrna + out.mass.background >= 39.0, "intronic pre-mRNA reads should go to pre_mrna/background mass, got pre_mrna={} bg={}", out.mass.pre_mrna, out.mass.background);
+        let mass_sum = out.mass.reported + out.mass.unreported + out.mass.pre_mrna + out.mass.background + out.mass.unexplained;
+        assert!((mass_sum - out.mass.total).abs() < 1e-6, "mass conservation violated: {mass_sum} vs {}", out.mass.total);
+
+        // Non-intronic unspliced mismatch (e.g. exonic artifact beyond exon 2, outside any
+        // ref_path intron) must still count toward bad in estimate_noise_eps_decoupled.
+        let mut g_non_int = SpliceGraph::new(vec![
+            Segment { id: 0, start: 0, end: 500 },
+            Segment { id: 1, start: 5_500, end: 6_000 },
+            Segment { id: 2, start: 7_000, end: 7_500 },
+        ]);
+        g_non_int.add_edge(0, 1, EdgeKind::Junction { annotated: true });
+        g_non_int.add_source(0, true);
+        g_non_int.add_sink(1, true);
+        g_non_int.add_source(2, false);
+        g_non_int.add_sink(2, false);
+        let non_int_locus = BuiltLocus {
+            observation_version: 2, end_overhang_tol: 50, n_end_overhang_corrected: 0,
+            spec: LocusSpec { id: "L_NONINT".into(), chrom: "chr1".into(), start: 0, end: 7_500, strand: '+', transcripts: vec![] },
+            end_support: None, end_refinements: None, graph: g_non_int.export(),
+            classes: vec![
+                ReadClass {
+                    chain: vec![0, 1], polya: true, count: 90.0, gstart_q: 0, gend_q: 6_000, n_reads: 90,
+                    alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+                ReadClass {
+                    chain: vec![2], polya: false, count: 10.0, gstart_q: 7_000, gend_q: 7_500, n_reads: 10,
+                    alts: vec![], err_alts: vec![], junction_error: 0.0,
+                    at_start: true, at_end: true, start_off: 0, end_off: 0, termini: vec![],
+                },
+            ],
+            annotated_paths: vec![("ENST_NI".into(), Path(vec![0, 1]))],
+            annotated_original_exons: None, n_reads: 100, junction_correction: None,
+            n_unassignable: 0, n_paths: 2.0, end_refine: vec![], phased_junction_pairs: vec![].into(),
+            junction_seq_meta: None, end_seq_meta: None,
+        };
+        let (eps_ni, _, pre_ni) = estimate_noise_eps_decoupled(std::slice::from_ref(&non_int_locus), 10);
+        assert!((eps_ni - 0.10).abs() < 1e-6, "non-intronic unspliced mismatch must still count in eps, got {eps_ni}");
+        assert!((pre_ni - 0.0).abs() < 1e-6, "non-intronic mismatch must not count as pre-mRNA, got {pre_ni}");
     }
 }
 

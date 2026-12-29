@@ -26,6 +26,87 @@ pub const ALIKE_AHEAD: i64 = 48;
 /// Maximum distance (bp) for associating a weaker junction with a stronger sibling (WEFT `Slips::NEAR`).
 pub const SIBLING_NEAR: i64 = 128;
 
+/// Check whether a read's spliced alignment across `(donor, acceptor)` fits strictly better than
+/// continuing unspliced straight into the intron on BOTH sides (adapted from WEFT v0.16.0
+/// `reads.hpp::beyond()`, Alexander Tarashansky, OpenEvidence, MIT License).
+///
+/// Annotation-guided aligners (e.g., `minimap2 --junc-bed`, `STAR --sjdbGTFfile`) can place an
+/// annotated intron even when a read's overhang matches the intronic sequence equally well or
+/// better than the next exon (pre-mRNA, gDNA, or direct-repeat overhang). Returns `Some(false)`
+/// (WEFT `MUTE`) if either checked side fails to accumulate strictly more matches across the
+/// splice than straight into the intron.
+pub fn flank_beats_unspliced(
+    flank: &IntronFlank,
+    donor: i64,
+    acceptor: i64,
+    g: &LocusSequence,
+) -> Option<bool> {
+    if flank.piece.is_empty() || acceptor <= donor {
+        return None;
+    }
+    let split = flank.split as usize;
+    let right_len = flank.piece.len().saturating_sub(split);
+    // Use the full flank when ungapped (`donor - left_ref == split`), otherwise the clean ungapped
+    // prefix immediately adjacent to the splice site so indels never shift coordinate alignment.
+    let l_lim = if donor - flank.left_ref == split as i64 {
+        split
+    } else {
+        (flank.left_clean as usize).min(split)
+    };
+    let r_lim = if flank.right_ref - acceptor == right_len as i64 {
+        right_len
+    } else {
+        (flank.right_clean as usize).min(right_len)
+    };
+    if l_lim == 0 && r_lim == 0 {
+        return None;
+    }
+    let cap = RIGHT_CAP as i32;
+    if l_lim > 0 {
+        let mut more_l: i32 = 0;
+        let mut compared = 0usize;
+        for k in 0..l_lim {
+            if more_l >= cap {
+                break;
+            }
+            let rb = flank.piece[split - 1 - k];
+            let sp = g.base(donor - 1 - k as i64);
+            let un = g.base(acceptor - 1 - k as i64);
+            if let (Some(sb), Some(ub)) = (sp, un) {
+                if sb != b'N' && ub != b'N' {
+                    compared += 1;
+                    more_l += i32::from(rb == sb) - i32::from(rb == ub);
+                }
+            }
+        }
+        if compared > 0 && more_l <= 0 {
+            return Some(false);
+        }
+    }
+    if r_lim > 0 {
+        let mut more_r: i32 = 0;
+        let mut compared = 0usize;
+        for k in 0..r_lim {
+            if more_r >= cap {
+                break;
+            }
+            let rb = flank.piece[split + k];
+            let sp = g.base(acceptor + k as i64);
+            let un = g.base(donor + k as i64);
+            if let (Some(sb), Some(ub)) = (sp, un) {
+                if sb != b'N' && ub != b'N' {
+                    compared += 1;
+                    more_r += i32::from(rb == sb) - i32::from(rb == ub);
+                }
+            }
+        }
+        if compared > 0 && more_r <= 0 {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// Direct-repeat microhomology score at intron boundaries `(donor, acceptor)` (0-based half-open):
 /// maximum `+1` (match) / `-2` (mismatch) prefix score over up to `ALIKE_AHEAD = 48` bases
 /// extending either rightward (`donor+i` vs `acceptor+i`) or leftward (`donor-1-i` vs `acceptor-1-i`).
@@ -111,6 +192,9 @@ pub struct CalParams {
     pub noncanon_min_local_depth_frac: f64,
     /// Maximum `alike` direct-repeat score allowed for an unannotated non-canonical junction.
     pub noncanon_max_alike: u8,
+    /// v0.4: require spliced overhangs to beat unspliced straight-on continuation into the
+    /// intron on both sides (`flank_beats_unspliced`, adapted from WEFT v0.16.0 `reads.hpp::beyond`).
+    pub check_unspliced_beyond: bool,
 }
 
 impl Default for CalParams {
@@ -126,6 +210,7 @@ impl Default for CalParams {
             noncanon_min_frac: 0.05,
             noncanon_min_local_depth_frac: 0.015,
             noncanon_max_alike: 5,
+            check_unspliced_beyond: false,
         }
     }
 }
@@ -138,6 +223,7 @@ pub struct JunctionEvidence {
     pub n_right_told: u32,
     pub n_clean_ge4: u32,
     pub n_moved: u32,
+    pub n_mute: u32,
     pub motif: u8,
     pub alike: u8,
     pub annotated: bool,
@@ -249,19 +335,27 @@ pub fn calibrate_locus_junctions(
                 e.n_mapq_gt0 += 1;
             }
             let override_r = mr_row.and_then(|row| row.get(k).copied().flatten());
-            let r_val = match override_r {
-                Some((rv, moved)) => {
-                    if moved { e.n_moved += 1; }
-                    Some(rv)
-                }
-                None if has_flanks => flank_right_matches(&r.intron_flanks[k], j.0, j.1, genome),
-                None => None,
-            };
-            if let Some(rv) = r_val {
-                e.right_sum += rv as u64;
-                e.n_right_told += 1;
-                if rv >= 4 {
-                    e.n_clean_ge4 += 1;
+            let is_mute = cal.check_unspliced_beyond
+                && override_r.is_none()
+                && has_flanks
+                && flank_beats_unspliced(&r.intron_flanks[k], j.0, j.1, genome) == Some(false);
+            if is_mute {
+                e.n_mute += 1;
+            } else {
+                let r_val = match override_r {
+                    Some((rv, moved)) => {
+                        if moved { e.n_moved += 1; }
+                        Some(rv)
+                    }
+                    None if has_flanks => flank_right_matches(&r.intron_flanks[k], j.0, j.1, genome),
+                    None => None,
+                };
+                if let Some(rv) = r_val {
+                    e.right_sum += rv as u64;
+                    e.n_right_told += 1;
+                    if rv >= 4 {
+                        e.n_clean_ge4 += 1;
+                    }
                 }
             }
         }
@@ -300,6 +394,12 @@ pub fn calibrate_locus_junctions(
 
     for (idx, &(src, ref ev)) in ordered.iter().enumerate() {
         if ev.annotated {
+            continue;
+        }
+        // v0.4: if every supporting read fits equally well or better continuing unspliced
+        // straight into the intron (`MUTE`), reject this unannotated junction.
+        if cal.check_unspliced_beyond && ev.count > 0 && ev.n_mute == ev.count {
+            rejected.insert(src);
             continue;
         }
         // Find nearest stronger canonical/annotated sibling within SIBLING_NEAR (128 bp),
@@ -651,5 +751,37 @@ mod tests {
         ann.insert((260, 360));
         let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &CalParams::default());
         assert!(!out.rejected.contains(&(420, 520)), "foreign locus must not reject clean non-canonical junction");
+    }
+
+    #[test]
+    fn unspliced_beyond_rejects_straight_on_intron_match() {
+        // Construct a genome where the right 12 bp after acceptor (300..312) are identical to the
+        // intronic bases after donor (100..112), mimicking an aligner forcing an intron across a
+        // repeat or pre-mRNA read that fits equally well straight into the intron.
+        let g = mk_genome_with_intron(100, 300, b"GT", b"AG", 12);
+        let mut piece = Vec::new();
+        piece.extend_from_slice(&g.seq[88..100]);
+        piece.extend_from_slice(&g.seq[300..312]);
+        let flank = IntronFlank {
+            left_ref: 88,
+            right_ref: 312,
+            piece,
+            split: 12,
+            left_clean: 10,
+            right_clean: 10,
+        };
+        assert_eq!(flank_beats_unspliced(&flank, 100, 300, &g), Some(false));
+        let r = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(50, 100), (300, 312)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![flank],
+        };
+        let reads = vec![&r; 4];
+        let ann = FxHashSet::default();
+        let cal = CalParams { check_unspliced_beyond: true, ..CalParams::default() };
+        let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &cal);
+        assert!(out.rejected.contains(&(100, 300)), "100% MUTE unannotated junction must be rejected");
     }
 }

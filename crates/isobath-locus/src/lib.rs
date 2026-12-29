@@ -181,6 +181,10 @@ pub struct LocusParams {
     /// novel terminal exons).
     #[serde(default)]
     pub novel_terminal_end_fallback: bool,
+    /// v0.4: require spliced overhangs to beat unspliced continuation into the intron on
+    /// both sides (adapted from WEFT v0.16.0 `reads.hpp::beyond`, MIT License).
+    #[serde(default)]
+    pub check_unspliced_beyond: bool,
 }
 
 fn default_true() -> bool { true }
@@ -191,7 +195,7 @@ fn default_junction_correction_canonical_ratio() -> f64 { 20.0 }
 
 impl Default for LocusParams {
     fn default() -> Self {
-        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false }
+        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false, check_unspliced_beyond: false }
     }
 }
 
@@ -712,6 +716,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         genome.map(|g| {
             let cal_params = splice_cal::CalParams {
                 canon_clean_ratio: p.junction_correction_canonical_ratio.max(p.junction_correction_ratio),
+                check_unspliced_beyond: p.check_unspliced_beyond,
                 ..splice_cal::CalParams::default()
             };
             splice_cal::calibrate_locus_junctions(
@@ -1086,7 +1091,10 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     // >= 2 unclipped reads and no admitted end on that exon, admit the outermost >=2-read 50-bp
     // cluster (or, if all ends are dispersed >50 bp apart, the outermost / 2nd-outermost read end).
     let run_denovo_fb = p.denovo_boundary_fallback && annotated.is_empty();
-    let run_novel_term_fb = p.novel_terminal_end_fallback && !annotated.is_empty();
+    // Apply spliced terminal-exon boundary fallback to ALL loci (both guided novel exons AND
+    // unannotated `NL*` loci discovered during guided/sparse-GTF runs). Mono-exon fallback
+    // (`key.is_none()`) remains restricted to pure de novo runs (`run_denovo_fb`).
+    let run_novel_term_fb = p.novel_terminal_end_fallback;
     if run_denovo_fb || run_novel_term_fb {
         let pick_fallback_end = |pts: &[(i64, bool)], outward_hi: bool, prefer_polya: bool| -> Option<i64> {
             if pts.is_empty() { return None; }

@@ -484,6 +484,9 @@ pub fn run(
             novel_locus_min_mapq_frac: None,
             over_cap_lambda_scale: None,
             pas_priors: None,
+            check_unspliced_beyond: None,
+            pre_mrna_model: None,
+            unannotated_locus_mode: None,
         };
         crate::assemble::run(args, false, false, total_threads, invocation.clone())
             .with_context(|| format!("doctor check failed: {label}"))?;

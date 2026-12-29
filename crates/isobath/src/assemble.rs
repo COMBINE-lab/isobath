@@ -146,6 +146,22 @@ pub struct Args {
     /// v0.3: zero-parameter FASTA PAS hexamer log-odds and upstream-PAS-gated A-tract 3'-end priors.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
     pub pas_priors: Option<bool>,
+
+    /// v0.4: require spliced overhangs to beat unspliced straight-on continuation into the
+    /// intron on both sides (adapted from WEFT v0.16.0 `reads.hpp::beyond`, MIT License).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub check_unspliced_beyond: Option<bool>,
+
+    /// v0.4: model an explicit uniform-span, non-poly(A) unspliced gene-body pre-mRNA component
+    /// inside multi-exon locus mixtures and decouple global contamination `eps` from unspliced
+    /// intronic reads (default: true on modern presets).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Advanced tuning")]
+    pub pre_mrna_model: Option<bool>,
+
+    /// v0.4: routing for unannotated loci (`NL*`) in guided runs (`legacy`, `auto`, `denovo`;
+    /// default: `auto` on modern presets).
+    #[arg(long, help_heading = "Advanced tuning")]
+    pub unannotated_locus_mode: Option<String>,
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -232,9 +248,13 @@ impl Args {
                 "--rescue-tails".into(), self.rescue_tails.unwrap_or(true).to_string().into(),
                 "--novel-terminal-end-fallback".into(), self.novel_terminal_end_fallback.unwrap_or(true).to_string().into(),
                 "--novel-locus-min-mapq-frac".into(), self.novel_locus_min_mapq_frac.unwrap_or(0.5).to_string().into(),
+                "--check-unspliced-beyond".into(), self.check_unspliced_beyond.unwrap_or(true).to_string().into(),
             ]);
             if self.gtf.is_some() {
-                build.extend(["--discover-novel-loci".into(), "true".into()]);
+                build.extend([
+                    "--discover-novel-loci".into(), "true".into(),
+                    "--min-novel-locus-reads".into(), "2".into(),
+                ]);
             }
             if p == Preset::Pacbio {
                 build.extend([
@@ -261,6 +281,9 @@ impl Args {
             }
             if let Some(v) = self.novel_locus_min_mapq_frac {
                 build.extend(["--novel-locus-min-mapq-frac".into(), v.to_string().into()]);
+            }
+            if let Some(v) = self.check_unspliced_beyond {
+                build.extend(["--check-unspliced-beyond".into(), v.to_string().into()]);
             }
         }
 
@@ -296,6 +319,16 @@ impl Args {
         let pas_priors_val = self.pas_priors.unwrap_or(p.is_modern());
         if p.is_modern() || self.pas_priors.is_some() {
             solve.extend(["--pas-priors".into(), pas_priors_val.to_string().into()]);
+        }
+        let pre_mrna_val = self.pre_mrna_model.unwrap_or(p.is_modern());
+        if p.is_modern() || self.pre_mrna_model.is_some() {
+            solve.extend(["--pre-mrna-model".into(), pre_mrna_val.to_string().into()]);
+        }
+        let unannot_mode = self.unannotated_locus_mode.clone().unwrap_or_else(|| {
+            if p.is_modern() { "auto".to_string() } else { "legacy".to_string() }
+        });
+        if p.is_modern() || self.unannotated_locus_mode.is_some() {
+            solve.extend(["--unannotated-locus-mode".into(), unannot_mode.into()]);
         }
 
         if self.is_single_operating_point() {

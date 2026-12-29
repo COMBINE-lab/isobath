@@ -1622,6 +1622,7 @@ fn solve_one_cohort_locus(
             novel_junctions: nov.novel_junctions,
             novel_ends: nov.novel_ends,
             delta_shift: 0.0,
+            nuisance: false,
         });
     }
     for &pi in &sel.support {
@@ -1639,6 +1640,7 @@ fn solve_one_cohort_locus(
             novel_junctions: novelty[pi].novel_junctions,
             novel_ends: novelty[pi].novel_ends,
             delta_shift: novel_prior_shift * ell[pi],
+            nuisance: false,
         });
     }
     if id_paths.is_empty() {
