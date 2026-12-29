@@ -378,7 +378,7 @@ fi
 
 run git tag -a "$TAG" -m "isobath v${VERSION}"
 run git push origin HEAD:main
-run git push origin "$TAG"
+run git push origin "refs/tags/$TAG"
 
 if [[ "$GITHUB_RELEASE" == true ]]; then
     NOTES="$(mktemp)"
