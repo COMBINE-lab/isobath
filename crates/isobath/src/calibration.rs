@@ -79,25 +79,25 @@ pub fn denovo_calibration_path(l: &BuiltLocus, min_reads: usize) -> Option<Path>
     Some(Path(full))
 }
 
-/// Collect (locus_index, reference_path) calibration targets: uses single-isoform annotated loci
-/// when at least `MIN_ANNOT_CALIB_LOCI` are present (preserving guided mode bit-for-bit);
-/// otherwise augments with clean single-chain multi-exon de novo loci.
+/// Collect `(locus_index, reference_path)` calibration targets from all eligible single-isoform
+/// annotated loci and clean single-chain multi-exon unannotated loci present in `loci`.
+/// Callers in guided legacy mode omit unannotated loci from `loci` once `MIN_ANNOT_CALIB_LOCI`
+/// annotated targets are available, preserving legacy behavior bit-for-bit; callers in `auto`
+/// mode pass both pools so calibration weights annotated and unannotated targets smoothly by
+/// empirical sample size without any hard sparsity threshold.
 pub fn calibration_targets(loci: &[BuiltLocus], min_reads: usize) -> Vec<(usize, Path)> {
-    let mut targets: Vec<(usize, Path)> = loci.iter().enumerate()
-        .filter(|(_, l)| l.annotated_paths.len() == 1 && l.n_reads >= min_reads)
-        .map(|(i, l)| (i, l.annotated_paths[0].1.clone()))
-        .collect();
-    if targets.len() >= MIN_ANNOT_CALIB_LOCI {
-        return targets;
-    }
-    let n_annot = targets.len();
+    let mut targets: Vec<(usize, Path)> = Vec::new();
+    let mut n_annot = 0usize;
     for (i, l) in loci.iter().enumerate() {
-        if let Some(p) = denovo_calibration_path(l, min_reads) {
+        if l.annotated_paths.len() == 1 && l.n_reads >= min_reads {
+            targets.push((i, l.annotated_paths[0].1.clone()));
+            n_annot += 1;
+        } else if let Some(p) = denovo_calibration_path(l, min_reads) {
             targets.push((i, p));
         }
     }
     if targets.len() > n_annot {
-        tracing::info!("calibration fallback: {n_annot} annotated + {} single-chain de novo loci", targets.len() - n_annot);
+        tracing::info!("calibration targets: {n_annot} annotated + {} single-chain unannotated loci", targets.len() - n_annot);
     }
     targets
 }

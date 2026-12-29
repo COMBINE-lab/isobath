@@ -321,9 +321,10 @@ pub struct Args {
     pub pre_mrna_model: bool,
     /// v0.4: routing for unannotated loci (`annotated_paths.is_empty()`) in guided runs:
     /// "legacy" keeps guided prior/lambda; "auto" uses the annotation-free prior and `over_cap=1`
-    /// on unannotated loci and lowers lambda to `<= 16` when the annotation is sparse (>= 15% of
-    /// expressed loci unannotated); "denovo" always uses the annotation-free prior, `over_cap=1`,
-    /// and `lambda <= 16` on unannotated loci.
+    /// on unannotated loci, pools annotated and single-chain unannotated calibration targets, and
+    /// sets the unannotated-locus BIC multiplier smoothly via Empirical-Bayes surprisal
+    /// `min(lambda, m_dn * (1 - ln(pi_u)))` from expressed spliced loci; "denovo" always uses
+    /// `m_dn = min(lambda, 16)` on unannotated loci.
     #[arg(long, default_value = "legacy")]
     pub unannotated_locus_mode: String,
     /// R4 WS2: constrain candidate enumeration and column-generation pricing to pairwise-phased
@@ -1093,6 +1094,39 @@ pub(crate) fn end_stats(graph: &SpliceGraph, classes: &[ReadClass], observed: Op
             EndStat { seg, is_start, n, n_polya: n_pa, expected, expected_polya: if is_start { 0.0 } else { expected * em.polya_fp } }
         })
         .collect()
+}
+
+/// Resolve the end-confirmation ratio threshold from the calibrated null quantile:
+/// non-finite values (empty calibration set) fall back to `floor`; finite values are clamped to
+/// `[floor, max_calibrated]` rather than resetting `> max_calibrated` down to `floor`.
+fn resolve_end_ratio_star(calibrated: f64, floor: f64, max_calibrated: f64) -> f64 {
+    if !calibrated.is_finite() {
+        floor
+    } else {
+        calibrated.clamp(floor, max_calibrated.max(floor))
+    }
+}
+
+/// Empirical-Bayes unannotated-locus penalty multiplier for guided runs:
+/// estimates missing-gene probability `pi_u = (n_unannot_spliced + 1) / (n_annot_spliced + n_unannot_spliced + 2)`
+/// from expressed spliced loci and scales the de novo baseline `m_dn = min(base_lambda, 16)`
+/// smoothly by its surprisal `1 - ln(pi_u)`, clamped to `[m_dn, base_lambda]`.
+/// Returns `(m_eff, pi_u)`.
+fn unannotated_locus_lambda(
+    base_lambda: f64,
+    n_annot_spliced: usize,
+    n_unannot_spliced: usize,
+    mode: &str,
+) -> (f64, f64) {
+    let pi_u = (n_unannot_spliced as f64 + 1.0)
+        / (n_annot_spliced as f64 + n_unannot_spliced as f64 + 2.0);
+    let m_dn = base_lambda.min(16.0);
+    let m_eff = match mode {
+        "denovo" => m_dn,
+        "auto" => (m_dn * (1.0 - pi_u.ln())).clamp(m_dn, base_lambda),
+        _ => base_lambda,
+    };
+    (m_eff, pi_u)
 }
 
 /// Calibration of the end-confirmation ratios on single-isoform loci: (1 − α) quantiles of the
@@ -3285,8 +3319,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let mut bayes_denovo = zero_bayes;
     let mut seen_ids: FxHashSet<String> = FxHashSet::default();
     let mut n_total_loci = 0usize;
-    let mut n_annot_loci = 0usize;
-    let mut n_unannot_ge5 = 0usize;
+    let mut n_annot_spliced = 0usize;
+    let mut n_unannot_spliced = 0usize;
     let mut denovo_run = true;
     let mut export_cands: Vec<(f64, String)> = Vec::new();
     let mut annot_calib_loci: Vec<BuiltLocus> = Vec::new();
@@ -3320,12 +3354,17 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                 "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
 
             n_total_loci += 1;
+            let has_junction = l.graph.edges.iter().any(|&(_, _, k)| {
+                matches!(k, isobath_graph::EdgeKind::Junction { .. })
+            });
             if l.annotated_paths.is_empty() {
-                if l.n_reads >= 5 {
-                    n_unannot_ge5 += 1;
+                if has_junction {
+                    n_unannot_spliced += 1;
                 }
             } else {
-                n_annot_loci += 1;
+                if has_junction {
+                    n_annot_spliced += 1;
+                }
                 denovo_run = false;
             }
             if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
@@ -3364,7 +3403,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     denovo_calib_loci.shrink_to_fit();
                 }
             } else if (annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
-                || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 1024))
+                || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 2048))
                 && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
             {
                 l.end_refinements = None;
@@ -3379,23 +3418,11 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         Ok(())
     })?;
     drop(seen_ids);
-    // Measure annotation sparsity using expressed loci with >= 5 reads so tiny 2-4 read
-    // intergenic clusters on complete annotations never trigger sparse-GTF mode.
-    let unannot_frac = n_unannot_ge5 as f64 / (n_annot_loci + n_unannot_ge5).max(1) as f64;
-    let sparse_gtf_detected = !denovo_run && n_unannot_ge5 >= 5 && unannot_frac >= 0.15;
-    let use_sparse_denovo_calib = sparse_gtf_detected
-        && a.unannotated_locus_mode != "legacy"
-        && denovo_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
-        && denovo_calib_loci.len() > annot_calib_loci.len();
-    let calib_loci: Vec<BuiltLocus> = if use_sparse_denovo_calib {
-        tracing::info!(
-            annot_calib = annot_calib_loci.len(),
-            denovo_calib = denovo_calib_loci.len(),
-            unannot_frac,
-            "sparse -G detected: calibrating end model and noise rate from single-chain unannotated loci"
-        );
-        drop(annot_calib_loci);
-        denovo_calib_loci
+    let pool_calib = a.unannotated_locus_mode != "legacy";
+    let calib_loci: Vec<BuiltLocus> = if pool_calib {
+        let mut pooled = annot_calib_loci;
+        pooled.extend(denovo_calib_loci);
+        pooled
     } else if annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI {
         drop(denovo_calib_loci);
         annot_calib_loci
@@ -3499,11 +3526,18 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     drop(calib_background_q);
     drop(calib_channels);
 
-    let degenerate = |q: f64| !q.is_finite() || q > a.end_ratio_max_calibrated;
-    let ratio_star = if end_confirm && degenerate(ratio_cal) { a.end_ratio_floor } else { ratio_cal.max(a.end_ratio_floor) };
-    let ratio_pa_star = if end_confirm && degenerate(ratio_pa_cal) { a.end_ratio_floor } else { ratio_pa_cal.max(a.end_ratio_floor) };
+    let ratio_star = if end_confirm {
+        resolve_end_ratio_star(ratio_cal, a.end_ratio_floor, a.end_ratio_max_calibrated)
+    } else {
+        ratio_cal.max(a.end_ratio_floor)
+    };
+    let ratio_pa_star = if end_confirm {
+        resolve_end_ratio_star(ratio_pa_cal, a.end_ratio_floor, a.end_ratio_max_calibrated)
+    } else {
+        ratio_pa_cal.max(a.end_ratio_floor)
+    };
     if end_confirm && a.identify {
-        tracing::info!("end-confirmation ratio: calibrated {:.2} (poly(A) {:.2}); used {:.2} (poly(A) {:.2}); floor applies when calibrated > {}", ratio_cal, ratio_pa_cal, ratio_star, ratio_pa_star, a.end_ratio_max_calibrated);
+        tracing::info!("end-confirmation ratio: calibrated {:.2} (poly(A) {:.2}); used {:.2} (poly(A) {:.2}); clamped to [{}, {}]", ratio_cal, ratio_pa_cal, ratio_star, ratio_pa_star, a.end_ratio_floor, a.end_ratio_max_calibrated);
     }
     if a.identify {
         tracing::info!("identification layer: measure {} eps {:.4} ({}; free-eps diagnostic {:.4} from {} loci), delta {} (mult {} gamma {}), end null ratio* {:.2} (n={}) polyA ratio* {:.2} (n={})", a.identify_noise, layer_eps, a.identify_eps, free_eps, n_layer_eps, a.identify_delta, delta_mult, ebic_gamma, ratio_star, n_ratio, ratio_pa_star, n_ratio_pa);
@@ -3516,8 +3550,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         )?;
     }
     let bayes_phat: Option<BayesPhat> = if need_phat {
-        let ph = if use_sparse_denovo_calib {
-            finalize_bayes_phat(zero_bayes, bayes_denovo)
+        let ph = if pool_calib {
+            finalize_bayes_phat(merge_bayes_counts(bayes_annot, bayes_denovo), zero_bayes)
         } else {
             finalize_bayes_phat(bayes_annot, bayes_denovo)
         };
@@ -3577,31 +3611,28 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         }
     };
     let novel_prior_shift = if a.novel_prior_identify_shift { 1.0 } else { 0.0 };
-    let unannot_denovo_active = !denovo_run
-        && (a.unannotated_locus_mode == "denovo"
-            || (a.unannotated_locus_mode == "auto" && sparse_gtf_detected));
-    let unannot_use_denovo_prior = unannot_denovo_active && novel_prior_source == "embedded-r4";
-    let unannot_relax_lambda = unannot_denovo_active;
-    // On complete reference annotations (not sparse), enforce the historical >= 5-read minimum
-    // on unannotated NL* loci so emitting 2-4 read NL* loci during build-loci for sparse-GTF
-    // readiness adds zero intergenic noise on genome-complete GTFs.
-    let min_unannot_reads_guided: usize = if !denovo_run && !unannot_denovo_active { 5 } else { 0 };
+    let unannot_model_active = !denovo_run && a.unannotated_locus_mode != "legacy";
+    let unannot_use_denovo_prior = unannot_model_active && novel_prior_source == "embedded-r4";
     let unannot_denovo_prior_model: Option<crate::novel_prior::NovelPriorModel> =
         if unannot_use_denovo_prior {
             Some(crate::novel_prior::NovelPriorModel::embedded_denovo()?)
         } else {
             None
         };
-    if !denovo_run && a.unannotated_locus_mode != "legacy" {
+    if unannot_model_active {
+        let (sample_m, pi_u) = unannotated_locus_lambda(
+            lambdas.first().copied().unwrap_or(64.0),
+            n_annot_spliced,
+            n_unannot_spliced,
+            &a.unannotated_locus_mode,
+        );
         tracing::info!(
             mode = a.unannotated_locus_mode.as_str(),
-            n_annot_loci,
-            n_unannot_ge5,
-            unannot_frac,
-            sparse_gtf_detected,
-            unannot_denovo_active,
-            min_unannot_reads_guided,
-            "unannotated-locus routing configured"
+            n_annot_spliced,
+            n_unannot_spliced,
+            pi_u,
+            unannot_lambda = sample_m,
+            "empirical-Bayes unannotated-locus routing configured"
         );
     }
     if let Some(m) = novel_prior_model.as_ref() {
@@ -3978,7 +4009,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                                 &lo.calls,
                                 a_ref.end_cluster_tol,
                                 a_ref.end_min_dist.round() as i64,
-                                (denovo_run || unannot_denovo_active) && is_unannotated_locus,
+                                (denovo_run || unannot_model_active) && is_unannotated_locus,
                             )
                         } else {
                             (std::collections::HashSet::new(), std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new())
@@ -4156,9 +4187,6 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let mut layers = Vec::new();
             let mut objs: Vec<ObjRow> = Vec::new();
             let mut colgen_row = None;
-            if l.annotated_paths.is_empty() && l.n_reads < min_unannot_reads_guided {
-                return (calls, layers, (l.spec.id.clone(), l.n_paths, false), None, objs, Vec::new());
-            }
             let graph = SpliceGraph::from_export(&l.graph);
             let (seg_lens, exonic_len) = segment_lengths(l);
             let build_lik = |ps: &[Path]| -> LikMatrix {
@@ -4388,10 +4416,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             } else {
                 novel_prior_model
             };
-            // Do not multiply pure de novo runs (or sparse-GTF unannotated loci) by
+            // Do not multiply pure de novo runs (or unannotated loci in guided runs) by
             // over_cap_lambda_scale: without an annotated g0 scaffold, every isoform is unannotated
             // and a 4x-16x multiplier collapses multi-isoform genes to a single isoform.
-            let lambda_scale = if over_cap && !denovo_run && !(is_unannot_locus && unannot_denovo_active) {
+            let lambda_scale = if over_cap && !denovo_run && !(is_unannot_locus && unannot_model_active) {
                 a.over_cap_lambda_scale
             } else {
                 1.0
@@ -4429,7 +4457,30 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     l.phased_junction_pairs.as_deref(),
                     bayes_phat.as_ref().map(|_| &comp_fn as &dyn Fn(f64) -> (f64, f64)))
             } else { Vec::new() };
-            let mut ell: Vec<f64> = if let Some(model) = active_prior_model {
+            let unannot_pi_u = if is_unannot_locus && unannot_model_active {
+                unannotated_locus_lambda(
+                    lambdas.first().copied().unwrap_or(64.0),
+                    n_annot_spliced,
+                    n_unannot_spliced,
+                    &a.unannotated_locus_mode,
+                )
+                .1
+            } else {
+                0.0
+            };
+            let mut ell: Vec<f64> = if let (true, Some(guided_m), Some(denovo_m)) = (
+                is_unannot_locus && unannot_model_active && a.unannotated_locus_mode == "auto",
+                novel_prior_model,
+                unannot_denovo_prior_model.as_ref(),
+            ) {
+                cand_features.iter().enumerate().map(|(p, f)| {
+                    if novelty[p].annotated_transcript {
+                        0.0
+                    } else {
+                        crate::novel_prior::NovelPriorModel::blend_log_odds(guided_m, denovo_m, f, unannot_pi_u)
+                    }
+                }).collect()
+            } else if let Some(model) = active_prior_model {
                 cand_features.iter().enumerate().map(|(p, f)|
                     if novelty[p].annotated_transcript { 0.0 } else { model.log_odds(f) }).collect()
             } else { vec![0.0; paths.len()] };
@@ -4504,7 +4555,11 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
             let mut selection_cache=SelectionCache::new(lik_sel_ref,sel_cfg.em);
             timing.selection_setup_micros+=setup_timer.elapsed().as_micros();
             for &m in lambdas {
-                let m_eff = if is_unannot_locus && unannot_relax_lambda { m.min(16.0) } else { m };
+                let m_eff = if is_unannot_locus && unannot_model_active {
+                    unannotated_locus_lambda(m, n_annot_spliced, n_unannot_spliced, &a.unannotated_locus_mode).0
+                } else {
+                    m
+                };
                 for (prior, factor, bonus) in priors.iter().map(|(n, f, b)| (n.as_str(), *f, *b)) {
                     let selection_timer=std::time::Instant::now();
                     let mut pen = PenaltyConfig { lambda0: bic.lambda0 * m_eff * lambda_scale, annotated_factor: factor, annotated_bonus: bonus, ..bic }.penalties(&novelty);
@@ -5866,6 +5921,45 @@ mod ont_end_tests {
         let (eps_ni, _, pre_ni) = estimate_noise_eps_decoupled(std::slice::from_ref(&non_int_locus), 10);
         assert!((eps_ni - 0.10).abs() < 1e-6, "non-intronic unspliced mismatch must still count in eps, got {eps_ni}");
         assert!((pre_ni - 0.0).abs() < 1e-6, "non-intronic mismatch must not count as pre-mRNA, got {pre_ni}");
+    }
+
+    #[test]
+    fn ratio_star_clamps_finite_above_cap_and_falls_back_only_on_nonfinite() {
+        assert!((resolve_end_ratio_star(f64::NAN, 3.0, 100.0) - 3.0).abs() < 1e-12);
+        assert!((resolve_end_ratio_star(f64::INFINITY, 3.0, 100.0) - 3.0).abs() < 1e-12);
+        assert!((resolve_end_ratio_star(1.5, 3.0, 100.0) - 3.0).abs() < 1e-12);
+        assert!((resolve_end_ratio_star(17.5, 3.0, 100.0) - 17.5).abs() < 1e-12);
+        assert!((resolve_end_ratio_star(154.5, 3.0, 100.0) - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unannotated_locus_lambda_interpolates_smoothly_by_empirical_bayes_surprisal() {
+        let (m_complete, pi_c) = unannotated_locus_lambda(64.0, 21_891, 888, "auto");
+        assert!((m_complete - 64.0).abs() < 1e-12, "complete GTF should stay at 64.0, got {m_complete}");
+        assert!(pi_c < 0.05);
+
+        let (m_half, _) = unannotated_locus_lambda(64.0, 4_000, 4_000, "auto");
+        assert!(m_half > 25.0 && m_half < 30.0, "50% GTF should interpolate smoothly (~27.1), got {m_half}");
+
+        let (m_chr1, _) = unannotated_locus_lambda(64.0, 1_200, 6_500, "auto");
+        assert!(m_chr1 > 16.0 && m_chr1 < 20.0, "chr1-only GTF should be near de novo (~18.7), got {m_chr1}");
+
+        let (m_3pct, _) = unannotated_locus_lambda(64.0, 250, 7_500, "auto");
+        assert!(m_3pct > 16.0 && m_3pct < 17.0, "3% GTF should be ~16.5, got {m_3pct}");
+
+        let (m_leg, _) = unannotated_locus_lambda(64.0, 0, 1_000, "legacy");
+        assert!((m_leg - 64.0).abs() < 1e-12);
+
+        let (m_dn, _) = unannotated_locus_lambda(64.0, 20_000, 10, "denovo");
+        assert!((m_dn - 16.0).abs() < 1e-12);
+
+        // Monotonicity across missingness grid.
+        let mut prev = f64::INFINITY;
+        for u in [0, 100, 500, 2_000, 5_000, 9_000, 10_000] {
+            let (m, _) = unannotated_locus_lambda(64.0, 10_000 - u, u, "auto");
+            assert!(m <= prev + 1e-12, "expected monotone non-increasing m_eff, got {m} > {prev}");
+            prev = m;
+        }
     }
 }
 

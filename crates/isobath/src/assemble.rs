@@ -324,6 +324,9 @@ impl Args {
         if p.is_modern() || self.pre_mrna_model.is_some() {
             solve.extend(["--pre-mrna-model".into(), pre_mrna_val.to_string().into()]);
         }
+        if p.is_modern() {
+            solve.extend(["--end-ratio-max-calibrated".into(), "100".into()]);
+        }
         let unannot_mode = self.unannotated_locus_mode.clone().unwrap_or_else(|| {
             if p.is_modern() { "auto".to_string() } else { "legacy".to_string() }
         });
