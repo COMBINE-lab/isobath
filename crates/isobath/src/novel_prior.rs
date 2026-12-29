@@ -251,24 +251,60 @@ impl NovelPriorModel {
         })
     }
 
+    /// Raw GBDT log-odds before scaling, clipping, or `min_prob` gating.
+    fn gbdt_raw_log_odds(&self, feat: &CandidateFeatures) -> Option<f64> {
+        let g = self.gbdt.as_ref()?;
+        let mut x_stack = [f64::NAN; 64];
+        let raw_lo = if self.feature_indices.len() == self.features.len() && self.features.len() <= x_stack.len() {
+            for (j, &idx) in self.feature_indices.iter().enumerate() {
+                x_stack[j] = feat.values.get(idx).copied().unwrap_or(f64::NAN);
+            }
+            let x = &x_stack[..self.features.len()];
+            let mut acc = g.base_score;
+            for t in &g.trees { acc += t.eval(x); }
+            acc
+        } else {
+            let mut acc = g.base_score;
+            let xv: Vec<f64> = self.features.iter().map(|name| feat.get(name).unwrap_or(f64::NAN)).collect();
+            for t in &g.trees { acc += t.eval(&xv); }
+            acc
+        };
+        Some(raw_lo)
+    }
+
+    /// Raw GBDT posterior probability `sigmoid(raw_lo)` before `min_prob` gating.
+    pub fn raw_prob(&self, feat: &CandidateFeatures) -> Option<f64> {
+        self.gbdt_raw_log_odds(feat).map(|z| 1.0 / (1.0 + (-z).exp()))
+    }
+
+    /// Bayesian model average of a guided prior (weight `1 - pi_u`) and an annotation-free
+    /// de novo prior (weight `pi_u`) in probability space:
+    /// `p = (1 - pi_u) * p_guided + pi_u * p_denovo`, mapped back to scaled log-odds with
+    /// interpolated scale, clipping bounds, and multi-exon probability floor.
+    pub fn blend_log_odds(guided: &Self, denovo: &Self, feat: &CandidateFeatures, pi_u: f64) -> f64 {
+        let w_dn = pi_u.clamp(0.0, 1.0);
+        let w_g = 1.0 - w_dn;
+        let (Some(p_g), Some(p_dn)) = (guided.raw_prob(feat), denovo.raw_prob(feat)) else {
+            return w_g * guided.log_odds(feat) + w_dn * denovo.log_odds(feat);
+        };
+        let p = (w_g * p_g + w_dn * p_dn).clamp(1e-9, 1.0 - 1e-9);
+        let min_p = w_g * guided.gbdt.as_ref().map_or(0.0, |g| g.min_prob)
+            + w_dn * denovo.gbdt.as_ref().map_or(0.0, |g| g.min_prob);
+        if feat.is_multiexon && min_p > 0.0 && p < min_p {
+            return -1e5;
+        }
+        let scale = w_g * guided.gbdt.as_ref().map_or(16.0, |g| g.scale)
+            + w_dn * denovo.gbdt.as_ref().map_or(16.0, |g| g.scale);
+        let lo = w_g * guided.logodds_lo + w_dn * denovo.logodds_lo;
+        let hi = w_g * guided.logodds_hi + w_dn * denovo.logodds_hi;
+        let raw_lo = (p / (1.0 - p)).ln();
+        (raw_lo * scale).clamp(lo, hi)
+    }
+
     /// Log-odds ℓ_p for one candidate (evaluated only on unannotated candidates by the caller).
     pub fn log_odds(&self, feat: &CandidateFeatures) -> f64 {
         if let Some(g) = &self.gbdt {
-            let mut x_stack = [f64::NAN; 64];
-            let raw_lo = if self.feature_indices.len() == self.features.len() && self.features.len() <= x_stack.len() {
-                for (j, &idx) in self.feature_indices.iter().enumerate() {
-                    x_stack[j] = feat.values.get(idx).copied().unwrap_or(f64::NAN);
-                }
-                let x = &x_stack[..self.features.len()];
-                let mut acc = g.base_score;
-                for t in &g.trees { acc += t.eval(x); }
-                acc
-            } else {
-                let mut acc = g.base_score;
-                let xv: Vec<f64> = self.features.iter().map(|name| feat.get(name).unwrap_or(f64::NAN)).collect();
-                for t in &g.trees { acc += t.eval(&xv); }
-                acc
-            };
+            let raw_lo = self.gbdt_raw_log_odds(feat).unwrap();
             if feat.is_multiexon && g.min_prob > 0.0 {
                 let prob = 1.0 / (1.0 + (-raw_lo).exp());
                 if prob < g.min_prob {
@@ -959,5 +995,34 @@ mod tests {
         let g = m.gbdt.as_ref().expect("de novo embedded prior must be a GBDT model");
         assert_eq!(g.trees.len(), 100);
         assert_eq!(g.min_prob, 0.0);
+    }
+
+    #[test]
+    fn blend_log_odds_interpolates_in_probability_space_without_cliff_poisoning() {
+        let mk = |base_score: f64, scale: f64, min_prob: f64| NovelPriorModel {
+            features: vec!["n_unique".into()],
+            mean: vec![], std: vec![], coef: vec![], intercept: 0.0,
+            logodds_lo: -200.0, logodds_hi: 200.0, c_min: 1.0, c_max: 1000.0,
+            depth_aware: None,
+            gbdt: Some(GbdtModel { base_score, scale, min_prob, trees: vec![] }),
+            feature_indices: vec![],
+        };
+        // Guided model gives raw prob ~0.018 (< min_prob 0.20 -> -1e5 alone);
+        // De novo model gives raw prob ~0.953.
+        let guided = mk(-4.0, 22.0, 0.20);
+        let denovo = mk(3.0, 16.0, 0.0);
+        let feat = CandidateFeatures {
+            is_annotated: false, is_multiexon: true,
+            values: vec![f64::NAN; FEATURE_NAMES.len()],
+        };
+        assert_eq!(NovelPriorModel::blend_log_odds(&guided, &denovo, &feat, 0.0), -1e5);
+        let at_one = NovelPriorModel::blend_log_odds(&guided, &denovo, &feat, 1.0);
+        assert!((at_one - denovo.log_odds(&feat)).abs() < 1e-6);
+        // At pi_u = 0.5, probability average is ~0.485 >> min_p 0.10, so no -1e5 cliff poisoning.
+        let at_half = NovelPriorModel::blend_log_odds(&guided, &denovo, &feat, 0.5);
+        assert!(at_half.is_finite() && at_half > -5.0 && at_half < 5.0, "expected smooth mid log-odds, got {at_half}");
+        // At pi_u = 0.02 (complete GTF), probability average is ~0.037 < min_p 0.196 -> gated out.
+        let at_complete = NovelPriorModel::blend_log_odds(&guided, &denovo, &feat, 0.02);
+        assert_eq!(at_complete, -1e5);
     }
 }

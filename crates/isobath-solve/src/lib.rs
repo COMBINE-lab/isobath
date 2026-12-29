@@ -1210,6 +1210,12 @@ pub struct CandInfo {
     /// delta_shift (feature-favoured novel) lowers the bar; negative raises it.
     #[serde(default)]
     pub delta_shift: f64,
+    /// Non-transcript nuisance component (e.g. unspliced gene-body pre-mRNA): participates in the
+    /// full EM fit and leave-one-out null models so spurious candidates cannot absorb its reads,
+    /// but is never reported, never enters transcript ambiguity families, never suppresses real
+    /// transcripts' unique read counts, and has its posterior read mass accounted as background.
+    #[serde(default)]
+    pub nuisance: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1319,6 +1325,11 @@ pub struct Identification {
     /// Assigned read counts for reported paths/families, pooled in the same way as theta_reported.
     pub assigned_reads_reported: Vec<f64>,
     pub background_assigned_reads: f64,
+    /// Posterior assigned read counts absorbed by non-transcript nuisance components (e.g.
+    /// unspliced gene-body pre-mRNA). Conserved disjointly with `reported`, `unreported`,
+    /// `background`, and `unexplained`.
+    #[serde(default)]
+    pub nuisance_assigned_reads: f64,
     pub unreported_assigned_reads: f64,
     /// Reads with a zero/nonfinite mixture score, for which no posterior assignment is defined.
     pub unexplained_reads: f64,
@@ -1403,6 +1414,7 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
         assigned_reads: vec![0.0; np],
         assigned_reads_reported: vec![0.0; np],
         background_assigned_reads: 0.0,
+        nuisance_assigned_reads: 0.0,
         unreported_assigned_reads: 0.0,
         unexplained_reads: 0.0,
         eps: lik.noise_eps,
@@ -1430,11 +1442,16 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
         return out;
     }
     let mut active = vec![false; np];
+    let mut unique_active = vec![false; np];
     for &p in &support {
         active[p] = true;
+        if !cands[p].nuisance {
+            unique_active[p] = true;
+        }
     }
-    out.n_unique = lik.unique_counts(&active);
-    let delta = cfg.delta + if cfg.ebic_gamma > 0.0 { cfg.ebic_gamma * (support.len() as f64).ln() } else { 0.0 };
+    out.n_unique = lik.unique_counts(&unique_active);
+    let n_real_support = support.iter().filter(|&&p| !cands[p].nuisance).count().max(1);
+    let delta = cfg.delta + if cfg.ebic_gamma > 0.0 { cfg.ebic_gamma * (n_real_support as f64).ln() } else { 0.0 };
     out.delta = delta;
 
     let full = em_fit(lik, &support, None, cfg.em);
@@ -1444,6 +1461,8 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
     out.loglik = full.loglik;
     out.eps = full.eps;
     (out.assigned_reads, out.background_assigned_reads, out.unexplained_reads) = posterior_read_counts(lik, &full.theta, full.eps);
+    let nuisance_theta: f64 = support.iter().filter(|&&p| cands[p].nuisance).map(|&p| full.theta[p]).sum();
+    let mature_scale = (1.0 - nuisance_theta).max(1e-9);
     let nuisance_nonconverged = std::cell::Cell::new(0usize);
     let nuisance_max_gap = std::cell::Cell::new(0.0_f64);
     let ll_without_upper = |drop: &[usize], init: &[f64]| -> f64 {
@@ -1458,9 +1477,12 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
     let mut identified = vec![false; np];
     let mut positional: Vec<usize> = Vec::new();
     for &p in &support {
+        if cands[p].nuisance {
+            continue;
+        }
         let d = identification_lrt::drop_lower(full.loglik,ll_without_upper(&[p], &full.theta),lik.total_count());
         out.lrt[p] = d;
-        if !cands[p].annotated && full.theta[p] < cfg.novel_min_theta {
+        if !cands[p].annotated && full.theta[p] / mature_scale < cfg.novel_min_theta {
             continue;
         }
         // Per-candidate identification bar. Novel paths use the plain Δ shifted by the novel-prior
@@ -1489,7 +1511,7 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
     }
 
     // Families among non-identified fitted candidates: linked when they share posterior mass.
-    let ambiguous: Vec<usize> = support.iter().copied().filter(|&p| !identified[p]).collect();
+    let ambiguous: Vec<usize> = support.iter().copied().filter(|&p| !identified[p] && !cands[p].nuisance).collect();
     let mut parent: Vec<usize> = (0..np).collect();
     if ambiguous.len() > 1 {
         let w = 1.0 - full.eps;
@@ -1503,7 +1525,7 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
             if y <= 0.0 {
                 continue;
             }
-            let posts: Vec<(usize, f64)> = row.iter().filter(|(p, _)| !identified[*p] && active[*p]).map(|(p, l)| (p, w * full.theta[p] * l / y)).filter(|(_, v)| *v > 0.0).collect();
+            let posts: Vec<(usize, f64)> = row.iter().filter(|(p, _)| !identified[*p] && active[*p] && !cands[*p].nuisance).map(|(p, l)| (p, w * full.theta[p] * l / y)).filter(|(_, v)| *v > 0.0).collect();
             for a in 0..posts.len() {
                 for b in a + 1..posts.len() {
                     let (p, q) = (posts[a].0.min(posts[b].0), posts[a].0.max(posts[b].0));
@@ -1559,7 +1581,7 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
             .unwrap();
         // The floor applies to the reported unit: an ambiguous family's total abundance, not an
         // arbitrary member's share. Applying it only in the identified route let families bypass it.
-        let passes_floor = cands[representative].annotated || theta >= cfg.novel_min_theta;
+        let passes_floor = cands[representative].annotated || theta / mature_scale >= cfg.novel_min_theta;
         let reported = passes_floor && (joint > delta || members.iter().any(|&m| out.by_share[m]));
         let assigned_reads = members.iter().map(|&p| out.assigned_reads[p]).sum();
         let fid = out.families.len();
@@ -1631,7 +1653,9 @@ pub fn identify(lik: &LikMatrix, cands: &[CandInfo], cfg: &IdentifyConfig) -> Id
             }
         }
     }
-    out.unreported_assigned_reads = (out.assigned_reads.iter().sum::<f64>() - out.assigned_reads_reported.iter().sum::<f64>()).max(0.0);
+    let nuisance_reads: f64 = (0..np).filter(|&p| cands[p].nuisance).map(|p| out.assigned_reads[p]).sum();
+    out.nuisance_assigned_reads = nuisance_reads;
+    out.unreported_assigned_reads = (out.assigned_reads.iter().sum::<f64>() - out.assigned_reads_reported.iter().sum::<f64>() - nuisance_reads).max(0.0);
     out.nuisance_nonconverged = nuisance_nonconverged.get();
     out.nuisance_max_gap = nuisance_max_gap.get();
     out

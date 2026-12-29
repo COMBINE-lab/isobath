@@ -214,6 +214,10 @@ pub struct Args {
     /// v0.3: admit fallback boundary ends for guided spliced novel terminal exons with >= 2 unclipped reads.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
     pub novel_terminal_end_fallback: bool,
+    /// v0.4: require spliced overhangs to beat unspliced straight-on continuation into the
+    /// intron on both sides (adapted from WEFT v0.16.0 `reads.hpp::beyond`, MIT License).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set, help_heading = "Advanced tuning")]
+    pub check_unspliced_beyond: bool,
     /// v0.3: minimum fraction of reads with MAPQ > 0 required to emit an unannotated novel locus in
     /// guided mode (0.0 disables; suppresses paralog multi-mapper echoes, inspired by WEFT `doubt`).
     #[arg(long, default_value_t = 0.0, help_heading = "Advanced tuning")]
@@ -269,7 +273,8 @@ impl Args {
                 if !given("rescue_tails") { self.rescue_tails = true; }
                 if !given("novel_terminal_end_fallback") { self.novel_terminal_end_fallback = true; }
                 if !given("novel_locus_min_mapq_frac") { self.novel_locus_min_mapq_frac = 0.5; }
-                if self.gtf.is_none() && !given("min_novel_locus_reads") {
+                if !given("check_unspliced_beyond") { self.check_unspliced_beyond = true; }
+                if !given("min_novel_locus_reads") {
                     self.min_novel_locus_reads = 2;
                 }
                 if p == Preset::Pacbio {
@@ -414,6 +419,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
         splice_cal: a.splice_cal,
         rescue_tails: a.rescue_tails,
         novel_terminal_end_fallback: a.novel_terminal_end_fallback,
+        check_unspliced_beyond: a.check_unspliced_beyond,
     };
 
     // Coordinate sweep. The BAM is sorted and loci on one strand are disjoint intervals, so an

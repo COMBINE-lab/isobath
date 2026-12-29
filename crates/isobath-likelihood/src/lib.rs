@@ -796,6 +796,30 @@ impl LikMatrix {
         }
     }
 
+    /// Return a copy of this matrix with one additional likelihood column appended (e.g., a
+    /// temporary unspliced pre-mRNA sink during quantification). Preserves counts and background.
+    pub fn with_extra_column(&self, col_vals: &[f64]) -> Self {
+        assert_eq!(col_vals.len(), self.n_classes());
+        let rows = self.n_classes();
+        let cols = self.n_paths();
+        let mut tri = TriMat::new((rows, cols + 1));
+        for (val, (r, c)) in self.mat.iter() {
+            tri.add_triplet(r, c, *val);
+        }
+        for (r, &v) in col_vals.iter().enumerate() {
+            if v > 0.0 && v.is_finite() {
+                tri.add_triplet(r, cols, v);
+            }
+        }
+        Self {
+            mat: tri.to_csr(),
+            counts: self.counts.clone(),
+            n_reads: self.n_reads.clone(),
+            noise_eps: self.noise_eps,
+            noise_q: self.noise_q.clone(),
+        }
+    }
+
     /// Adds a background component: every class gets q_c = `q` and mixture weight `eps`.
     pub fn with_noise(mut self, eps: f64, q: f64) -> Self {
         self.noise_eps = eps;
