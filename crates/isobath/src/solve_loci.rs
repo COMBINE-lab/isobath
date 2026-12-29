@@ -1759,6 +1759,32 @@ fn identify_locus(l: &BuiltLocus, graph: &SpliceGraph, paths: &[Path], selected:
             let unique_ok = id.n_unique[k] >= cfg.min_unique
                 || (infos[k].annotated && !cfg.annotated_unique_read);
             if infos[k].annotated && id.tier[k] == TIER_NONE && unique_ok {
+                // Exact 1-D strictly concave nested-epsilon singleton LRT:
+                // H1: (1 - e) * L_{c,k} + e * q_c for e in [lp.eps, 1.0] vs H0: q_c (e = 1.0).
+                // Prevents asymmetric empty-null promotion (e: lp.eps -> 1.0) from penalizing a
+                // real annotated singleton on long interior-truncated transcripts or loci with an
+                // unselected withheld sibling, while charging 0.5*ln(N) for the free parameter e.
+                let bar = id.delta * cfg.annotated_delta_scale;
+                if let Some((e_star, nested_lrt)) = nested_eps_singleton_lrt(&lik, k, lp.eps, n_total) {
+                    if nested_lrt > bar {
+                        id.tier[k] = TIER_IDENTIFIED;
+                        id.lrt[k] = nested_lrt;
+                        id.theta[k] = 1.0;
+                        id.theta_reported[k] = 1.0;
+                        id.eps = e_star;
+                        let mut unit = vec![0.0; lik.n_paths()];
+                        unit[k] = 1.0;
+                        let (ar, bg, unexp) = isobath_solve::posterior_read_counts(&lik, &unit, e_star);
+                        id.assigned_reads[k] = ar[k];
+                        id.assigned_reads_reported[k] = ar[k];
+                        id.unreported_assigned_reads = 0.0;
+                        id.nuisance_assigned_reads = 0.0;
+                        id.background_assigned_reads = bg;
+                        id.unexplained_reads = unexp;
+                    }
+                }
+            }
+            if infos[k].annotated && id.tier[k] == TIER_NONE && unique_ok {
                 let sub_cands = same_chain_profile_subpaths(graph, cand_paths[k], &l.classes);
                 if !sub_cands.is_empty() {
                     let sub_paths: Vec<Path> = sub_cands.iter().map(|(sp, _)| sp.clone()).collect();
@@ -2616,15 +2642,84 @@ pub(crate) fn bayes_select_target(terms: &[OntTerm], outward_hi: bool, plateau: 
     if let Some(pos) = ont_select_end(terms, outward_hi, plateau, K, EPS, win) {
         return Some(pos);
     }
-    if adaptive && phat >= 0.75 {
-        // High-completeness regime (e.g. PacBio, real ONT 5'): allow a clean coverage-drop cluster
-        // down to k=1 (matching read-anchored's low-depth recovery while keeping the eps=0.10 guard).
-        ont_select_end(terms, outward_hi, plateau, 1.0, EPS, win)
-    } else if adaptive && phat >= 0.65 {
+    if adaptive && phat >= 0.65 {
+        // High-completeness regime: allow a clean coverage-drop cluster down to k=2, but never
+        // override an annotated boundary on a single truncated read (k=1).
         ont_select_end(terms, outward_hi, plateau, 2.0, EPS, win)
     } else {
         None
     }
+}
+
+/// Exact 1-D strictly concave nested-epsilon singleton LRT for a single active candidate `k`:
+/// maximizes `sum_c n_c ln((1 - e) L_{c,k} + e q_c)` over `e in [eps_floor, 1.0]` against the
+/// nested background-only null `e = 1.0`, subtracting `0.5 * ln(N)` for the free local `e`.
+/// Returns `Some((e_star, nested_lrt))` when `e_star < 1.0`, or `None` when pure background wins.
+fn nested_eps_singleton_lrt(lik: &LikMatrix, k: usize, eps_floor: f64, n_total: f64) -> Option<(f64, f64)> {
+    let mut col_k = vec![0.0_f64; lik.counts.len()];
+    for (c, row) in lik.mat.outer_iterator().enumerate() {
+        if let Some(&v) = row.get(k) {
+            col_k[c] = v;
+        }
+    }
+    nested_eps_singleton_lrt_cols(&col_k, &lik.noise_q, &lik.counts, eps_floor, n_total)
+}
+
+fn nested_eps_singleton_lrt_cols(col_k: &[f64], noise_q: &[f64], counts: &[f64], eps_floor: f64, n_total: f64) -> Option<(f64, f64)> {
+    let eval_ll = |e: f64| -> f64 {
+        let mut s = 0.0_f64;
+        for c in 0..counts.len() {
+            let n = counts[c];
+            if n <= 0.0 { continue; }
+            let y = (1.0 - e) * col_k[c] + e * noise_q[c];
+            if y <= 0.0 || !y.is_finite() { return f64::NEG_INFINITY; }
+            s += n * y.ln();
+        }
+        s
+    };
+    let eval_grad = |e: f64| -> f64 {
+        let mut g = 0.0_f64;
+        for c in 0..counts.len() {
+            let n = counts[c];
+            if n <= 0.0 { continue; }
+            let num = noise_q[c] - col_k[c];
+            let den = (1.0 - e) * col_k[c] + e * noise_q[c];
+            if den > 0.0 { g += n * num / den; }
+        }
+        g
+    };
+    let null_ll = eval_ll(1.0);
+    let guard = |ll: f64| 256.0 * f64::EPSILON * (1.0 + ll.abs() + n_total);
+    let null_upper = if null_ll.is_finite() { null_ll + guard(null_ll) } else { null_ll };
+    let lo_init = eps_floor.clamp(1e-6, 1.0 - 1e-6);
+    let e_star = if eval_grad(1.0 - 1e-12) >= 0.0 {
+        1.0
+    } else if eval_grad(lo_init) <= 0.0 {
+        lo_init
+    } else {
+        let (mut lo, mut hi) = (lo_init, 1.0 - 1e-12);
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if eval_grad(mid) > 0.0 { lo = mid; } else { hi = mid; }
+        }
+        0.5 * (lo + hi)
+    };
+    if e_star >= 1.0 {
+        return None;
+    }
+    let full_ll = eval_ll(e_star);
+    if !full_ll.is_finite() {
+        return None;
+    }
+    let raw_lrt = if null_upper == f64::NEG_INFINITY {
+        f64::INFINITY
+    } else if null_upper.is_finite() {
+        full_ll - guard(full_ll) - null_upper
+    } else {
+        return None;
+    };
+    let eps_bic = 0.5 * n_total.max(2.0).ln();
+    Some((e_star, raw_lrt - eps_bic))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5960,6 +6055,30 @@ mod ont_end_tests {
             assert!(m <= prev + 1e-12, "expected monotone non-increasing m_eff, got {m} > {prev}");
             prev = m;
         }
+    }
+
+    #[test]
+    fn nested_eps_singleton_rescues_signal_with_incompatible_reads_and_rejects_pure_noise() {
+        // 8 compatible reads (L=0.25 vs q=0.01) + 9 incompatible reads (L=0 vs q=0.05).
+        // With fixed eps=0.03, the 9 incompatible reads drive fixed-eps LRT negative;
+        // nested-eps finds e* ~ 9/17 and yields a strongly positive BIC-penalized LRT.
+        let (e_star, lrt) = nested_eps_singleton_lrt_cols(&[0.25, 0.0], &[0.01, 0.05], &[8.0, 9.0], 0.03, 17.0)
+            .expect("signal should rescue");
+        assert!(e_star > 0.4 && e_star < 0.7, "expected e* near 9/17, got {e_star}");
+        assert!(lrt > 10.0, "expected strongly positive nested LRT, got {lrt}");
+
+        // Pure noise locus where L <= q for all reads: must return None (e* = 1.0).
+        assert!(nested_eps_singleton_lrt_cols(&[0.005, 0.0], &[0.01, 0.05], &[10.0, 10.0], 0.03, 20.0).is_none());
+    }
+
+    #[test]
+    fn bayes_select_target_requires_at_least_two_reads_at_high_completeness() {
+        // Single truncated read at pos 200 must not override an annotated boundary even at phat=0.90.
+        let one = vec![OntTerm { pos: 200, w: 1.0, polya: false }];
+        assert_eq!(bayes_select_target(&one, false, 1.0, 50, 0.90, true), None);
+        // Two reads clustering at pos 200 do form a valid high-completeness target.
+        let two = vec![OntTerm { pos: 200, w: 2.0, polya: false }];
+        assert_eq!(bayes_select_target(&two, false, 2.0, 50, 0.90, true), Some(200));
     }
 }
 
