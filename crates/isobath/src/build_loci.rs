@@ -450,6 +450,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     for v in by_key.values_mut() {
         v.sort_by_key(|&i| (loci[i].start, loci[i].end));
     }
+    let locus_exons = build_locus_exons(&loci, &transcripts);
 
     let mut out = crate::validation::create_loci_writer(&a.out)?;
     let stats_path = a.resolved_stats_path();
@@ -682,6 +683,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             };
             let mut best: Option<(i64, usize)> = None;
             let mut n_cand = 0usize;
+            let mut unstranded_cands: Vec<usize> = Vec::new();
             for &strand in strands {
                 let key = (ci, strand);
                 let Some(order) = by_key.get(&key) else { continue };
@@ -694,6 +696,9 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                         continue;
                     }
                     n_cand += 1;
+                    if strands.len() == 2 {
+                        unstranded_cands.push(li);
+                    }
                     let ov = re.min(loci[li].end) - rs.max(loci[li].start);
                     // `>=`, not `>`: when two loci overlap the alignment equally the later one
                     // wins, matching the `max_by_key` this replaces.
@@ -702,10 +707,20 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     }
                 }
             }
-            // An alignment whose transcript strand is unknown is used only when exactly one locus
-            // can claim it, matching the batch assignment this replaces.
+            // An alignment whose transcript strand is unknown is used when exactly one locus
+            // can claim it; if multiple loci overlap its span (e.g. a mono-exon gene nested inside
+            // an opposite-strand gene's intron), resolve cleanly when exactly one candidate locus
+            // has annotated exonic overlap with the read's aligned blocks.
             if strands.len() == 2 && n_cand != 1 {
-                return Ok(());
+                if n_cand > 1 {
+                    if let Some(winner) = disambiguate_unstranded_by_exons(&r.blocks, &unstranded_cands, &locus_exons) {
+                        best = Some((1, winner));
+                    } else {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
             }
             if let Some((_, li)) = best {
                 pending.entry(li).or_default().push(r);
@@ -818,6 +833,59 @@ mod correction_cli_tests {
     }
 }
 
+/// Precompute sorted, merged annotated exon intervals per locus for exonic-overlap strand
+/// disambiguation on unstranded reads overlapping multiple locus spans.
+fn build_locus_exons(loci: &[LocusSpec], transcripts: &[isobath_reads::io::Transcript]) -> Vec<Vec<(i64, i64)>> {
+    loci.iter().map(|l| {
+        let mut ivs: Vec<(i64, i64)> = Vec::new();
+        for &ti in &l.transcripts {
+            ivs.extend_from_slice(&transcripts[ti].exons);
+        }
+        ivs.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ivs.len());
+        for (s, e) in ivs {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    if e > last.1 { last.1 = e; }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+    }).collect()
+}
+
+/// Resolve an unstranded read overlapping multiple locus spans when exactly one candidate locus
+/// has positive annotated exonic overlap with the read's aligned blocks.
+fn disambiguate_unstranded_by_exons(
+    blocks: &[(i64, i64)],
+    cands: &[usize],
+    locus_exons: &[Vec<(i64, i64)>],
+) -> Option<usize> {
+    let mut winner: Option<usize> = None;
+    let mut n_exonic = 0usize;
+    for &li in cands {
+        let exs = &locus_exons[li];
+        let mut ov = 0i64;
+        for &(bs, be) in blocks {
+            let mut idx = exs.partition_point(|x| x.1 <= bs);
+            while idx < exs.len() && exs[idx].0 < be {
+                ov += be.min(exs[idx].1) - bs.max(exs[idx].0);
+                idx += 1;
+            }
+        }
+        if ov > 0 {
+            n_exonic += 1;
+            winner = Some(li);
+            if n_exonic > 1 {
+                return None;
+            }
+        }
+    }
+    if n_exonic == 1 { winner } else { None }
+}
+
 #[cfg(test)]
 mod platform_preset_tests {
     use super::Args;
@@ -895,5 +963,26 @@ mod platform_preset_tests {
         assert_eq!(a.annot_snap_tol, 10);
         assert_eq!(a.end_overhang_tol, 0);
         assert_eq!(a.junction_correction_tol, 0);
+    }
+
+    #[test]
+    fn unstranded_intron_nested_mono_exon_resolves_to_unique_exonic_locus() {
+        use isobath_reads::io::Transcript;
+        // Locus 0 (-): spliced gene with intron [2000, 8000).
+        // Locus 1 (+): mono-exon gene nested strictly inside the intron at [4000, 4500).
+        let txs = vec![
+            Transcript { id: "t_host".into(), gene: "g_host".into(), chrom: "chr1".into(), strand: '-', exons: vec![(1000, 2000), (8000, 9000)] },
+            Transcript { id: "t_nest".into(), gene: "g_nest".into(), chrom: "chr1".into(), strand: '+', exons: vec![(4000, 4500)] },
+        ];
+        let loci = isobath_locus::cluster_loci(&txs);
+        let lex = super::build_locus_exons(&loci, &txs);
+        let cands: Vec<usize> = (0..loci.len()).collect();
+        let nest_li = loci.iter().position(|l| l.strand == '+').unwrap();
+        // Unspliced read on the nested mono-exon overlaps both locus spans, but exons of only locus nest_li.
+        assert_eq!(super::disambiguate_unstranded_by_exons(&[(4050, 4480)], &cands, &lex), Some(nest_li));
+        // Read spanning both an exon of host and the nested exon remains ambiguous.
+        assert_eq!(super::disambiguate_unstranded_by_exons(&[(1500, 4200)], &cands, &lex), None);
+        // Purely intronic read with zero exonic overlap on either strand remains unassigned.
+        assert_eq!(super::disambiguate_unstranded_by_exons(&[(2500, 3000)], &cands, &lex), None);
     }
 }
