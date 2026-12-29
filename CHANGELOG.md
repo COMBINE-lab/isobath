@@ -2,6 +2,28 @@
 
 All notable changes to `isobath` are documented in this file.
 
+## 0.4.0 (2026-12-29)
+
+- **Spliced-overhang vs. unspliced-continuation check (`--check-unspliced-beyond true`, default on modern presets):**
+  - Requires unannotated splice junctions to beat straight-on unspliced alignment into the intron on both flanking sides (`flank_beats_unspliced` in `isobath-locus::splice_cal`), pruning overhang-induced false novel junctions with zero recall loss. Adapted from [WEFT](https://github.com/openevidence/weft) v0.16.0 (`reads.hpp::beyond`, MIT License).
+- **Threshold-free Empirical-Bayes unannotated-locus routing (`--unannotated-locus-mode auto`, default on modern presets):**
+  - Fixes `novel_terminal_end_fallback` so unannotated (`NL*`) loci receive admissible novel terminal-exon boundary ends in reference-guided runs.
+  - Estimates the annotation missing-gene rate `pi_u = (n_unannot_spliced + 1) / (n_annot_spliced + n_unannot_spliced + 2)` from expressed spliced loci, pools annotated and single-chain unannotated calibration targets (`calibration.rs` and `bayes_phat`), scales the unannotated-locus BIC multiplier smoothly by surprisal `min(m, min(m, 16) * (1 - ln(pi_u)))`, and computes a probability-space Bayesian model average of `embedded-r4` (weight `1 - pi_u`) and `embedded-denovo` (weight `pi_u`) via `NovelPriorModel::blend_log_odds`.
+  - Improves `T1_realont` Full-50 / IC F1 by `+11.55 / +13.76 pp` on `15%` (`chr1`-only) GTFs (`0.6049/0.6655 -> 0.7204/0.8031`) and `+19.04 / +21.19 pp` on `3%` GTFs (`0.5335/0.5879 -> 0.7239/0.7998`), and raises UHRR ONT R10 `TUSCO-novel` multi-exon F1 by `+3.62 pp` (`60.38% -> 64.00%`).
+- **Generative unspliced gene-body pre-mRNA model and decoupled `eps` calibration (`--pre-mrna-model true`, default on modern presets):**
+  - Decouples global contamination `eps` calibration from intron-overlapping unspliced reads (`estimate_noise_eps_decoupled`), preventing nuclear or nascent RNA libraries from pinning `eps` at the `0.50` cap.
+  - Adds an explicit uniform-span, non-poly(A) unspliced gene-body `nuisance` component directly inside support selection, identification (`CandInfo::nuisance`), and quantification whenever a multi-exon locus contains unspliced intronic reads, exposing `pre_mrna_assigned_reads` as a dedicated column in `assembly.mass.tsv` with exact per-locus mass conservation (`reported + unreported + pre_mrna + background + unexplained = total`).
+  - Raises UHRR ONT RNA004 Guided TUSCO All / ME F1 by `+1.20 / +2.41 pp` (`82.47%/74.51% -> 83.67%/76.92%`). On K562 chromatin-associated nascent ONT direct RNA (`SRR15529844`, 95.6% unspliced), lowers calibrated `eps` from `0.50` to `0.036`, doubles TUSCO ME F1 (`27.59% -> 54.55%`), increases annotated multi-exon recovery by `+67%` (`3,645 -> 6,095`), and cuts spurious retained-intron novel multi-exon calls by `88%` (`109 -> 13`).
+- **End-confirmation ratio clamping fix (`resolve_end_ratio_star`):**
+  - Clamps finite calibrated end-confirmation ratios to `[end_ratio_floor, end_ratio_max_calibrated]` (raising the modern-preset cap to `100.0`) rather than resetting values above the cap back down to `end_ratio_floor` (`3.0`).
+  - Lifts PacBio Kinnex UHRR Guided TUSCO All F1 by `+3.62 pp` (`72.38% -> 76.00%`, `Redundancy 1.23 -> 1.12`) and raises novel 3'-end PolyASite concordance to `82.0%`.
+- **How `isobath` differs from WEFT v0.16.0:**
+  - While `--check-unspliced-beyond` adapts WEFT v0.16.0's `reads.hpp::beyond` overhang check, `isobath` handles pre-mRNA and incomplete annotations differently. WEFT v0.16.0 penalizes unfinished molecules via a heuristic per-gene empirical-Bayes intron-retention score (`unfinished.hpp`, monotone isotonic regression across other introns); we prototyped that penalty and found it redundant on real nascent RNA once unspliced pre-mRNA is modeled generatively inside the path-space mixture and decoupled from `eps` calibration, so `isobath` omits the heuristic penalty and conserves pre-mRNA read mass directly in `assembly.mass.tsv`. Likewise, `isobath` adapts to partial annotations continuously via Empirical-Bayes probability-space model averaging (`blend_log_odds`) rather than fixed heuristic cutoffs.
+- **Caveats and current limitations:**
+  - The generative pre-mRNA component models fully unspliced gene-body reads; partially spliced single-intron-retention intermediates and tightly clustered mono-exon-only intronic pileups on extreme nascent RNA (~95% unspliced) are only partially reduced.
+  - On clean simulated `sim180` Noisy, decoupled `eps` and the pre-mRNA model introduce a `-0.002` Full-50 / IC shift (`-1` to `-2` calls out of `435`), while clean `sim180` HQ MARD improves (`0.1428 -> 0.1408`) and `T1_realont` full improves (`+0.15 pp`).
+  - On PacBio Kinnex UHRR Guided, `isobath` still trails verbatim-GENCODE assemblers on TUSCO's strict single-isoform metric (`76.00% / 64.15%` vs. WEFT v0.16.1 `82.83% / 74.51%`) because UHRR pools 10 cancer cell lines with active alternative polyadenylation: 13 of 14 penalized TUSCO 3' ends called by `isobath` lie within `1–30 bp` of validated PolyASite 2.0 sites (including `LENG1`, where GENCODE's annotated 3' end is `538 bp` from the nearest PolyASite cluster).
+
 ## 0.3.0 (2026-12-28)
 
 - **Sequence-aware splice-graph calibration (enabled by default in `pacbio`, `ont`, and `ont-drna` presets):**

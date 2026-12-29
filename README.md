@@ -125,6 +125,7 @@ isobath train-prior -b reads.bam -g annotation.gtf -r genome.fa -p ont -o custom
 - `out/assembly.all_members.gtf` — identified transcripts plus all active members of every reported ambiguity family.
 - `out/assembly.counts.tsv` — representative-level estimated read counts and `theta` matching `assembly.gtf`.
 - `out/assembly.abundance.tsv` — member-level posterior read counts across all active transcripts and family members.
+- `out/assembly.mass.tsv` — per-locus read-mass conservation ledger (`reported`, `unreported`, `pre_mrna`, `background`, and `unexplained` read counts).
 - `out/assembly.identify.tsv` & `out/assembly.families.tsv` — full removal-LRT, ambiguity-family, and profile-interval diagnostics.
 - `out/assembly.manifest.json` — transactional provenance manifest with BLAKE3 output checksums and timing breakdown.
 
@@ -147,9 +148,9 @@ Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the polic
 
 ## Acknowledgments & Attribution
 
-The upstream sequence-aware splice-graph calibration and 3'-end sequence-prior stages introduced in `v0.3.0` draw on two open-source assemblers:
+The upstream sequence-aware splice-graph calibration and 3'-end sequence-prior stages introduced in `v0.3.0`–`v0.4.0` draw on two open-source assemblers:
 
-- **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License): read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`, `mend.hpp`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration and gene-level `foreign` motif relaxation (`isobath-locus::splice_cal`, `likeness.hpp`, `slips.hpp`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`, `tails.hpp`), and MAPQ-based filtering of unannotated novel loci (`doubt`). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39).
+- **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License): read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`, `mend.hpp`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration, gene-level `foreign` motif relaxation, and spliced-overhang vs. unspliced-continuation checking (`isobath-locus::splice_cal`, `likeness.hpp`, `slips.hpp`, `reads.hpp::beyond`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`, `tails.hpp`), and MAPQ-based filtering of unannotated novel loci (`doubt`). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39). By contrast, `isobath`'s generative unspliced gene-body pre-mRNA mixture model (`--pre-mrna-model`, replacing heuristic intron-retention penalties with a normalized nuisance component and decoupled `eps` calibration) and threshold-free Empirical-Bayes unannotated-locus routing (`--unannotated-locus-mode auto`) are native to `isobath`'s path-space mixture framework.
 - **[Confluence](https://github.com/allthingsgenome/confluence)** (Carlos Guzman; MIT License): the non-canonical 50 bp local flanking fractional-depth guard (`>= 1.5%`) and antisense `CT-AC` strand-flip suppression (`filters.rs`), the zero-parameter upstream-PAS-gated downstream A-tract internal-priming prior (`FastaPriors`, grounded in Beaudoing et al. 2000, *Genome Res.* 10:1001–1010 and Tian et al. 2005, *Nucleic Acids Res.* 33:201–212), 2-for-2 bubble-crossover swap moves in support selection (`safe_fdsc.rs`), and the `r > 0.85` affinity-gated replicate-coupling principle in `solve-cohort` (`irls.rs`).
 
 ## Related repositories
