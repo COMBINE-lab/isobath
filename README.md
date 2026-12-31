@@ -100,12 +100,12 @@ isobath assemble -b reads.bam -g annotation.gtf -r genome.fa -p ont --novel-prio
 Always pass `-r genome.fa` to `build-loci` so each sample benefits from local splice realignment, terminal-exon rescue, and sequence-aware filtering before cohort merging:
 
 ```sh
-# Build per-sample loci once (using each sample's own platform preset and reference FASTA):
-isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.jsonl.gz -t 16
-isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.jsonl.gz -t 16
+# Build per-sample loci once (`.loci.bin` uses compact binary streaming; `.loci.jsonl.gz` is also supported):
+isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.bin  -t 16
+isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.bin -t 16
 
 # Solve jointly across replicates or mixed platforms:
-isobath solve-cohort -l pb.loci.jsonl.gz,ont.loci.jsonl.gz -n pacbio,ont -o cohort/out -t 16
+isobath solve-cohort -l pb.loci.bin,ont.loci.bin -n pacbio,ont -o cohort/out -t 16
 # (Or pass a 2-column tab-separated sample sheet: isobath solve-cohort -s samples.tsv -o cohort/out)
 ```
 

@@ -43,7 +43,7 @@ pub struct Args {
     /// Fixed graph-walk background weight used in calibration and all downstream fits.
     #[arg(long, default_value_t = 0.02)]
     pub channel_calibration_noise_eps: f64,
-    /// Input `.loci.jsonl` or `.loci.jsonl.gz` from `build-loci`.
+    /// Input `.loci.bin[.gz]` or `.loci.jsonl[.gz]` from `build-loci`.
     #[arg(short = 'l', long, help_heading = "Inputs")]
     pub loci: PathBuf,
     /// Output file prefix.
@@ -4038,7 +4038,7 @@ pub(crate) fn run_with_loci(
 
     enum WorkItem {
         Heavy(usize, Box<BuiltLocus>),
-        Raw(usize, String),
+        Raw(usize, crate::validation::RawLociRecord),
     }
     struct DoneItem {
         idx: usize,
@@ -4092,18 +4092,13 @@ pub(crate) fn run_with_loci(
                     return Ok(());
                 }
             }
-            use std::io::BufRead;
-            let mut reader = crate::validation::open_loci_reader(loci_path_ref)?;
+            let mut reader = crate::validation::LociRecordReader::open(loci_path_ref)?;
             let mut idx = 0usize;
-            loop {
-                let mut line = String::new();
-                let n = reader
-                    .read_line(&mut line)
-                    .with_context(|| format!("{}:{}: read line", loci_path_ref.display(), idx + 1))?;
-                if n == 0 {
-                    break;
-                }
-                if !heavy_indices.contains(&idx) && tx_work.send(WorkItem::Raw(idx, line)).is_err() {
+            while let Some(raw) = reader
+                .read_record()
+                .with_context(|| format!("{}:{}: read locus record", loci_path_ref.display(), idx + 1))?
+            {
+                if !heavy_indices.contains(&idx) && tx_work.send(WorkItem::Raw(idx, raw)).is_err() {
                     break;
                 }
                 idx += 1;
@@ -4904,8 +4899,9 @@ pub(crate) fn run_with_loci(
                     };
                     let out = match item {
                         WorkItem::Heavy(idx, locus) => solve_one_ref(idx, *locus),
-                        WorkItem::Raw(idx, raw) => serde_json::from_str::<BuiltLocus>(&raw)
-                            .with_context(|| format!("{}:{}: invalid locus JSON", loci_path_ref.display(), idx + 1))
+                        WorkItem::Raw(idx, raw) => raw
+                            .decode()
+                            .with_context(|| format!("{}:{}: invalid locus record", loci_path_ref.display(), idx + 1))
                             .and_then(|locus| solve_one_ref(idx, locus)),
                     };
                     let is_err = out.is_err();

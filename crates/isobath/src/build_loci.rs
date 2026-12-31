@@ -50,7 +50,8 @@ pub struct Args {
     #[arg(short = 'r', long, help_heading = "Inputs")]
     pub genome: Option<PathBuf>,
 
-    /// Output loci file (.loci.jsonl.gz writes gzip-compressed output).
+    /// Output loci file (`.loci.bin` writes compact binary streaming format; `.loci.bin.gz` or
+    /// `.loci.jsonl.gz` writes gzip-compressed output).
     #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
 
@@ -233,8 +234,12 @@ impl Args {
         let base = s
             .strip_suffix(".loci.jsonl.gz")
             .or_else(|| s.strip_suffix(".loci.jsonl"))
+            .or_else(|| s.strip_suffix(".loci.bin.gz"))
+            .or_else(|| s.strip_suffix(".loci.bin"))
             .or_else(|| s.strip_suffix(".jsonl.gz"))
             .or_else(|| s.strip_suffix(".jsonl"))
+            .or_else(|| s.strip_suffix(".bin.gz"))
+            .or_else(|| s.strip_suffix(".bin"))
             .unwrap_or(&s);
         PathBuf::from(format!("{base}.stats.tsv"))
     }
@@ -477,6 +482,7 @@ fn run_inner(
     let locus_exons = build_locus_exons(&loci, &transcripts);
 
     const MAX_INMEM_TERMINI: usize = 25_000_000;
+    let out_binary = crate::validation::is_binary_loci_path(&a.out);
     let mut out: Option<Box<dyn Write>> = if write_loci {
         Some(crate::validation::create_loci_writer(&a.out)?)
     } else {
@@ -621,7 +627,7 @@ fn run_inner(
     macro_rules! flush_batch {
         () => {{
             if !batch.is_empty() {
-                let need_json_now = out.is_some();
+                let need_encode_now = out.is_some();
                 let built: Vec<(BuiltLocus, Option<Vec<u8>>, bool)> = batch
                     .par_iter()
                     .map(|(spec, reads, sq)| {
@@ -629,18 +635,19 @@ fn run_inner(
                         let b = build_locus(spec, &transcripts, &refs, &params, sq.as_ref());
                         let keep = !(b.spec.transcripts.is_empty()
                             && (b.graph.segments.is_empty() || b.classes.is_empty()));
-                        let json = if keep && need_json_now {
-                            let mut buf = serde_json::to_vec(&b).expect("serialize BuiltLocus");
-                            buf.push(b'\n');
-                            Some(buf)
+                        let encoded = if keep && need_encode_now {
+                            Some(
+                                crate::validation::encode_locus_record(&b, out_binary)
+                                    .expect("serialize BuiltLocus"),
+                            )
                         } else {
                             None
                         };
-                        (b, json, keep)
+                        (b, encoded, keep)
                     })
                     .collect();
                 let n_batch = built.len();
-                for ((b, json, keep), (_spec, reads, _sq)) in built.into_iter().zip(batch.iter()) {
+                for ((b, encoded, keep), (_spec, reads, _sq)) in built.into_iter().zip(batch.iter()) {
                     if !keep {
                         continue;
                     }
@@ -652,11 +659,10 @@ fn run_inner(
                     let n_polya_right_locus = reads.iter().filter(|r| r.polya_right).count();
                     let n_polyt_left_locus = reads.iter().filter(|r| r.polya_left).count();
                     if let Some(ref mut w) = out {
-                        if let Some(ref buf) = json {
+                        if let Some(ref buf) = encoded {
                             w.write_all(buf)?;
                         } else {
-                            let mut buf = serde_json::to_vec(&b).expect("serialize BuiltLocus");
-                            buf.push(b'\n');
+                            let buf = crate::validation::encode_locus_record(&b, out_binary)?;
                             w.write_all(&buf)?;
                         }
                     }
@@ -687,9 +693,8 @@ fn run_inner(
                                     let bufs: Vec<Vec<u8>> = chunk
                                         .par_iter()
                                         .map(|loc| {
-                                            let mut buf = serde_json::to_vec(loc).expect("serialize BuiltLocus");
-                                            buf.push(b'\n');
-                                            buf
+                                            crate::validation::encode_locus_record(loc, out_binary)
+                                                .expect("serialize BuiltLocus")
                                         })
                                         .collect();
                                     for buf in bufs {

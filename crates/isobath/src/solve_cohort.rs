@@ -34,7 +34,7 @@ use crate::solve_loci::{
 
 #[derive(ClapArgs, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Per-sample built loci JSONL / JSONL.GZ files (comma-separated or repeated `-l`).
+    /// Per-sample built loci files (`.loci.bin[.gz]` or `.loci.jsonl[.gz]`, comma-separated or repeated `-l`).
     #[arg(short = 'l', long, value_delimiter = ',', help_heading = "Inputs")]
     pub loci: Vec<PathBuf>,
     /// Optional 2-column TSV sample sheet (`name<TAB>loci_path`, alternative to `--loci`/`--names`).
@@ -212,7 +212,12 @@ impl Args {
             Ok(paths.iter().enumerate().map(|(i, p)| {
                 p.file_stem()
                     .and_then(|s| s.to_str())
-                    .map(|s| s.trim_end_matches(".loci.jsonl").trim_end_matches(".loci").to_string())
+                    .map(|s| {
+                        s.trim_end_matches(".loci.jsonl")
+                            .trim_end_matches(".loci.bin")
+                            .trim_end_matches(".loci")
+                            .to_string()
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("sample_{i}"))
             }).collect())
@@ -855,8 +860,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         struct WorkItem {
             gid: usize,
             novel_idx: Option<usize>,
-            /// Ordered `(sample_idx, line_idx, raw_json)` matching `plan[gid].members`.
-            raw_members: Vec<(usize, usize, String)>,
+            /// Ordered `(sample_idx, line_idx, raw_record)` matching `plan[gid].members`.
+            raw_members: Vec<(usize, usize, crate::validation::RawLociRecord)>,
         }
         let n_workers = rayon::current_num_threads().max(1);
         let chan_cap = (n_workers * 2).max(4);
@@ -878,16 +883,17 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         let cohort_pb_ref = &cohort_pb;
 
         std::thread::scope(|tscope| -> anyhow::Result<()> {
-            // Reader thread: K-way coordinate-ordered streaming over all K sample files.
+            // Reader thread: K-way coordinate-ordered streaming over all K sample files
+            // (supports `.loci.bin[.gz]` and `.loci.jsonl[.gz]` transparently).
             let reader_handle = tscope.spawn(move || -> anyhow::Result<usize> {
-                use std::io::BufRead;
-                let mut readers: Vec<Box<dyn BufRead>> = loci_paths_ref
+                let mut readers: Vec<crate::validation::LociRecordReader> = loci_paths_ref
                     .iter()
-                    .map(|p| crate::validation::open_loci_reader(p))
+                    .map(|p| crate::validation::LociRecordReader::open(p))
                     .collect::<anyhow::Result<_>>()?;
                 let mut next_line: Vec<usize> = vec![0; k_samples];
-                // gid -> (filled_count, slots of Option<String>)
-                let mut pending: FxHashMap<usize, (usize, Vec<Option<String>>)> = FxHashMap::default();
+                // gid -> (filled_count, slots of Option<RawLociRecord>)
+                let mut pending: FxHashMap<usize, (usize, Vec<Option<crate::validation::RawLociRecord>>)> =
+                    FxHashMap::default();
                 let mut max_pending = 0usize;
 
                 loop {
@@ -895,11 +901,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     let mut skipped_any = false;
                     for s in 0..k_samples {
                         while next_line[s] < sample_n_lines_ref[s] && line_to_slot_ref[s][next_line[s]].is_none() {
-                            let mut discard = String::new();
-                            let n = readers[s].read_line(&mut discard).with_context(|| {
-                                format!("{}:{}: read line", loci_paths_ref[s].display(), next_line[s] + 1)
+                            let ok = readers[s].skip_record().with_context(|| {
+                                format!("{}:{}: read locus record", loci_paths_ref[s].display(), next_line[s] + 1)
                             })?;
-                            anyhow::ensure!(n > 0, "{}: unexpected EOF at line {}", loci_paths_ref[s].display(), next_line[s] + 1);
+                            anyhow::ensure!(ok, "{}: unexpected EOF at record {}", loci_paths_ref[s].display(), next_line[s] + 1);
                             next_line[s] += 1;
                             skipped_any = true;
                         }
@@ -951,11 +956,14 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                         break;
                     };
                     let li = next_line[s];
-                    let mut raw = String::new();
-                    let n = readers[s].read_line(&mut raw).with_context(|| {
-                        format!("{}:{}: read line", loci_paths_ref[s].display(), li + 1)
-                    })?;
-                    anyhow::ensure!(n > 0, "{}: unexpected EOF at line {}", loci_paths_ref[s].display(), li + 1);
+                    let raw = readers[s]
+                        .read_record()
+                        .with_context(|| {
+                            format!("{}:{}: read locus record", loci_paths_ref[s].display(), li + 1)
+                        })?
+                        .with_context(|| {
+                            format!("{}: unexpected EOF at record {}", loci_paths_ref[s].display(), li + 1)
+                        })?;
                     next_line[s] += 1;
 
                     let (gid, slot) = line_to_slot_ref[s][li].expect("non-skipped line has slot");
@@ -972,14 +980,18 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                     } else {
                         let entry = pending
                             .entry(gid)
-                            .or_insert_with(|| (0, vec![None; g.members.len()]));
+                            .or_insert_with(|| {
+                                let mut v = Vec::with_capacity(g.members.len());
+                                v.resize_with(g.members.len(), || None);
+                                (0, v)
+                            });
                         if entry.1[slot].is_none() {
                             entry.0 += 1;
                         }
                         entry.1[slot] = Some(raw);
                         if entry.0 == g.members.len() {
                             let (_, slots) = pending.remove(&gid).unwrap();
-                            let raw_members: Vec<(usize, usize, String)> = g
+                            let raw_members: Vec<(usize, usize, crate::validation::RawLociRecord)> = g
                                 .members
                                 .iter()
                                 .zip(slots)
@@ -1099,8 +1111,8 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                         let res = (|| -> anyhow::Result<(usize, Vec<CohortCall>)> {
                             let mut parsed: Vec<(usize, BuiltLocus)> = Vec::with_capacity(item.raw_members.len());
                             for (si, li, raw) in item.raw_members {
-                                let l: BuiltLocus = serde_json::from_str(&raw).with_context(|| {
-                                    format!("{}:{}: invalid locus JSON", loci_paths_ref[si].display(), li + 1)
+                                let l: BuiltLocus = raw.decode().with_context(|| {
+                                    format!("{}:{}: invalid locus record", loci_paths_ref[si].display(), li + 1)
                                 })?;
                                 parsed.push((si, l));
                             }

@@ -14,6 +14,7 @@ crates.io on that date; the committed `Cargo.lock` is authoritative.
 | Parallelism | `rayon` 1.12 | | de facto standard |
 | CLI | `clap` 4 (derive) | | de facto standard |
 | Serialization | `serde` 1 | | de facto standard |
+| Binary locus streaming (`.loci.bin`) | `postcard` 1.2 | bincode | postcard: actively maintained, MIT/Apache-2.0, native serde + ZigZag varints (compact without gzip); bincode v3 has maintenance/ecosystem churn |
 | Interchange with Python | `arrow` 59, `parquet` 59 | | |
 | Interval overlap | `rust-lapper` 2.0-beta / `coitrees` 0.4 | | **undecided**: ask before first use |
 | Logging | `tracing` 0.1 | log | |
