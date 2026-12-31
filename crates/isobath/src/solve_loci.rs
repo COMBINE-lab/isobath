@@ -1108,8 +1108,10 @@ fn resolve_end_ratio_star(calibrated: f64, floor: f64, max_calibrated: f64) -> f
 }
 
 /// Empirical-Bayes unannotated-locus penalty multiplier for guided runs:
-/// estimates missing-gene probability `pi_u = (n_unannot_spliced + 1) / (n_annot_spliced + n_unannot_spliced + 2)`
-/// from expressed spliced loci and scales the de novo baseline `m_dn = min(base_lambda, 16)`
+/// estimates missing-gene probability `pi_u = (n_unannot_spliced + 1) / (n_annot_spliced + n_unannot_spliced + 200)`
+/// under a conservative guided `Beta(1, 199)` prior (preventing tiny targeted or spike-in panels
+/// from slashing the unannotated penalty on a handful of antisense artifact loci while converging
+/// immediately on sparse-GTF genomes) and scales the de novo baseline `m_dn = (base_lambda / 4)`
 /// smoothly by its surprisal `1 - ln(pi_u)`, clamped to `[m_dn, base_lambda]`.
 /// Returns `(m_eff, pi_u)`.
 pub(crate) fn unannotated_locus_lambda(
@@ -1119,10 +1121,10 @@ pub(crate) fn unannotated_locus_lambda(
     mode: &str,
 ) -> (f64, f64) {
     let pi_u = (n_unannot_spliced as f64 + 1.0)
-        / (n_annot_spliced as f64 + n_unannot_spliced as f64 + 2.0);
-    let m_dn = base_lambda.min(16.0);
+        / (n_annot_spliced as f64 + n_unannot_spliced as f64 + 200.0);
+    let m_dn = (base_lambda / 4.0).min(base_lambda);
     let m_eff = match mode {
-        "denovo" => m_dn,
+        "denovo" => base_lambda.min(16.0),
         "auto" => (m_dn * (1.0 - pi_u.ln())).clamp(m_dn, base_lambda),
         _ => base_lambda,
     };
@@ -6174,6 +6176,13 @@ mod ont_end_tests {
 
         let (m_leg, _) = unannotated_locus_lambda(64.0, 0, 1_000, "legacy");
         assert!((m_leg - 64.0).abs() < 1e-12);
+
+        // Small targeted / spike-in panels (e.g. 7 SIRV loci + 7 antisense artifacts) must stay
+        // at base_lambda under the guided Beta(1, 199) prior rather than slashing to de novo.
+        let (m_panel64, _) = unannotated_locus_lambda(64.0, 7, 7, "auto");
+        assert!((m_panel64 - 64.0).abs() < 1e-12, "small panel at lambda=64 must stay 64.0, got {m_panel64}");
+        let (m_panel256, _) = unannotated_locus_lambda(256.0, 7, 7, "auto");
+        assert!((m_panel256 - 256.0).abs() < 1e-12, "small panel at lambda=256 must stay 256.0, got {m_panel256}");
 
         let (m_dn, _) = unannotated_locus_lambda(64.0, 20_000, 10, "denovo");
         assert!((m_dn - 16.0).abs() < 1e-12);
