@@ -195,6 +195,11 @@ pub struct CalParams {
     /// v0.4: require spliced overhangs to beat unspliced straight-on continuation into the
     /// intron on both sides (`flank_beats_unspliced`, adapted from WEFT v0.16.0 `reads.hpp::beyond`).
     pub check_unspliced_beyond: bool,
+    /// v0.5: set when Pass-1 library splice-strand probing detects high non-canonical (`>= 8%`)
+    /// or antisense-flipped (`>= 5%`) splice-junction contamination (e.g. unoriented cDNA aligned
+    /// with wrong strand flags). Tightens unannotated non-canonical junction pruning and disables
+    /// unannotated `foreign` locus relaxation (adapted from Confluence v2.1, MIT License).
+    pub library_noncanon_noise: bool,
 }
 
 impl Default for CalParams {
@@ -211,6 +216,7 @@ impl Default for CalParams {
             noncanon_min_local_depth_frac: 0.015,
             noncanon_max_alike: 5,
             check_unspliced_beyond: false,
+            library_noncanon_noise: false,
         }
     }
 }
@@ -301,6 +307,29 @@ fn local_flanking_depth(reads: &[&AlignedRead], donor: i64, acceptor: i64) -> f6
     (lbases.max(rbases) as f64) / (WIN as f64)
 }
 
+/// Count reads carrying a single contiguous exon block spanning strictly across `[donor, acceptor)`
+/// with at least `MARGIN = 10 bp` on both sides (identifies exon-internal RT template-switching
+/// deletions and trace cryptic exitrons inside deep continuous exon bodies such as *MALAT1*;
+/// adapted from Confluence v2.1 `src/graph/builder.rs` and `src/score/scorer.rs`, MIT License).
+fn exon_spanning_unspliced_depth(reads: &[&AlignedRead], donor: i64, acceptor: i64) -> u32 {
+    const MARGIN: i64 = 10;
+    let need_s = donor - MARGIN;
+    let need_e = acceptor + MARGIN;
+    let mut cnt = 0u32;
+    for r in reads {
+        if r.blocks.is_empty() {
+            continue;
+        }
+        if r.blocks[0].0 > need_s || r.blocks.last().unwrap().1 < need_e {
+            continue;
+        }
+        if r.blocks.iter().any(|&(bs, be)| bs <= need_s && be >= need_e) {
+            cnt += 1;
+        }
+    }
+    cnt
+}
+
 pub type MendedRightsRow = Vec<Option<(u8, bool)>>;
 
 /// Perform sequence-aware, motif- and flanking-match-gated splice-junction calibration on a locus.
@@ -361,6 +390,7 @@ pub fn calibrate_locus_junctions(
         }
     }
 
+    let is_predom_unspliced_locus = (n_spliced_reads as f64) < 0.25 * (reads.len().max(1) as f64);
     let ordered: Vec<((i64, i64), JunctionEvidence)> = stats.into_iter().collect();
     // Gene-level `foreign()` motif relaxation (adapted from WEFT `likeness.hpp::foreign`, MIT License):
     // if a locus's annotated junctions (or, in annotation-free mode, its clean well-supported main
@@ -369,7 +399,7 @@ pub fn calibrate_locus_junctions(
     // rejection gate while keeping repeat-deletion and damaged-flank slip suppression active.
     let (mut n_ann_known, mut n_ann_noncanon) = (0usize, 0usize);
     let (mut n_main_known, mut n_main_noncanon) = (0usize, 0usize);
-    for &(_j, ref ev) in &ordered {
+    for &(j, ref ev) in &ordered {
         if ev.motif == 4 {
             continue;
         }
@@ -379,14 +409,23 @@ pub fn calibrate_locus_junctions(
                 n_ann_noncanon += 1;
             }
         } else if ev.count >= 5 && ev.mean_right() >= 6.0 && ev.alike <= 3 {
-            n_main_known += 1;
-            if ev.is_noncanonical() {
-                n_main_noncanon += 1;
+            // Do not let reverse-complement canonical (CT-AC/CT-GC/GT-AT) antisense-flipped
+            // junctions masquerade as a foreign/viral/SIRV non-canonical locus.
+            let is_rev_canon = ev.is_noncanonical() && classify_splice_motif(genome, j.0, j.1, !forward) <= 2;
+            if !is_rev_canon {
+                n_main_known += 1;
+                if ev.is_noncanonical() {
+                    n_main_noncanon += 1;
+                }
             }
         }
     }
     let is_foreign_locus = (n_ann_known >= 2 && 4 * n_ann_noncanon >= n_ann_known)
-        || (n_ann_known == 0 && n_main_known >= 2 && 4 * n_main_noncanon >= n_main_known);
+        || (!cal.library_noncanon_noise
+            && n_ann_known == 0
+            && n_main_known >= 2
+            && 4 * n_main_noncanon >= n_main_known);
+    let has_canon_or_ann = ordered.iter().any(|(_, ev)| ev.annotated || ev.is_canonical());
 
     let mut reassign: FxHashMap<(i64, i64), (i64, i64)> = FxHashMap::default();
     let mut rejected: FxHashSet<(i64, i64)> = FxHashSet::default();
@@ -472,27 +511,49 @@ pub fn calibrate_locus_junctions(
             let dominated_128 = best_parent_128.is_some_and(|(_, _, tcnt, _, _)| {
                 (tcnt as f64) >= 5.0 * (ev.count as f64)
             });
-            let mut keep_noncanon = ev.count >= cal.noncanon_min_reads
-                && frac >= cal.noncanon_min_frac
-                && ev.alike <= cal.noncanon_max_alike
-                && (ev.n_right_told == 0 || mean_r >= 5.0)
-                && !dominated_128;
+            let mut keep_noncanon = if cal.library_noncanon_noise {
+                // Corrupted non-canonical library (adapted from Confluence v2.1 `hybrid.rs`):
+                // reject ALL unannotated non-canonical junctions inside loci that already contain
+                // canonical/annotated junctions (`max_nc_in_canon_locus = 0`), and enforce strict
+                // support + flank + local-depth thresholds on purely non-canonical loci.
+                !has_canon_or_ann
+                    && ev.count >= 30
+                    && frac >= 0.25
+                    && ev.alike <= 2
+                    && (ev.n_right_told == 0 || mean_r >= 8.0)
+                    && !dominated_128
+            } else {
+                ev.count >= cal.noncanon_min_reads
+                    && frac >= cal.noncanon_min_frac
+                    && ev.alike <= cal.noncanon_max_alike
+                    && (ev.n_right_told == 0 || mean_r >= 5.0)
+                    && !dominated_128
+            };
             if keep_noncanon {
                 let local_depth = local_flanking_depth(reads, src.0, src.1);
+                let min_local_frac = if cal.library_noncanon_noise {
+                    0.25
+                } else {
+                    cal.noncanon_min_local_depth_frac
+                };
                 if local_depth > 0.0
-                    && (ev.count as f64) < cal.noncanon_min_local_depth_frac * local_depth
+                    && (ev.count as f64) < min_local_frac * local_depth
                 {
                     keep_noncanon = false;
                 }
-                // Antisense GT-AG (CT-AC on sense) strand-flip guard: reject reverse-complement
-                // splice artifacts in unstranded cDNA unless strongly corroborated on the sense strand.
-                let opp_gt_ag = classify_splice_motif(genome, src.0, src.1, !forward) == 0;
-                if keep_noncanon && opp_gt_ag {
-                    let strong_sense = ev.count >= 10
-                        && ev.alike <= 2
-                        && (local_depth <= 0.0 || (ev.count as f64) >= 0.10 * local_depth);
-                    if !strong_sense {
+                // Antisense canonical (CT-AC/CT-GC/GT-AT on sense) strand-flip guard: reject
+                // reverse-complement splice artifacts unless strongly corroborated on sense.
+                let opp_canon = classify_splice_motif(genome, src.0, src.1, !forward) <= 2;
+                if keep_noncanon && opp_canon {
+                    if cal.library_noncanon_noise {
                         keep_noncanon = false;
+                    } else {
+                        let strong_sense = ev.count >= 10
+                            && ev.alike <= 2
+                            && (local_depth <= 0.0 || (ev.count as f64) >= 0.10 * local_depth);
+                        if !strong_sense {
+                            keep_noncanon = false;
+                        }
                     }
                 }
             }
@@ -514,6 +575,28 @@ pub fn calibrate_locus_junctions(
             if ev.alike >= 10 && ev.count < 5 && ev.n_right_told > 0 && mean_r < 5.0 {
                 rejected.insert(src);
                 continue;
+            }
+            // (a2) Exon-internal cryptic exitron / RT template-switching deletion guard
+            // (adapted from Confluence v2.1 `builder.rs` & `scorer.rs`, MIT License):
+            //   1) Trace cryptic exitron (< 2.4% PSI) strictly inside predominantly unspliced loci
+            //      (>= 75% mono-exonic reads, e.g. MALAT1 / NEAT1_2) with >= 100x spanning exon body,
+            //      never touching multi-exon spliced genes with genuine intron retention.
+            //   2) Microhomology (alike >= 6) or damaged-flank (mean_right < 5.0) exon-internal RT
+            //      template-switching deletion (<= 1000 bp, < 10% PSI) inside a >= 25x sibling exon.
+            if !is_foreign_locus && (src.1 - src.0 <= 2000 || ev.alike >= 6) {
+                let span_cov = exon_spanning_unspliced_depth(reads, src.0, src.1);
+                let trace_deep_exitron = is_predom_unspliced_locus
+                    && span_cov >= 100
+                    && (ev.count as f64) < 0.024 * (span_cov as f64);
+                let rt_template_switch = span_cov >= 25
+                    && src.1 - src.0 <= 1000
+                    && ev.count < 10
+                    && (ev.count as f64) < 0.10 * (span_cov as f64)
+                    && (ev.alike >= 6 || (ev.n_right_told > 0 && mean_r < 3.0));
+                if trace_deep_exitron || rt_template_switch {
+                    rejected.insert(src);
+                    continue;
+                }
             }
             // (b) Farther slip (11..128 bp) with severely damaged flanks and >=20x stronger sibling.
             if let Some((_, _tgt, tcnt, dd, da)) = best_parent_128 {
@@ -783,5 +866,69 @@ mod tests {
         let cal = CalParams { check_unspliced_beyond: true, ..CalParams::default() };
         let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &cal);
         assert!(out.rejected.contains(&(100, 300)), "100% MUTE unannotated junction must be rejected");
+    }
+
+    #[test]
+    fn library_noncanon_noise_blocks_unannotated_foreign_relaxation_and_mixed_nc() {
+        // Locus with one canonical GT-AG intron and two high-count non-canonical introns.
+        // Under normal libraries unannotated foreign relaxation could trigger, whereas under
+        // `library_noncanon_noise = true` all unannotated non-canonical junctions in canonical
+        // loci must be rejected.
+        let mut g = mk_genome_with_intron(100, 200, b"GT", b"AG", 0);
+        g.seq.resize(800, b'G');
+        g.seq[260..262].copy_from_slice(b"CA"); g.seq[358..360].copy_from_slice(b"TT");
+        g.seq[420..422].copy_from_slice(b"GG"); g.seq[518..520].copy_from_slice(b"CA");
+        let r = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(50, 100), (200, 260), (360, 420), (520, 600)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![],
+        };
+        let reads = vec![&r; 12];
+        let ann = FxHashSet::default();
+        let cal = CalParams { library_noncanon_noise: true, ..CalParams::default() };
+        let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &cal);
+        assert!(!out.rejected.contains(&(100, 200)), "canonical GT-AG must be kept");
+        assert!(out.rejected.contains(&(260, 360)), "non-canonical CA-TT must be rejected under library_noncanon_noise");
+        assert!(out.rejected.contains(&(420, 520)), "non-canonical GG-CA must be rejected under library_noncanon_noise");
+    }
+
+    #[test]
+    fn exon_internal_trace_exitron_and_rt_template_switch_rejected() {
+        // 1) Trace cryptic exitron (2 reads inside 150x continuous unspliced exon -> 1.3% < 2.4%).
+        let g = mk_genome_with_intron(200, 450, b"GT", b"AG", 0);
+        let spliced = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(100, 200), (450, 550)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![],
+        };
+        let unspliced = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(100, 550)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![],
+        };
+        let mut reads = vec![&spliced; 3];
+        reads.extend(vec![&unspliced; 150]);
+        let ann = FxHashSet::default();
+        let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &CalParams::default());
+        assert!(out.rejected.contains(&(200, 450)), "1.9% trace cryptic exitron inside 150x unspliced exon must be rejected");
+
+        // Genuine 5% clean exitron inside 100x exon (alike <= 3) stays protected!
+        let mut reads_real = vec![&spliced; 5];
+        reads_real.extend(vec![&unspliced; 100]);
+        let out_real = calibrate_locus_junctions(&reads_real, None, &ann, &g, true, &CalParams::default());
+        assert!(!out_real.rejected.contains(&(200, 450)), "5% clean GT-AG exitron must stay protected");
+
+        // 2) Microhomology RT template-switching deletion (6 bp direct repeat, 3 reads inside 50x exon = 6% < 10%).
+        let g_rep = mk_genome_with_intron(200, 450, b"GT", b"AG", 6);
+        let mut reads_rt = vec![&spliced; 3];
+        reads_rt.extend(vec![&unspliced; 50]);
+        let out_rt = calibrate_locus_junctions(&reads_rt, None, &ann, &g_rep, true, &CalParams::default());
+        assert!(out_rt.rejected.contains(&(200, 450)), "microhomology RT deletion (<10% of >=25x exon) must be rejected");
     }
 }

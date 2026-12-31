@@ -121,36 +121,374 @@ pub fn locus(l: &BuiltLocus) -> Result<()> {
 }
 
 
-/// Open a BuiltLocus JSONL file transparently supporting plain text or gzip (`.gz` / magic bytes).
+/// Magic header for `isobath` binary locus streams (`.loci.bin`, `.loci.bin.zst`, `.loci.bin.gz`):
+/// 12-byte ASCII magic followed by `[u32 little-endian payload_len][postcard payload]` records.
+pub const LOCI_BIN_MAGIC: &[u8; 12] = b"ISOBATH_BIN1";
+
+/// Returns `true` when `path` selects the compact binary locus format (`.bin`, `.bin.zst`, or `.bin.gz`).
+pub fn is_binary_loci_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".bin") || lower.ends_with(".bin.zst") || lower.ends_with(".bin.gz")
+}
+
+/// Binary wire DTO for `ReadClass` (explicit field order with zero `skip_serializing_if` so
+/// non-self-describing `postcard` serialization is 100% lossless while JSONL stays byte-identical).
+/// `termini` coordinates are stored relative to `spec.start` for compact ZigZag varint coding.
+#[derive(serde::Serialize)]
+struct ReadClassBinRef<'a> {
+    chain: &'a [u32],
+    polya: bool,
+    count: f64,
+    gstart_q: i64,
+    gend_q: i64,
+    n_reads: u32,
+    alts: &'a [Vec<u32>],
+    err_alts: &'a [Vec<u32>],
+    junction_error: f64,
+    at_start: bool,
+    at_end: bool,
+    start_off: u32,
+    end_off: u32,
+    termini_rel: Vec<(i64, i64)>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadClassBinOwned {
+    chain: Vec<u32>,
+    polya: bool,
+    count: f64,
+    gstart_q: i64,
+    gend_q: i64,
+    n_reads: u32,
+    alts: Vec<Vec<u32>>,
+    err_alts: Vec<Vec<u32>>,
+    junction_error: f64,
+    at_start: bool,
+    at_end: bool,
+    start_off: u32,
+    end_off: u32,
+    termini_rel: Vec<(i64, i64)>,
+}
+
+#[derive(serde::Serialize)]
+struct BuiltLocusBinRef<'a> {
+    observation_version: u32,
+    end_overhang_tol: i64,
+    n_end_overhang_corrected: usize,
+    junction_correction: &'a Option<isobath_locus::JunctionCorrectionAudit>,
+    spec: &'a isobath_locus::LocusSpec,
+    end_support: &'a Option<Vec<(u32, bool, u32, u32)>>,
+    end_refinements: &'a Option<Vec<isobath_locus::EndRefinement>>,
+    graph: &'a isobath_graph::GraphExport,
+    classes: Vec<ReadClassBinRef<'a>>,
+    annotated_paths: &'a [(String, isobath_graph::Path)],
+    annotated_original_exons: &'a Option<isobath_locus::AnnotatedOriginalExons>,
+    n_reads: usize,
+    n_unassignable: usize,
+    n_paths: f64,
+    end_refine: &'a [(i64, i64)],
+    junction_seq_meta: &'a Option<Vec<isobath_locus::JunctionSeqMeta>>,
+    end_seq_meta: &'a Option<Vec<isobath_locus::EndSeqMeta>>,
+    phased_junction_pairs: &'a Option<Vec<isobath_locus::PhasedJunctionPair>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BuiltLocusBinOwned {
+    observation_version: u32,
+    end_overhang_tol: i64,
+    n_end_overhang_corrected: usize,
+    junction_correction: Option<isobath_locus::JunctionCorrectionAudit>,
+    spec: isobath_locus::LocusSpec,
+    end_support: Option<Vec<(u32, bool, u32, u32)>>,
+    end_refinements: Option<Vec<isobath_locus::EndRefinement>>,
+    graph: isobath_graph::GraphExport,
+    classes: Vec<ReadClassBinOwned>,
+    annotated_paths: Vec<(String, isobath_graph::Path)>,
+    annotated_original_exons: Option<isobath_locus::AnnotatedOriginalExons>,
+    n_reads: usize,
+    n_unassignable: usize,
+    n_paths: f64,
+    end_refine: Vec<(i64, i64)>,
+    junction_seq_meta: Option<Vec<isobath_locus::JunctionSeqMeta>>,
+    end_seq_meta: Option<Vec<isobath_locus::EndSeqMeta>>,
+    phased_junction_pairs: Option<Vec<isobath_locus::PhasedJunctionPair>>,
+}
+
+/// Encode one `BuiltLocus` as either a length-prefixed `postcard` binary frame (`binary == true`)
+/// or a newline-terminated JSON line (`binary == false`).
+pub fn encode_locus_record(l: &BuiltLocus, binary: bool) -> Result<Vec<u8>> {
+    if !binary {
+        let mut buf = serde_json::to_vec(l).context("serialize BuiltLocus JSON")?;
+        buf.push(b'\n');
+        return Ok(buf);
+    }
+    let origin = l.spec.start;
+    let classes: Vec<ReadClassBinRef<'_>> = l
+        .classes
+        .iter()
+        .map(|c| ReadClassBinRef {
+            chain: &c.chain,
+            polya: c.polya,
+            count: c.count,
+            gstart_q: c.gstart_q,
+            gend_q: c.gend_q,
+            n_reads: c.n_reads,
+            alts: &c.alts,
+            err_alts: &c.err_alts,
+            junction_error: c.junction_error,
+            at_start: c.at_start,
+            at_end: c.at_end,
+            start_off: c.start_off,
+            end_off: c.end_off,
+            termini_rel: c.termini.iter().map(|&(s, e)| (s - origin, e - origin)).collect(),
+        })
+        .collect();
+    let dto = BuiltLocusBinRef {
+        observation_version: l.observation_version,
+        end_overhang_tol: l.end_overhang_tol,
+        n_end_overhang_corrected: l.n_end_overhang_corrected,
+        junction_correction: &l.junction_correction,
+        spec: &l.spec,
+        end_support: &l.end_support,
+        end_refinements: &l.end_refinements,
+        graph: &l.graph,
+        classes,
+        annotated_paths: &l.annotated_paths,
+        annotated_original_exons: &l.annotated_original_exons,
+        n_reads: l.n_reads,
+        n_unassignable: l.n_unassignable,
+        n_paths: l.n_paths,
+        end_refine: &l.end_refine,
+        junction_seq_meta: &l.junction_seq_meta,
+        end_seq_meta: &l.end_seq_meta,
+        phased_junction_pairs: &l.phased_junction_pairs,
+    };
+    let payload = postcard::to_stdvec(&dto).context("serialize BuiltLocus binary")?;
+    let len = u32::try_from(payload.len()).context("binary locus frame exceeds 4 GiB")?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn decode_locus_bin(bytes: &[u8]) -> Result<BuiltLocus> {
+    let dto: BuiltLocusBinOwned = postcard::from_bytes(bytes).context("deserialize BuiltLocus binary")?;
+    let origin = dto.spec.start;
+    let classes = dto
+        .classes
+        .into_iter()
+        .map(|c| isobath_reads::ReadClass {
+            chain: c.chain,
+            polya: c.polya,
+            count: c.count,
+            gstart_q: c.gstart_q,
+            gend_q: c.gend_q,
+            n_reads: c.n_reads,
+            alts: c.alts,
+            err_alts: c.err_alts,
+            junction_error: c.junction_error,
+            at_start: c.at_start,
+            at_end: c.at_end,
+            start_off: c.start_off,
+            end_off: c.end_off,
+            termini: c.termini_rel.into_iter().map(|(s, e)| (s + origin, e + origin)).collect(),
+        })
+        .collect();
+    Ok(BuiltLocus {
+        observation_version: dto.observation_version,
+        end_overhang_tol: dto.end_overhang_tol,
+        n_end_overhang_corrected: dto.n_end_overhang_corrected,
+        junction_correction: dto.junction_correction,
+        spec: dto.spec,
+        end_support: dto.end_support,
+        end_refinements: dto.end_refinements,
+        graph: dto.graph,
+        classes,
+        annotated_paths: dto.annotated_paths,
+        annotated_original_exons: dto.annotated_original_exons,
+        n_reads: dto.n_reads,
+        n_unassignable: dto.n_unassignable,
+        n_paths: dto.n_paths,
+        end_refine: dto.end_refine,
+        junction_seq_meta: dto.junction_seq_meta,
+        end_seq_meta: dto.end_seq_meta,
+        phased_junction_pairs: dto.phased_junction_pairs,
+    })
+}
+
+/// One undecoded raw locus record read from either JSONL (`.loci.jsonl[.zst|.gz]`) or binary
+/// (`ISOBATH_BIN1`, `.loci.bin[.zst|.gz]`), suitable for parallel decoding across Rayon workers.
+pub enum RawLociRecord {
+    Json(String),
+    Bin(Vec<u8>),
+}
+
+impl RawLociRecord {
+    pub fn decode(&self) -> Result<BuiltLocus> {
+        match self {
+            RawLociRecord::Json(s) => serde_json::from_str(s).context("invalid locus JSON"),
+            RawLociRecord::Bin(b) => decode_locus_bin(b),
+        }
+    }
+}
+
+/// Streaming record reader transparently auto-detecting plain/zstd/gzip JSONL and
+/// plain/zstd/gzip `ISOBATH_BIN1` binary (`.loci.bin[.zst|.gz]`) via stream magic bytes.
+pub struct LociRecordReader {
+    inner: Box<dyn std::io::BufRead>,
+    is_binary: bool,
+}
+
+impl LociRecordReader {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        use std::io::Read;
+        let mut inner = open_loci_reader(path)?;
+        let buf = inner
+            .fill_buf()
+            .with_context(|| format!("peek loci format {}", path.display()))?;
+        let is_binary = buf.len() >= LOCI_BIN_MAGIC.len() && &buf[..LOCI_BIN_MAGIC.len()] == LOCI_BIN_MAGIC;
+        if is_binary {
+            let mut hdr = [0u8; 12];
+            inner
+                .read_exact(&mut hdr)
+                .with_context(|| format!("read binary loci magic {}", path.display()))?;
+        }
+        Ok(Self { inner, is_binary })
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.is_binary
+    }
+
+    /// Read the next raw record, returning `Ok(None)` at clean EOF.
+    pub fn read_record(&mut self) -> Result<Option<RawLociRecord>> {
+        use std::io::{ErrorKind, Read};
+        if !self.is_binary {
+            let mut s = String::new();
+            let n = self.inner.read_line(&mut s)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(RawLociRecord::Json(s)));
+        }
+        let mut len_buf = [0u8; 4];
+        let mut read = 0usize;
+        while read < 4 {
+            match self.inner.read(&mut len_buf[read..]) {
+                Ok(0) if read == 0 => return Ok(None),
+                Ok(0) => bail!("truncated binary locus frame length at EOF"),
+                Ok(k) => read += k,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let payload_len = u32::from_le_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; payload_len];
+        self.inner.read_exact(&mut payload)?;
+        Ok(Some(RawLociRecord::Bin(payload)))
+    }
+
+    /// Skip one record without allocating a decoded `BuiltLocus`. Returns `false` at EOF.
+    pub fn skip_record(&mut self) -> Result<bool> {
+        Ok(self.read_record()?.is_some())
+    }
+}
+
+/// Open a BuiltLocus file transparently supporting plain, gzip (`.gz`), and zstd (`.zst`)
+/// via stream magic bytes (`1f 8b` for gzip, `28 b5 2f fd` for zstd).
 pub fn open_loci_reader(path: &std::path::Path) -> Result<Box<dyn std::io::BufRead>> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).with_context(|| format!("open loci {}", path.display()))?;
-    let mut br = BufReader::new(file);
-    let is_gz = {
+    let mut br = BufReader::with_capacity(256 * 1024, file);
+    let (is_gz, is_zst) = {
         let buf = br.fill_buf().with_context(|| format!("peek loci {}", path.display()))?;
-        buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
+        let gz = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+        let zst = buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd;
+        (gz, zst)
     };
-    if is_gz {
-        Ok(Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(br))))
+    if is_zst {
+        let dec = zstd::stream::read::Decoder::new(br)
+            .with_context(|| format!("open zstd loci {}", path.display()))?;
+        Ok(Box::new(BufReader::with_capacity(256 * 1024, dec)))
+    } else if is_gz {
+        Ok(Box::new(BufReader::with_capacity(256 * 1024, flate2::read::MultiGzDecoder::new(br))))
     } else {
         Ok(Box::new(br))
     }
 }
 
-/// Create a BuiltLocus JSONL writer; writes fast gzip when `path` ends with `.gz`.
-pub fn create_loci_writer(path: &std::path::Path) -> Result<Box<dyn std::io::Write>> {
-    let file = std::fs::File::create(path).with_context(|| format!("create loci {}", path.display()))?;
-    let is_gz = path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gz")).unwrap_or(false);
-    if is_gz {
-        let enc = flate2::write::GzEncoder::new(std::io::BufWriter::new(file), flate2::Compression::fast());
-        Ok(Box::new(enc))
-    } else {
-        Ok(Box::new(std::io::BufWriter::new(file)))
+/// Checked streaming writer for locus files supporting plain, fast gzip (`.gz`), and zstd level-1 (`.zst`).
+pub enum LociWriter {
+    Plain(std::io::BufWriter<std::fs::File>),
+    Gzip(flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>),
+    Zstd(zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>),
+}
+
+impl std::io::Write for LociWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            LociWriter::Plain(w) => w.write(buf),
+            LociWriter::Gzip(w) => w.write(buf),
+            LociWriter::Zstd(w) => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            LociWriter::Plain(w) => w.flush(),
+            LociWriter::Gzip(w) => w.flush(),
+            LociWriter::Zstd(w) => w.flush(),
+        }
     }
 }
 
-/// Stream a `.loci.jsonl` or `.loci.jsonl.gz` file in parallel-parsed chunks of up to `chunk_size`
-/// loci without materializing the entire file in memory.
+impl LociWriter {
+    /// Flush and finalize any compression frame, propagating I/O errors explicitly.
+    pub fn finish(self) -> Result<()> {
+        use std::io::Write;
+        match self {
+            LociWriter::Plain(mut w) => {
+                w.flush()?;
+                Ok(())
+            }
+            LociWriter::Gzip(w) => {
+                let mut inner = w.finish()?;
+                inner.flush()?;
+                Ok(())
+            }
+            LociWriter::Zstd(w) => {
+                let mut inner = w.finish()?;
+                inner.flush()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Create a BuiltLocus writer: writes `ISOBATH_BIN1` binary framing when `path` ends with
+/// `.bin`, `.bin.zst`, or `.bin.gz`; compresses with zstd level 1 on `.zst`, fast gzip on `.gz`,
+/// and writes uncompressed otherwise.
+pub fn create_loci_writer(path: &std::path::Path) -> Result<LociWriter> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("create loci {}", path.display()))?;
+    let bw = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut writer = if ext.eq_ignore_ascii_case("zst") {
+        let enc = zstd::stream::write::Encoder::new(bw, 1)
+            .with_context(|| format!("init zstd encoder {}", path.display()))?;
+        LociWriter::Zstd(enc)
+    } else if ext.eq_ignore_ascii_case("gz") {
+        LociWriter::Gzip(flate2::write::GzEncoder::new(bw, flate2::Compression::fast()))
+    } else {
+        LociWriter::Plain(bw)
+    };
+    if is_binary_loci_path(path) {
+        writer.write_all(LOCI_BIN_MAGIC).with_context(|| format!("write binary loci header {}", path.display()))?;
+    }
+    Ok(writer)
+}
+
+/// Stream a `.loci.jsonl[.zst|.gz]` or `.loci.bin[.zst|.gz]` file in parallel-decoded chunks of up to
+/// `chunk_size` loci without materializing the entire file in memory.
 pub fn for_each_loci_chunk<F>(
     path: &std::path::Path,
     physical: bool,
@@ -162,35 +500,36 @@ where
     F: FnMut(usize, Vec<BuiltLocus>) -> Result<()>,
 {
     use rayon::prelude::*;
-    use std::io::BufRead;
     let chunk_size = chunk_size.max(1);
-    let mut file = open_loci_reader(path)?;
-    let mut chunk: Vec<(usize, String)> = Vec::with_capacity(chunk_size);
-    let mut line_no = 0usize;
+    let mut reader = LociRecordReader::open(path)?;
+    let mut chunk: Vec<(usize, RawLociRecord)> = Vec::with_capacity(chunk_size);
+    let mut rec_no = 0usize;
     let mut total = 0usize;
     loop {
         chunk.clear();
         let start_idx = total;
         for _ in 0..chunk_size {
-            let mut s = String::new();
-            let n = file.read_line(&mut s).with_context(|| format!("{}:{}: read line", path.display(), line_no + 1))?;
-            if n == 0 {
+            let Some(rec) = reader
+                .read_record()
+                .with_context(|| format!("{}:{}: read locus record", path.display(), rec_no + 1))?
+            else {
                 break;
-            }
-            line_no += 1;
-            chunk.push((line_no, s));
+            };
+            rec_no += 1;
+            chunk.push((rec_no, rec));
         }
         if chunk.is_empty() {
             break;
         }
         let parsed: Result<Vec<BuiltLocus>> = chunk
             .par_iter()
-            .map(|(ln, raw)| {
-                let l: BuiltLocus = serde_json::from_str(raw)
-                    .with_context(|| format!("{}:{}: invalid locus JSON", path.display(), ln))?;
+            .map(|(rn, raw)| {
+                let l: BuiltLocus = raw
+                    .decode()
+                    .with_context(|| format!("{}:{}: invalid locus record", path.display(), rn))?;
                 if validate {
                     (if physical { locus(&l) } else { graph(&l) })
-                        .with_context(|| format!("{}:{}: locus {}", path.display(), ln, l.spec.id))?;
+                        .with_context(|| format!("{}:{}: locus {}", path.display(), rn, l.spec.id))?;
                 }
                 Ok(l)
             })
@@ -229,16 +568,20 @@ mod loci_io_tests {
     use super::*;
     use std::io::Write;
     #[test]
-    fn loci_reader_writer_roundtrip_plain_and_gzip() {
+    fn loci_reader_writer_roundtrip_plain_gzip_and_zstd() {
         let dir = std::env::temp_dir().join(format!("isobath_loci_io_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let payload = "{\"test\":1}\n{\"test\":2}\n";
-        for name in ["test.loci.jsonl", "test.loci.jsonl.gz"] {
+        for name in ["test.loci.jsonl", "test.loci.jsonl.gz", "test.loci.jsonl.zst"] {
             let p = dir.join(name);
             {
                 let mut w = create_loci_writer(&p).unwrap();
                 w.write_all(payload.as_bytes()).unwrap();
-                w.flush().unwrap();
+                w.finish().unwrap();
+            }
+            if name.ends_with(".zst") {
+                let raw = std::fs::read(&p).unwrap();
+                assert!(raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), "missing zstd magic for {name}");
             }
             let mut s = String::new();
             let mut r = open_loci_reader(&p).unwrap();

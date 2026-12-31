@@ -167,3 +167,161 @@ fn solve_cohort_is_byte_identical_across_thread_counts() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn assemble_in_memory_matches_write_loci_and_disk_solve_byte_for_byte() {
+    let root = workspace_root();
+    let mini = root.join("examples/mini");
+    let bam = mini.join("reads.bam");
+    let gtf = mini.join("annotation.gtf");
+    let genome = mini.join("genome.fa");
+    let bin = env!("CARGO_BIN_EXE_isobath");
+
+    let dir = temp_dir("inmem");
+    let out_mem = dir.join("mem");
+    let out_disk = dir.join("disk");
+
+    let st_mem = Command::new(bin)
+        .args([
+            "assemble",
+            "-b", bam.to_str().unwrap(),
+            "-g", gtf.to_str().unwrap(),
+            "-r", genome.to_str().unwrap(),
+            "-p", "pacbio",
+            "-o", out_mem.to_str().unwrap(),
+            "-t", "4",
+            "-q",
+        ])
+        .status()
+        .expect("spawn in-memory assemble");
+    assert!(st_mem.success());
+    assert!(
+        !out_mem.join("assembly.loci.jsonl.gz").exists(),
+        "default in-memory assemble must not leave assembly.loci.jsonl.gz on disk"
+    );
+
+    let st_disk = Command::new(bin)
+        .args([
+            "assemble",
+            "-b", bam.to_str().unwrap(),
+            "-g", gtf.to_str().unwrap(),
+            "-r", genome.to_str().unwrap(),
+            "-p", "pacbio",
+            "--write-loci",
+            "-o", out_disk.to_str().unwrap(),
+            "-t", "4",
+            "-q",
+        ])
+        .status()
+        .expect("spawn --write-loci assemble");
+    assert!(st_disk.success());
+    assert!(
+        out_disk.join("assembly.loci.jsonl.gz").exists(),
+        "--write-loci must write assembly.loci.jsonl.gz"
+    );
+
+    for fname in ["assembly.gtf", "assembly.counts.tsv", "assembly.abundance.tsv"] {
+        assert_eq!(
+            fs::read(out_mem.join(fname)).unwrap(),
+            fs::read(out_disk.join(fname)).unwrap(),
+            "in-memory vs --write-loci mismatch in {fname}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_loci_roundtrip_and_solve_cohort_match_jsonl_byte_for_byte() {
+    let root = workspace_root();
+    let mini = root.join("examples/mini");
+    let bam = mini.join("reads.bam");
+    let gtf = mini.join("annotation.gtf");
+    let genome = mini.join("genome.fa");
+    let bin = env!("CARGO_BIN_EXE_isobath");
+
+    let dir = temp_dir("bin_loci");
+    let mut json_files = Vec::new();
+    let mut bin_files = Vec::new();
+    let mut zst_files = Vec::new();
+    for (idx, preset) in [("s1", "ont"), ("s2", "pacbio")] {
+        let jpath = dir.join(format!("{idx}_json.loci.jsonl.gz"));
+        let bpath = dir.join(format!("{idx}_bin.loci.bin"));
+        let zpath = dir.join(format!("{idx}_zst.loci.bin.zst"));
+        for out in [&jpath, &bpath, &zpath] {
+            let status = Command::new(bin)
+                .args([
+                    "build-loci",
+                    "-b", bam.to_str().unwrap(),
+                    "-g", gtf.to_str().unwrap(),
+                    "-r", genome.to_str().unwrap(),
+                    "-p", preset,
+                    "-o", out.to_str().unwrap(),
+                    "-t", "2",
+                    "-q",
+                ])
+                .status()
+                .expect("spawn isobath build-loci");
+            assert!(status.success(), "build-loci {} failed", out.display());
+        }
+        let bbytes = fs::read(&bpath).unwrap();
+        assert!(
+            bbytes.starts_with(b"ISOBATH_BIN1"),
+            "expected ISOBATH_BIN1 magic header in {}",
+            bpath.display()
+        );
+        let zbytes = fs::read(&zpath).unwrap();
+        assert!(
+            zbytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+            "expected zstd magic header in {}",
+            zpath.display()
+        );
+        json_files.push(jpath.to_str().unwrap().to_string());
+        bin_files.push(bpath.to_str().unwrap().to_string());
+        zst_files.push(zpath.to_str().unwrap().to_string());
+    }
+
+    let pref_json = dir.join("cohort_json");
+    let pref_bin = dir.join("cohort_bin");
+    let pref_zst = dir.join("cohort_zst");
+    for (loci_arg, pref) in [
+        (json_files.join(","), &pref_json),
+        (bin_files.join(","), &pref_bin),
+        (zst_files.join(","), &pref_zst),
+    ] {
+        let status = Command::new(bin)
+            .args([
+                "-t", "4",
+                "-q",
+                "solve-cohort",
+                "-l", &loci_arg,
+                "-n", "s1,s2",
+                "-o", pref.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn isobath solve-cohort");
+        assert!(status.success(), "solve-cohort {} failed", pref.display());
+    }
+
+    for ext in [
+        "gtf",
+        "id.gtf",
+        "counts_matrix.tsv",
+        "member_counts_matrix.tsv",
+        "theta_matrix.tsv",
+        "cohort_identify.tsv",
+        "calibration.tsv",
+    ] {
+        let j = fs::read(dir.join(format!("cohort_json.{ext}"))).unwrap();
+        assert_eq!(
+            j,
+            fs::read(dir.join(format!("cohort_bin.{ext}"))).unwrap(),
+            ".loci.bin vs .loci.jsonl.gz solve-cohort mismatch in .{ext}"
+        );
+        assert_eq!(
+            j,
+            fs::read(dir.join(format!("cohort_zst.{ext}"))).unwrap(),
+            ".loci.bin.zst vs .loci.jsonl.gz solve-cohort mismatch in .{ext}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

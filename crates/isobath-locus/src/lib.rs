@@ -185,6 +185,11 @@ pub struct LocusParams {
     /// both sides (adapted from WEFT v0.16.0 `reads.hpp::beyond`, MIT License).
     #[serde(default)]
     pub check_unspliced_beyond: bool,
+    /// v0.5: set automatically by Pass-1 library splice-strand probing when non-canonical
+    /// (`>= 8%`) or antisense-flipped (`>= 5%`) junction contamination is detected
+    /// (adapted from Confluence v2.1, MIT License).
+    #[serde(default)]
+    pub library_noncanon_noise: bool,
 }
 
 fn default_true() -> bool { true }
@@ -195,7 +200,7 @@ fn default_junction_correction_canonical_ratio() -> f64 { 20.0 }
 
 impl Default for LocusParams {
     fn default() -> Self {
-        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false, check_unspliced_beyond: false }
+        Self { observation_version: 2, end_overhang_tol: 0, junction_correction_tol:0, junction_correction_ratio:5.0, junction_correction_motif_gated: false, junction_correction_canonical_ratio: 20.0, min_junction_reads: 2, min_junction_frac: 0.002, min_start_reads: 5, min_start_frac: 0.05, end_rule: "fraction".to_string(), min_peak_enrichment: 5.0, bg_span: 600, bg_exclude: 100, min_polya_reads: 3, min_polya_frac: 0.01, min_end_reads: 5, min_end_frac: 0.05, snap_tol: 5, end_window: 20, end_snap_tol: 50, end_cluster_tol: 50, ts_relative_to_read: true, ambig_shift: 0, min_clip_continues: 10, min_terminal_overlap: 0, end_splice_tol: 0, clip_site_tol: 0, junction_error: 0.0, slide_equivalent: true, annot_snap_tol: 0, min_intron: 0, library_forward: false, end_model_kind: "legacy".to_string(), end_atom_m: 3, bayes_graph: "read-anchored".to_string(), seq_meta: false, denovo_boundary_fallback: false, mend_junctions: false, splice_cal: false, rescue_tails: false, novel_terminal_end_fallback: false, check_unspliced_beyond: false, library_noncanon_noise: false }
     }
 }
 
@@ -717,6 +722,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             let cal_params = splice_cal::CalParams {
                 canon_clean_ratio: p.junction_correction_canonical_ratio.max(p.junction_correction_ratio),
                 check_unspliced_beyond: p.check_unspliced_beyond,
+                library_noncanon_noise: p.library_noncanon_noise,
                 ..splice_cal::CalParams::default()
             };
             splice_cal::calibrate_locus_junctions(
@@ -768,8 +774,12 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let mut raw_counts: FxHashMap<i64, u32> = FxHashMap::default();
     for r in reads {
         for w in r.blocks.windows(2) {
-            *raw_counts.entry(w[0].1).or_insert(0) += 1;
-            *raw_counts.entry(w[1].0).or_insert(0) += 1;
+            let j = (w[0].1, w[1].0);
+            if cal_outcome.as_ref().is_some_and(|c| c.rejected.contains(&j)) {
+                continue;
+            }
+            *raw_counts.entry(j.0).or_insert(0) += 1;
+            *raw_counts.entry(j.1).or_insert(0) += 1;
         }
     }
     // Splice-site canonicalization. A raw site keeps its own position if it is annotated or has at
@@ -825,7 +835,11 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
     let mut jsupport: FxHashMap<(i64, i64), u32> = FxHashMap::default();
     for r in reads {
         for w in r.blocks.windows(2) {
-            *jsupport.entry((snap(w[0].1), snap(w[1].0))).or_insert(0) += 1;
+            let raw_j = (w[0].1, w[1].0);
+            if cal_outcome.as_ref().is_some_and(|c| c.rejected.contains(&raw_j)) {
+                continue;
+            }
+            *jsupport.entry((snap(raw_j.0), snap(raw_j.1))).or_insert(0) += 1;
         }
     }
     let n_spliced = reads.iter().filter(|r| r.blocks.len() > 1).count() as f64;
@@ -838,6 +852,15 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
             if cal.clean_canonical.contains(j) && *n >= p.min_junction_reads {
                 supported.insert(*j);
                 continue;
+            }
+        }
+        // In severely non-canonical libraries, never allow independent site snapping to synthesize
+        // a brand-new unannotated non-canonical junction pair.
+        if p.library_noncanon_noise && !ann_junctions.contains(j) {
+            if let Some(g) = genome {
+                if classify_splice_motif(g, j.0, j.1, forward) == 3 {
+                    continue;
+                }
             }
         }
         if *n >= p.min_junction_reads && (*n as f64) >= p.min_junction_frac * n_spliced {
@@ -855,7 +878,7 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         v
     };
 
-    // 2. Snap read junctions; drop reads with unsupported junctions.
+    // 2. Snap read junctions; drop reads with unsupported or calibration-rejected junctions.
     let mut snapped: Vec<Option<Vec<(i64, i64)>>> = Vec::with_capacity(reads.len());
     let mut n_unassignable = 0usize;
     for r in reads {
@@ -863,6 +886,10 @@ pub fn build_locus(spec: &LocusSpec, transcripts: &[Transcript], reads: &[&Align
         let mut ok = true;
         for k in 0..blocks.len().saturating_sub(1) {
             let (d, a) = (blocks[k].1, blocks[k + 1].0);
+            if cal_outcome.as_ref().is_some_and(|c| c.rejected.contains(&(d, a))) {
+                ok = false;
+                break;
+            }
             let (d2, a2) = (snap(d), snap(a));
             if supported.contains(&(d2, a2)) {
                 blocks[k].1 = d2;

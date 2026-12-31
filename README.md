@@ -100,12 +100,12 @@ isobath assemble -b reads.bam -g annotation.gtf -r genome.fa -p ont --novel-prio
 Always pass `-r genome.fa` to `build-loci` so each sample benefits from local splice realignment, terminal-exon rescue, and sequence-aware filtering before cohort merging:
 
 ```sh
-# Build per-sample loci once (using each sample's own platform preset and reference FASTA):
-isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.jsonl.gz -t 16
-isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.jsonl.gz -t 16
+# Build per-sample loci once (`.loci.bin.zst` uses compact zstd-compressed binary streaming; `.loci.bin` and `.loci.jsonl.gz` are also supported):
+isobath build-loci -b pb.bam  -g annotation.gtf -r genome.fa -p pacbio   -o pb.loci.bin.zst  -t 16
+isobath build-loci -b ont.bam -g annotation.gtf -r genome.fa -p ont-drna -o ont.loci.bin.zst -t 16
 
 # Solve jointly across replicates or mixed platforms:
-isobath solve-cohort -l pb.loci.jsonl.gz,ont.loci.jsonl.gz -n pacbio,ont -o cohort/out -t 16
+isobath solve-cohort -l pb.loci.bin.zst,ont.loci.bin.zst -n pacbio,ont -o cohort/out -t 16
 # (Or pass a 2-column tab-separated sample sheet: isobath solve-cohort -s samples.tsv -o cohort/out)
 ```
 
@@ -151,7 +151,7 @@ Dependency choices are recorded in `dev-notes/crate_manifest.md`, with the polic
 The upstream sequence-aware splice-graph calibration and 3'-end sequence-prior stages introduced in `v0.3.0`–`v0.4.0` draw on two open-source assemblers:
 
 - **[WEFT](https://github.com/openevidence/weft)** (Alexander Tarashansky, OpenEvidence; MIT License): read-level annotated junction mending and micro-exon rescue (`isobath-locus::mend`, `mend.hpp`), flanking-match / direct-repeat microhomology / sibling-slip splice calibration, gene-level `foreign` motif relaxation, and spliced-overhang vs. unspliced-continuation checking (`isobath-locus::splice_cal`, `likeness.hpp`, `slips.hpp`, `reads.hpp::beyond`), banded-DP soft-clipped terminal-exon rescue (`isobath-locus::tails`, `tails.hpp`), and MAPQ-based filtering of unannotated novel loci (`doubt`). The 128-bit bit-parallel edit-distance kernel in `isobath-locus::mend` follows Myers (1999, *J. ACM* 46(3):395–415) and Hyyrö (2003, *Nordic J. Comput.* 10(1):29–39). By contrast, `isobath`'s generative unspliced gene-body pre-mRNA mixture model (`--pre-mrna-model`, replacing heuristic intron-retention penalties with a normalized nuisance component and decoupled `eps` calibration) and threshold-free Empirical-Bayes unannotated-locus routing (`--unannotated-locus-mode auto`) are native to `isobath`'s path-space mixture framework.
-- **[Confluence](https://github.com/allthingsgenome/confluence)** (Carlos Guzman; MIT License): the non-canonical 50 bp local flanking fractional-depth guard (`>= 1.5%`) and antisense `CT-AC` strand-flip suppression (`filters.rs`), the zero-parameter upstream-PAS-gated downstream A-tract internal-priming prior (`FastaPriors`, grounded in Beaudoing et al. 2000, *Genome Res.* 10:1001–1010 and Tian et al. 2005, *Nucleic Acids Res.* 33:201–212), 2-for-2 bubble-crossover swap moves in support selection (`safe_fdsc.rs`), and the `r > 0.85` affinity-gated replicate-coupling principle in `solve-cohort` (`irls.rs`).
+- **[Confluence](https://github.com/allthingsgenome/confluence)** (Carlos Guzman; MIT License): the non-canonical 50 bp local flanking fractional-depth guard (`>= 1.5%`) and antisense `CT-AC` strand-flip suppression (`filters.rs`), Pass-1 library splice-strand contamination probing, pre-locus read-level antisense-flip reorientation, non-canonical noise hardening (`src/sketch/long_read.rs`, `src/graph/hybrid.rs`), de novo / unannotated single-exon island absorption, exclusive-PAS orientation, and spliced-locus shadow filtering (`build_pure_lr_single_exon_loci`), inward-cliff sharpness verification for Bayesian 5'/3' end shortening (`hybrid.rs`), opposite-strand cDNA RT-shadow and exon-internal cryptic-exitron / RT template-switching deletion guards (`builder.rs`, `scorer.rs`), the zero-parameter upstream-PAS-gated downstream A-tract internal-priming prior (`FastaPriors`, grounded in Beaudoing et al. 2000, *Genome Res.* 10:1001–1010 and Tian et al. 2005, *Nucleic Acids Res.* 33:201–212), 2-for-2 bubble-crossover swap moves in support selection (`safe_fdsc.rs`), and the `r > 0.85` affinity-gated replicate-coupling principle in `solve-cohort` (`irls.rs`).
 
 ## Related repositories
 

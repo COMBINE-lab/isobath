@@ -87,6 +87,11 @@ pub struct Args {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", help_heading = "Output")]
     pub intervals: Option<bool>,
 
+    /// Also write `assembly.loci.jsonl.gz` to the output directory (for downstream `solve-cohort`
+    /// reuse; omitted by default so `assemble` passes loci in memory without a JSON/gzip round-trip).
+    #[arg(long, default_value_t = false, help_heading = "Output")]
+    pub write_loci: bool,
+
     /// Override the BIC penalty multiplier; comma-separated values run a multi-point sweep.
     #[arg(long, help_heading = "Advanced tuning")]
     pub lambda: Option<String>,
@@ -210,6 +215,7 @@ impl Args {
             build.extend([
                 "--discover-novel-loci".into(), "true".into(),
                 "--min-novel-locus-reads".into(), "2".into(),
+                "--min-novel-locus-spliced".into(), "0".into(),
             ]);
         }
         let ori = self.resolved_orientation();
@@ -500,12 +506,14 @@ pub fn run(
             self_prior_summary = serde_json::to_value(&outcome)?;
         }
 
+        let build_bgzf = if total_threads >= 4 { (total_threads / 2).clamp(2, 6) } else { 0 };
         let started = Instant::now();
-        let build_summary = crate::build_loci::run(build, 0)?;
+        let (build_summary, in_mem_loci) =
+            crate::build_loci::run_in_memory(build, build_bgzf, args.write_loci)?;
         let build_seconds = started.elapsed().as_secs_f64();
 
         let started = Instant::now();
-        let solve_summary = crate::solve_loci::run(solve)?;
+        let solve_summary = crate::solve_loci::run_with_loci(solve, in_mem_loci)?;
         let solve_seconds = started.elapsed().as_secs_f64();
 
         summary_stats = (
