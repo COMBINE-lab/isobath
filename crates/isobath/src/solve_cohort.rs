@@ -29,7 +29,7 @@ use crate::solve_loci::{
     accumulate_bayes_phat_annot, accumulate_bayes_phat_denovo, bayes_select_target,
     calibrate_end_null, end_stats, estimate_end_model_with, estimate_noise_eps,
     finalize_bayes_phat, intron_chain, is_contig_sub, merge_bayes_counts, path_to_exons,
-    seed_observed_chains, seg_path_introns, tid_of, BayesPhat, OntTerm,
+    seed_observed_chains, seg_path_introns, tid_of, unannotated_locus_lambda, BayesPhat, OntTerm,
 };
 
 #[derive(ClapArgs, Debug, Clone, serde::Serialize)]
@@ -71,9 +71,14 @@ pub struct Args {
     /// Path cap for enumeration under --candidates auto.
     #[arg(long, default_value_t = 20000)]
     pub path_cap: usize,
-    /// Novel prior model: "embedded-r4" (default R4.1 36-feature GBDT), "embedded", "none", or path to JSON model.
+    /// Novel prior model: "embedded-r4" (default R4.1 36-feature GBDT), "embedded-denovo",
+    /// "embedded", "none", or path to JSON model.
     #[arg(long, default_value = "embedded-r4")]
     pub novel_prior: String,
+    /// Routing for unannotated cohort loci (`CNL*`): "auto" (Empirical-Bayes lambda + prior
+    /// blending, default), "legacy", or "denovo".
+    #[arg(long, default_value = "auto")]
+    pub unannotated_locus_mode: String,
     /// Apply prior log-odds shift to identification threshold as well.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub novel_prior_identify_shift: bool,
@@ -222,6 +227,7 @@ impl Args {
         choice("end-anchor", &self.end_anchor, &["bayes", "legacy"])?;
         choice("bayes-target", &self.bayes_target, &["adaptive", "b2"])?;
         choice("end-confirm", &self.end_confirm, &["ratio", "none"])?;
+        choice("unannotated-locus-mode", &self.unannotated_locus_mode, &["legacy", "auto", "denovo"])?;
         number("lambda", self.lambda, 0.0, f64::MAX)?;
         number("guided-factor", self.guided_factor, 0.0, f64::MAX)?;
         number("cell-jitter-alpha", self.cell_jitter_alpha, 0.0, 1.0)?;
@@ -404,29 +410,43 @@ fn cohort_bayes_end_redecision(
 
         match ann {
             Some(a) => {
-                // B1: any assigned terminus across the cohort within tol corroborates the annotation.
-                if all_terms.iter().any(|t| (t.pos - a).abs() <= tol) { return None; }
-                let outermost = all_terms.iter().map(|t| t.pos)
-                    .reduce(|q, p| if outward_hi { p.max(q) } else { p.min(q) }).unwrap();
-                let ann_inside = if outward_hi { outermost > a } else { outermost < a };
-                if ann_inside {
-                    // B2: refuted by reads extending beyond ann.
-                    bayes_select_target(&all_terms, outward_hi, plateau_all, tol, best_phat, adaptive)
-                } else {
-                    // B3: exact pooled log-odds across samples.
-                    let mut log_odds = (pi / (1.0 - pi)).ln();
-                    for (s, ts) in per_s_terms.iter().enumerate() {
-                        if ts.is_empty() { continue; }
-                        let nk: f64 = ts.iter().map(|t| t.w).sum();
-                        let ph = calibs[s].bayes_phat.phat(side_idx, length);
-                        log_odds -= nk * (1.0 - ph).ln();
-                    }
-                    if log_odds > 0.0 {
-                        bayes_select_target(&all_terms, outward_hi, plateau_all, tol, best_phat, adaptive)
-                    } else {
-                        None
-                    }
+                let near_ann_w: f64 = all_terms.iter().filter(|t| (t.pos - a).abs() <= tol).map(|t| t.w).sum();
+                let target_opt = bayes_select_target(&all_terms, outward_hi, plateau_all, tol, best_phat, adaptive);
+                let target_is_outward = target_opt.is_some_and(|t| if outward_hi { t > a + tol } else { t < a - tol });
+                // B1: keep `ann` when corroborated by >= 2 reads or >= 5% of cohort termini, or by
+                // any read when no supported cluster extends strictly outward past `ann` (preventing
+                // a single stray read in a deep locus from locking onto a jittered guide end).
+                let b1_corroborated = near_ann_w >= 2.0
+                    || (near_ann_w > 0.0 && near_ann_w >= 0.05 * plateau_all)
+                    || (near_ann_w > 0.0 && !target_is_outward && !(best_phat >= 0.65 && plateau_all >= 20.0));
+                if b1_corroborated {
+                    return None;
                 }
+                let target = target_opt?;
+                // B2: accept directly ONLY when the supported cluster itself extends outward past `ann`.
+                if target_is_outward {
+                    return Some(target);
+                }
+                // B3: inward shortening requires both a sharp cliff outward of `target` (adapted from
+                // Confluence v2.1 `hybrid.rs`, MIT License) and positive pooled posterior log-odds.
+                let trailing_w: f64 = all_terms
+                    .iter()
+                    .filter(|t| if outward_hi { t.pos > target + tol } else { t.pos < target - tol })
+                    .map(|t| t.w)
+                    .sum();
+                let inward_cliff_ok = trailing_w <= 0.05 * plateau_all
+                    || (best_phat >= 0.65 && trailing_w <= 0.10 * plateau_all);
+                if !inward_cliff_ok {
+                    return None;
+                }
+                let mut log_odds = (pi / (1.0 - pi)).ln();
+                for (s, ts) in per_s_terms.iter().enumerate() {
+                    if ts.is_empty() { continue; }
+                    let nk: f64 = ts.iter().map(|t| t.w).sum();
+                    let ph = calibs[s].bayes_phat.phat(side_idx, length);
+                    log_odds -= nk * (1.0 - ph).max(1e-12).ln();
+                }
+                if log_odds > 0.0 { Some(target) } else { None }
             }
             None => {
                 // Novel chain: re-place to outermost clean read-supported cluster when corroborating reads exist.
@@ -721,15 +741,24 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         cw.flush()?;
     }
 
-    // Load novel prior model once.
+    // Load novel prior model once (plus embedded-denovo for `--unannotated-locus-mode auto|denovo`).
     let (novel_prior_model, novel_prior_source) = match a.novel_prior.as_str() {
         "" | "none" => (None, "none".to_string()),
         "embedded" => (Some(crate::novel_prior::NovelPriorModel::embedded()?), "embedded".to_string()),
         "embedded-r4" => (Some(crate::novel_prior::NovelPriorModel::embedded_r4()?), "embedded-r4".to_string()),
+        "embedded-denovo" => (Some(crate::novel_prior::NovelPriorModel::embedded_denovo()?), "embedded-denovo".to_string()),
         path => {
             let text = std::fs::read_to_string(path).with_context(|| format!("reading --novel-prior {path}"))?;
             (Some(crate::novel_prior::NovelPriorModel::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?), format!("file:{path}"))
         }
+    };
+    let unannot_denovo_prior_model = if novel_prior_model.is_some()
+        && a.unannotated_locus_mode != "legacy"
+        && a.novel_prior != "embedded-denovo"
+    {
+        Some(crate::novel_prior::NovelPriorModel::embedded_denovo()?)
+    } else {
+        None
     };
     let novel_prior_shift = if a.novel_prior_identify_shift { 1.0 } else { 0.0 };
 
@@ -737,6 +766,9 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let t_plan = std::time::Instant::now();
     let plan = plan_cohort_groups(&all_stubs);
     let total_loci = plan.len();
+    let n_annot_groups = plan.iter().filter(|g| g.novel_idx.is_none()).count();
+    let n_unannot_groups = total_loci.saturating_sub(n_annot_groups);
+    let unannot_model_active = n_annot_groups > 0 && a.unannotated_locus_mode != "legacy";
 
     // Assign chromosome appearance rank and per-line genomic coordinates for K-way lockstep streaming.
     let mut chrom_rank: FxHashMap<String, usize> = FxHashMap::default();
@@ -839,6 +871,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
         let line_to_slot_ref = &line_to_slot;
         let calibs_ref = &calibs;
         let novel_prior_ref = novel_prior_model.as_ref();
+        let unannot_denovo_prior_ref = unannot_denovo_prior_model.as_ref();
         let affinity_ref = &affinity_weights;
         let a_ref = &a;
         let completed_ref = &completed;
@@ -1084,6 +1117,10 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
                                 &cl,
                                 calibs_ref,
                                 novel_prior_ref,
+                                unannot_denovo_prior_ref,
+                                unannot_model_active,
+                                n_annot_groups,
+                                n_unannot_groups,
                                 novel_prior_shift,
                                 affinity_ref,
                                 a_ref,
@@ -1325,10 +1362,15 @@ fn compute_cohort_affinity(
     finalize_cohort_affinity(&jxn_vecs, &psi_vecs, k_samples, tau)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_one_cohort_locus(
     cl: &CohortLocus,
     calibs: &[SampleCalib],
     novel_prior_model: Option<&crate::novel_prior::NovelPriorModel>,
+    unannot_denovo_prior_model: Option<&crate::novel_prior::NovelPriorModel>,
+    unannot_model_active: bool,
+    n_annot_groups: usize,
+    n_unannot_groups: usize,
     novel_prior_shift: f64,
     affinity_weights: &[Vec<(usize, f64)>],
     a: &Args,
@@ -1491,21 +1533,51 @@ fn solve_one_cohort_locus(
         return Vec::new();
     }
 
-    // Compute pooled novel-prior features and log-odds across the cohort.
+    // Compute per-sample and pooled compatible/unique read counts across the cohort.
     let mut compat_pooled = vec![0.0; paths.len()];
     let mut unique_pooled = vec![0.0; paths.len()];
     let all_active = vec![true; paths.len()];
+    let mut sample_compats: Vec<Vec<f64>> = Vec::with_capacity(k_samples);
+    let mut sample_uniques: Vec<Vec<f64>> = Vec::with_capacity(k_samples);
     for l in &liks {
-        if l.total_count() == 0.0 { continue; }
+        if l.total_count() == 0.0 {
+            sample_compats.push(vec![0.0; paths.len()]);
+            sample_uniques.push(vec![0.0; paths.len()]);
+            continue;
+        }
         let c = l.compatible_counts();
         let u = l.unique_counts(&all_active);
         for p in 0..paths.len() {
             compat_pooled[p] += c[p];
             unique_pooled[p] += u[p];
         }
+        sample_compats.push(c);
+        sample_uniques.push(u);
     }
 
-    let need_features = novel_prior_model.is_some() || a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0;
+    let is_unannot_locus = cl.annotated_paths.is_empty();
+    let (m_eff, unannot_pi_u) = if is_unannot_locus && unannot_model_active {
+        unannotated_locus_lambda(a.lambda, n_annot_groups, n_unannot_groups, &a.unannotated_locus_mode)
+    } else {
+        (a.lambda, 0.0)
+    };
+    let active_prior_model = if is_unannot_locus && unannot_model_active && a.unannotated_locus_mode == "denovo" {
+        unannot_denovo_prior_model.or(novel_prior_model)
+    } else {
+        novel_prior_model
+    };
+    let blend_prior_on = is_unannot_locus && unannot_model_active && a.unannotated_locus_mode == "auto";
+    let eval_prior_ell = |f: &crate::novel_prior::CandidateFeatures| -> f64 {
+        if let (true, Some(gm), Some(dm)) = (blend_prior_on, novel_prior_model, unannot_denovo_prior_model) {
+            crate::novel_prior::NovelPriorModel::blend_log_odds(gm, dm, f, unannot_pi_u)
+        } else if let Some(model) = active_prior_model {
+            model.log_odds(f)
+        } else {
+            0.0
+        }
+    };
+
+    let need_features = active_prior_model.is_some() || a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0;
     let mut ell = vec![0.0; paths.len()];
     if need_features {
         let mut seg_start = std::collections::HashMap::new();
@@ -1534,10 +1606,49 @@ fn solve_one_cohort_locus(
             Some(&cl.phased_junction_pairs),
             Some(&comp_fn),
         );
-        if let Some(model) = novel_prior_model {
+        if active_prior_model.is_some() {
             for (p, f) in feats.iter().enumerate() {
                 if !novelty[p].annotated_transcript {
-                    ell[p] = model.log_odds(f);
+                    ell[p] = eval_prior_ell(f);
+                }
+            }
+            // P1.1 (1-of-N cell-type-specific preservation): in multi-sample cohorts, evaluate
+            // novel-prior features per active sample and keep the strongest per-sample log-odds
+            // so a genuine isoform expressed strongly in 1 of N cell types is not diluted to a
+            // trace fraction by pooled depth from the other N - 1 samples.
+            if k_samples > 1 {
+                for s in 0..k_samples {
+                    if liks[s].total_count() <= 0.0 || cl.sample_classes[s].is_empty() {
+                        continue;
+                    }
+                    let has_active_novel = (0..paths.len()).any(|p| {
+                        !novelty[p].annotated_transcript
+                            && (sample_compats[s][p] >= 2.0 || sample_uniques[s][p] >= 1.0)
+                    });
+                    if !has_active_novel {
+                        continue;
+                    }
+                    let comp_s = |len: f64| -> (f64, f64) {
+                        (calibs[s].bayes_phat.phat(0, len), calibs[s].bayes_phat.phat(1, len))
+                    };
+                    let feats_s = crate::novel_prior::compute_locus_features(
+                        &graph, &cl.sample_classes[s], &paths, &novelty, &ann_flags,
+                        &sample_compats[s], &sample_uniques[s], &seg_start, &seg_end, &seg_lens,
+                        &cl.annotated_paths, cl.spec.strand,
+                        cl.junction_seq_meta.as_deref(), cl.end_seq_meta.as_deref(),
+                        Some(&cl.phased_junction_pairs),
+                        Some(&comp_s),
+                    );
+                    for (p, fs) in feats_s.iter().enumerate() {
+                        if !novelty[p].annotated_transcript
+                            && (sample_compats[s][p] >= 2.0 || sample_uniques[s][p] >= 1.0)
+                        {
+                            let es = eval_prior_ell(fs);
+                            if es > ell[p] {
+                                ell[p] = es;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1561,35 +1672,64 @@ fn solve_one_cohort_locus(
     }
 
     let sample_bics: Vec<f64> = liks.iter().map(|l| 0.5 * l.total_count().max(1.0).ln()).collect();
-    let sample_compats: Vec<Vec<f64>> = liks.iter().map(|l| l.compatible_counts()).collect();
-    let mut pen: Vec<f64> = (0..paths.len()).map(|p| {
-        // Exact multi-sample BIC: sum_{k: compat_k(p) > 0} 0.5 * ln(N_k).
-        // Reduces identically to 0.5 * ln(N_0) when K=1, prevents K-fold FP inflation from
-        // systematic sequencing artifacts, and preserves K_p=1 sensitivity for condition-specific isoforms.
-        let bic_p: f64 = (0..k_samples)
-            .filter(|&s| liks[s].total_count() > 0.0 && sample_compats[s][p] > 0.0)
-            .map(|s| sample_bics[s])
-            .sum::<f64>()
-            .max(0.5 * n_total.max(1.0).ln());
-        let base = if novelty[p].annotated_transcript {
-            bic_p * a.lambda * a.guided_factor
+    // For unannotated paths, count a sample as active only when it carries unique reads or >= 2
+    // compatible reads (falling back to compat > 0 if no sample meets that floor), preventing a
+    // stray ambiguous exon fragment in another cell type from inflating BIC or K_p.
+    let active_kp_and_bic = |p: usize| -> (usize, f64) {
+        let mut kp = 0usize;
+        let mut bic_sum = 0.0f64;
+        if novelty[p].annotated_transcript {
+            for s in 0..k_samples {
+                if liks[s].total_count() > 0.0 && sample_compats[s][p] > 0.0 {
+                    kp += 1;
+                    bic_sum += sample_bics[s];
+                }
+            }
         } else {
-            bic_p * a.lambda
+            for s in 0..k_samples {
+                if liks[s].total_count() > 0.0
+                    && (sample_uniques[s][p] > 0.0 || sample_compats[s][p] >= 2.0)
+                {
+                    kp += 1;
+                    bic_sum += sample_bics[s];
+                }
+            }
+            if kp == 0 {
+                for s in 0..k_samples {
+                    if liks[s].total_count() > 0.0 && sample_compats[s][p] > 0.0 {
+                        kp += 1;
+                        bic_sum += sample_bics[s];
+                    }
+                }
+            }
+        }
+        (kp.max(1), bic_sum.max(0.5 * n_total.max(1.0).ln()))
+    };
+    let mut pen: Vec<f64> = (0..paths.len()).map(|p| {
+        let (_, bic_p) = active_kp_and_bic(p);
+        let base = if novelty[p].annotated_transcript {
+            bic_p * m_eff * a.guided_factor
+        } else {
+            bic_p * m_eff
         };
         base + a.lambda_junction * novelty[p].novel_junctions as f64
     }).collect();
-    if let Some(model) = novel_prior_model {
+    if let Some(model) = active_prior_model {
         for p in 0..paths.len() {
             if !novelty[p].annotated_transcript {
-                let kp = (0..k_samples).filter(|&s| liks[s].total_count() > 0.0 && sample_compats[s][p] > 0.0).count().max(1) as f64;
-                pen[p] = model.cost(pen[p], kp * ell[p], 0.0);
+                let (kp_u, _) = active_kp_and_bic(p);
+                // Scale positive multi-sample prior evidence by K_p to keep pace with K_p * BIC,
+                // but NEVER multiply negative prior log-odds by K_p (protects 1-of-N isoforms).
+                let eff_ell = if ell[p] >= 0.0 { (kp_u as f64) * ell[p] } else { ell[p] };
+                pen[p] = model.cost(pen[p], eff_ell, 0.0);
             }
         }
     } else if a.noncanon_penalty > 0.0 || a.internal_priming_penalty > 0.0 {
         for p in 0..paths.len() {
             if !novelty[p].annotated_transcript {
-                let kp = (0..k_samples).filter(|&s| liks[s].total_count() > 0.0 && sample_compats[s][p] > 0.0).count().max(1) as f64;
-                pen[p] = (pen[p] - kp * ell[p]).max(1.0);
+                let (kp_u, _) = active_kp_and_bic(p);
+                let eff_ell = if ell[p] >= 0.0 { (kp_u as f64) * ell[p] } else { ell[p] };
+                pen[p] = (pen[p] - eff_ell).max(1.0);
             }
         }
     }

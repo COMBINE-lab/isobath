@@ -529,6 +529,11 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     let mut chrom_spliced_loci: Vec<SplicedLocusSummary> = Vec::new();
     let mut chrom_pending_se_stranded: Vec<(char, i64, i64, Vec<AlignedRead>)> = Vec::new();
     let mut chrom_unstranded_se: Vec<AlignedRead> = Vec::new();
+    // Per-chromosome 256-bp binned exonic read depth per strand (`0 = '+'`, `1 = '-'`) for
+    // opposite-strand cDNA RT/alignment shadow filtering on unannotated loci (adapted from
+    // Confluence v2.1 `src/score/scorer.rs`, MIT License). Cleared on every chromosome switch.
+    let opp_shadow_check = discover_novel_loci && (!params.library_forward || antisense_contaminated);
+    let mut chrom_exon_bins: [FxHashMap<i64, u32>; 2] = [FxHashMap::default(), FxHashMap::default()];
 
     let mut correction_totals=[0usize;8];
     let mut total_mapq0=0usize;
@@ -677,7 +682,8 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     let pass = mapq_ok
                         && nreads.len() >= a.min_novel_locus_reads
                         && nreads.len() >= a.min_reads
-                        && (n_spliced >= a.min_novel_locus_spliced || (a.min_novel_locus_spliced == 0 && n_pa >= 3));
+                        && (n_spliced >= a.min_novel_locus_spliced || (a.min_novel_locus_spliced == 0 && n_pa >= 3))
+                        && !(opp_shadow_check && is_opposite_strand_rt_shadow($key.1, &nreads, &chrom_exon_bins));
                     if pass {
                         if collect_se && n_spliced > 0 {
                             if let Some(sum) = summarize_spliced_locus($key.1, &nreads) {
@@ -724,6 +730,9 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     a.novel_locus_min_mapq_frac,
                 );
                 for (st, ns, ne, nreads) in accepted {
+                    if opp_shadow_check && is_opposite_strand_rt_shadow(st, &nreads, &chrom_exon_bins) {
+                        continue;
+                    }
                     let chrom_name = chroms[ci_val].clone();
                     let spec = LocusSpec {
                         id: format!("NL{}_{}_{}_{}_{}", n_novel_loci_built, chrom_name, st, ns, ne),
@@ -745,6 +754,8 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             chrom_spliced_loci.clear();
             chrom_pending_se_stranded.clear();
             chrom_unstranded_se.clear();
+            chrom_exon_bins[0].clear();
+            chrom_exon_bins[1].clear();
         }};
     }
 
@@ -835,6 +846,20 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             }
             if resolved.is_some() && !had_tag_strand {
                 n_strand_gained += 1;
+            }
+            if opp_shadow_check {
+                if let Some(st) = resolved {
+                    let slot = usize::from(st == '-');
+                    let bins = &mut chrom_exon_bins[slot];
+                    for &(bs, be) in &r.blocks {
+                        if be <= bs { continue; }
+                        let b0 = bs >> 8;
+                        let b1 = (be - 1) >> 8;
+                        for b in b0..=b1 {
+                            *bins.entry(b).or_insert(0) += 1;
+                        }
+                    }
+                }
             }
             let strands: &[char] = match resolved {
                 Some('+') => &['+'],
@@ -1224,6 +1249,35 @@ mod platform_preset_tests {
         assert_eq!(kept.len(), 2, "expected absorbed poly(A) SE [200,600) and PAS-oriented SE [1000,1500), got {:?}", kept.iter().map(|x| (x.0, x.1, x.2, x.3.len())).collect::<Vec<_>>());
         assert!(kept.iter().any(|x| x.0 == '+' && x.1 == 200 && x.2 == 600 && x.3.len() == 5));
         assert!(kept.iter().any(|x| x.0 == '+' && x.1 == 1000 && x.2 == 1500 && x.3.len() == 4));
+    }
+
+    #[test]
+    fn opposite_strand_rt_shadow_filters_trace_antisense_while_protecting_real_lncrnas() {
+        use isobath_reads::io::AlignedRead;
+        let mk = |s: i64, e: i64| AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('-'), xs: None,
+            blocks: vec![(s, e)], mapq: 60, clip_left: 0, clip_right: 0,
+            polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![],
+            end_left_seq: vec![], end_right_seq: vec![], intron_flanks: vec![],
+        };
+        let mut bins: [rustc_hash::FxHashMap<i64, u32>; 2] = Default::default();
+        // Sense '+' gene has 500x coverage across bins covering [1000..2000).
+        for b in (1000 >> 8)..=((1999) >> 8) {
+            bins[0].insert(b, 500);
+        }
+        // 5 antisense '-' reads (1.0% < 2.0%, < 15 reads) -> shadow!
+        let shadow = vec![mk(1100, 1800); 5];
+        assert!(super::is_opposite_strand_rt_shadow('-', &shadow, &bins));
+        // 12 antisense '-' reads (2.4% >= 2.0%) -> real antisense lncRNA, protected!
+        let real_as = vec![mk(1100, 1800); 12];
+        assert!(!super::is_opposite_strand_rt_shadow('-', &real_as, &bins));
+        // 15 antisense '-' reads even opposite 2000x sense -> protected!
+        for b in (1000 >> 8)..=((1999) >> 8) {
+            bins[0].insert(b, 2000);
+        }
+        let real_deep = vec![mk(1100, 1800); 15];
+        assert!(!super::is_opposite_strand_rt_shadow('-', &real_deep, &bins));
     }
 }
 
@@ -1654,4 +1708,41 @@ fn resolve_chrom_se_islands(
         accepted.push((st, ns, ne, nreads));
     }
     accepted
+}
+
+/// Detect low-abundance opposite-strand cDNA RT / alignment shadow artifacts on unannotated loci
+/// (adapted from Confluence v2.1 `src/score/scorer.rs`, MIT License): returns `true` when an
+/// unannotated locus has `< 15` reads and `< 2%` of the peak opposite-strand exonic depth (`>= 100`
+/// reads across overlapping 256-bp exonic bins), leaving genuine antisense lncRNAs (`>= 2%` of
+/// sense or `>= 15` reads) and all annotated loci completely untouched.
+fn is_opposite_strand_rt_shadow(
+    strand: char,
+    nreads: &[AlignedRead],
+    chrom_exon_bins: &[FxHashMap<i64, u32>; 2],
+) -> bool {
+    let n = nreads.len();
+    if n == 0 || n >= 15 {
+        return false;
+    }
+    let opp_slot = usize::from(strand == '+');
+    let opp_bins = &chrom_exon_bins[opp_slot];
+    if opp_bins.is_empty() {
+        return false;
+    }
+    let mut max_opp = 0u32;
+    for r in nreads {
+        for &(bs, be) in &r.blocks {
+            if be <= bs { continue; }
+            let b0 = bs >> 8;
+            let b1 = (be - 1) >> 8;
+            for b in b0..=b1 {
+                if let Some(&c) = opp_bins.get(&b) {
+                    if c > max_opp {
+                        max_opp = c;
+                    }
+                }
+            }
+        }
+    }
+    max_opp >= 100 && (n as f64) < 0.02 * (max_opp as f64)
 }

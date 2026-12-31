@@ -1112,7 +1112,7 @@ fn resolve_end_ratio_star(calibrated: f64, floor: f64, max_calibrated: f64) -> f
 /// from expressed spliced loci and scales the de novo baseline `m_dn = min(base_lambda, 16)`
 /// smoothly by its surprisal `1 - ln(pi_u)`, clamped to `[m_dn, base_lambda]`.
 /// Returns `(m_eff, pi_u)`.
-fn unannotated_locus_lambda(
+pub(crate) fn unannotated_locus_lambda(
     base_lambda: f64,
     n_annot_spliced: usize,
     n_unannot_spliced: usize,
@@ -2726,20 +2726,42 @@ fn nested_eps_singleton_lrt_cols(col_k: &[f64], noise_q: &[f64], counts: &[f64],
 fn bayes_decide_ext(terms: &[OntTerm], ann: i64, outward_hi: bool, tol: i64, win: i64, pi: f64, phat: f64, adaptive: bool, b3_seq_logodds: Option<&dyn Fn(i64) -> f64>) -> Option<i64> {
     if terms.is_empty() { return None; }
     let plateau: f64 = terms.iter().map(|t| t.w).sum();
-    if terms.iter().any(|t| (t.pos - ann).abs() <= tol) { return None; } // B1 corroborated
-    let outermost = terms.iter().map(|t| t.pos).reduce(|q, p| if outward_hi { p.max(q) } else { p.min(q) }).unwrap();
-    let ann_inside_span = if outward_hi { outermost > ann } else { outermost < ann };
-    if ann_inside_span {
-        bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive) // B2 refuted
-    } else {
-        // B3 unreached: posterior odds that the annotation is wrong (optionally updated with
-        // zero-parameter FASTA PAS hexamer / upstream-PAS-gated A-tract log-odds on the 3' side).
-        let target = bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive)?;
-        let n = plateau; // assigned reads reaching the terminal exon on this side
-        let delta_seq = b3_seq_logodds.map_or(0.0, |f| f(target));
-        let log_odds = (pi / (1.0 - pi)).ln() - n * (1.0 - phat).max(1e-12).ln() + delta_seq;
-        if log_odds > 0.0 { Some(target) } else { None }
+    let near_ann_w: f64 = terms.iter().filter(|t| (t.pos - ann).abs() <= tol).map(|t| t.w).sum();
+    let target_opt = bayes_select_target(terms, outward_hi, plateau, win, phat, adaptive);
+    let target_is_outward = target_opt.is_some_and(|t| if outward_hi { t > ann + tol } else { t < ann - tol });
+    // B1 corroborated: keep `ann` when corroborated by >= 2 reads or >= 5% of termini, or by any
+    // read when no supported read cluster extends strictly outward past `ann` (preventing a single
+    // stray truncated read in a deep locus from locking onto a jittered interior guide end).
+    let b1_corroborated = near_ann_w >= 2.0
+        || (near_ann_w > 0.0 && near_ann_w >= 0.05 * plateau)
+        || (near_ann_w > 0.0 && !target_is_outward && !(phat >= 0.65 && plateau >= 20.0));
+    if b1_corroborated {
+        return None;
     }
+    let target = target_opt?;
+    // B2 refuted: accept directly ONLY when the selected supported cluster itself extends strictly
+    // outward past `ann` (prevents a single chimeric overhang outlier from bypassing B3 and picking
+    // an inward cluster without posterior-odds or cliff verification).
+    if target_is_outward {
+        return Some(target);
+    }
+    // B3 unreached (inward shortening): require a sharp cliff outward of `target` (adapted from
+    // Confluence v2.1 `src/graph/hybrid.rs`, MIT License) so 5' degradation or proximal APA tails
+    // do not truncate a genuine distal annotation, while outward-jittered guides override cleanly.
+    let trailing_w: f64 = terms
+        .iter()
+        .filter(|t| if outward_hi { t.pos > target + tol } else { t.pos < target - tol })
+        .map(|t| t.w)
+        .sum();
+    let inward_cliff_ok = trailing_w <= 0.05 * plateau
+        || (phat >= 0.65 && trailing_w <= 0.10 * plateau);
+    if !inward_cliff_ok {
+        return None;
+    }
+    let n = plateau; // assigned reads reaching the terminal exon on this side
+    let delta_seq = b3_seq_logodds.map_or(0.0, |f| f(target));
+    let log_odds = (pi / (1.0 - pi)).ln() - n * (1.0 - phat).max(1e-12).ln() + delta_seq;
+    if log_odds > 0.0 { Some(target) } else { None }
 }
 
 #[cfg(test)]
@@ -6069,6 +6091,23 @@ mod ont_end_tests {
 
         // Pure noise locus where L <= q for all reads: must return None (e* = 1.0).
         assert!(nested_eps_singleton_lrt_cols(&[0.005, 0.0], &[0.01, 0.05], &[10.0, 10.0], 0.03, 20.0).is_none());
+    }
+
+    #[test]
+    fn bayes_decide_blocks_b2_single_outlier_inward_bypass_and_protects_trailing_tail() {
+        let mut terms: Vec<OntTerm> = (0..8).map(|_| OntTerm { pos: 1500, w: 1.0, polya: false }).collect();
+        terms.push(OntTerm { pos: 1700, w: 1.0, polya: false });
+        terms.push(OntTerm { pos: 1800, w: 1.0, polya: false });
+        terms.push(OntTerm { pos: 1850, w: 1.0, polya: false });
+        terms.push(OntTerm { pos: 2080, w: 1.0, polya: false });
+        assert_eq!(bayes_decide_ext(&terms, 2000, true, 50, 50, 0.25, 0.80, true, None), None);
+
+        let sharp: Vec<OntTerm> = (0..15).map(|_| OntTerm { pos: 1500, w: 1.0, polya: false }).collect();
+        assert_eq!(bayes_decide_ext(&sharp, 2000, true, 50, 50, 0.25, 0.80, true, None), Some(1500));
+
+        let mut outward: Vec<OntTerm> = (0..25).map(|_| OntTerm { pos: 2400, w: 1.0, polya: false }).collect();
+        outward.push(OntTerm { pos: 2005, w: 1.0, polya: false });
+        assert_eq!(bayes_decide_ext(&outward, 2000, true, 50, 50, 0.25, 0.80, true, None), Some(2400));
     }
 
     #[test]
