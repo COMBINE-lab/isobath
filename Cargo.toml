@@ -54,6 +54,7 @@ rand = "0.9"
 rand_distr = "0.5"
 proptest = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+zstd = { version = "0.14", default-features = false }
 blake3 = { version = "1", features = ["rayon"] }
 indicatif = "0.17"
 ctrlc = "3"

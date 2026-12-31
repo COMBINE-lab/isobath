@@ -31,6 +31,7 @@ postcard.workspace = true
 serde.workspace = true
 rustc-hash.workspace = true
 flate2.workspace = true
+zstd.workspace = true
 blake3.workspace = true
 indicatif.workspace = true
 ctrlc.workspace = true

@@ -15,6 +15,7 @@ crates.io on that date; the committed `Cargo.lock` is authoritative.
 | CLI | `clap` 4 (derive) | | de facto standard |
 | Serialization | `serde` 1 | | de facto standard |
 | Binary locus streaming (`.loci.bin`) | `postcard` 1.2 | bincode | postcard: actively maintained, MIT/Apache-2.0, native serde + ZigZag varints (compact without gzip); bincode v3 has maintenance/ecosystem churn |
+| Fast binary locus compression (`.zst`) | `zstd` 0.14 | lz4_flex, flate2 | zstd level 1: BSD-3-Clause, 3.3× ratio on `.loci.bin` (2× smaller than `.loci.jsonl.gz`) at ~660 MB/s compress / >1.5 GB/s decompress |
 | Interchange with Python | `arrow` 59, `parquet` 59 | | |
 | Interval overlap | `rust-lapper` 2.0-beta / `coitrees` 0.4 | | **undecided**: ask before first use |
 | Logging | `tracing` 0.1 | log | |

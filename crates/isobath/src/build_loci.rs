@@ -50,8 +50,8 @@ pub struct Args {
     #[arg(short = 'r', long, help_heading = "Inputs")]
     pub genome: Option<PathBuf>,
 
-    /// Output loci file (`.loci.bin` writes compact binary streaming format; `.loci.bin.gz` or
-    /// `.loci.jsonl.gz` writes gzip-compressed output).
+    /// Output loci file (`.loci.bin.zst` recommended: compact zstd-compressed binary stream;
+    /// `.loci.bin`, `.loci.bin.gz`, `.loci.jsonl.zst`, `.loci.jsonl.gz`, and `.loci.jsonl` are also supported).
     #[arg(short = 'o', long, help_heading = "Output")]
     pub out: PathBuf,
 
@@ -232,12 +232,16 @@ impl Args {
         }
         let s = self.out.to_string_lossy();
         let base = s
-            .strip_suffix(".loci.jsonl.gz")
+            .strip_suffix(".loci.jsonl.zst")
+            .or_else(|| s.strip_suffix(".loci.jsonl.gz"))
             .or_else(|| s.strip_suffix(".loci.jsonl"))
+            .or_else(|| s.strip_suffix(".loci.bin.zst"))
             .or_else(|| s.strip_suffix(".loci.bin.gz"))
             .or_else(|| s.strip_suffix(".loci.bin"))
+            .or_else(|| s.strip_suffix(".jsonl.zst"))
             .or_else(|| s.strip_suffix(".jsonl.gz"))
             .or_else(|| s.strip_suffix(".jsonl"))
+            .or_else(|| s.strip_suffix(".bin.zst"))
             .or_else(|| s.strip_suffix(".bin.gz"))
             .or_else(|| s.strip_suffix(".bin"))
             .unwrap_or(&s);
@@ -483,7 +487,7 @@ fn run_inner(
 
     const MAX_INMEM_TERMINI: usize = 25_000_000;
     let out_binary = crate::validation::is_binary_loci_path(&a.out);
-    let mut out: Option<Box<dyn Write>> = if write_loci {
+    let mut out: Option<crate::validation::LociWriter> = if write_loci {
         Some(crate::validation::create_loci_writer(&a.out)?)
     } else {
         None
@@ -1067,8 +1071,8 @@ fn run_inner(
         elapsed,
         peak_open
     );
-    if let Some(ref mut w) = out {
-        w.flush().context("flush locus JSONL")?;
+    if let Some(w) = out {
+        w.finish().context("finish locus output")?;
     }
     st.flush().context("flush locus statistics")?;
     let summary = serde_json::json!({"junction_correction":{"enabled":a.junction_correction_tol>0,"tolerance":a.junction_correction_tol,"support_ratio":a.junction_correction_ratio,

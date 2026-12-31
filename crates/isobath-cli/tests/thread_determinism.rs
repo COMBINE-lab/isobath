@@ -242,10 +242,12 @@ fn binary_loci_roundtrip_and_solve_cohort_match_jsonl_byte_for_byte() {
     let dir = temp_dir("bin_loci");
     let mut json_files = Vec::new();
     let mut bin_files = Vec::new();
+    let mut zst_files = Vec::new();
     for (idx, preset) in [("s1", "ont"), ("s2", "pacbio")] {
         let jpath = dir.join(format!("{idx}_json.loci.jsonl.gz"));
         let bpath = dir.join(format!("{idx}_bin.loci.bin"));
-        for out in [&jpath, &bpath] {
+        let zpath = dir.join(format!("{idx}_zst.loci.bin.zst"));
+        for out in [&jpath, &bpath, &zpath] {
             let status = Command::new(bin)
                 .args([
                     "build-loci",
@@ -267,15 +269,24 @@ fn binary_loci_roundtrip_and_solve_cohort_match_jsonl_byte_for_byte() {
             "expected ISOBATH_BIN1 magic header in {}",
             bpath.display()
         );
+        let zbytes = fs::read(&zpath).unwrap();
+        assert!(
+            zbytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+            "expected zstd magic header in {}",
+            zpath.display()
+        );
         json_files.push(jpath.to_str().unwrap().to_string());
         bin_files.push(bpath.to_str().unwrap().to_string());
+        zst_files.push(zpath.to_str().unwrap().to_string());
     }
 
     let pref_json = dir.join("cohort_json");
     let pref_bin = dir.join("cohort_bin");
+    let pref_zst = dir.join("cohort_zst");
     for (loci_arg, pref) in [
         (json_files.join(","), &pref_json),
         (bin_files.join(","), &pref_bin),
+        (zst_files.join(","), &pref_zst),
     ] {
         let status = Command::new(bin)
             .args([
@@ -300,10 +311,16 @@ fn binary_loci_roundtrip_and_solve_cohort_match_jsonl_byte_for_byte() {
         "cohort_identify.tsv",
         "calibration.tsv",
     ] {
+        let j = fs::read(dir.join(format!("cohort_json.{ext}"))).unwrap();
         assert_eq!(
-            fs::read(dir.join(format!("cohort_json.{ext}"))).unwrap(),
+            j,
             fs::read(dir.join(format!("cohort_bin.{ext}"))).unwrap(),
             ".loci.bin vs .loci.jsonl.gz solve-cohort mismatch in .{ext}"
+        );
+        assert_eq!(
+            j,
+            fs::read(dir.join(format!("cohort_zst.{ext}"))).unwrap(),
+            ".loci.bin.zst vs .loci.jsonl.gz solve-cohort mismatch in .{ext}"
         );
     }
     let _ = fs::remove_dir_all(&dir);

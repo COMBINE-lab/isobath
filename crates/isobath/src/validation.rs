@@ -121,14 +121,14 @@ pub fn locus(l: &BuiltLocus) -> Result<()> {
 }
 
 
-/// Magic header for `isobath` binary locus streams (`.loci.bin` / `.loci.bin.gz`):
+/// Magic header for `isobath` binary locus streams (`.loci.bin`, `.loci.bin.zst`, `.loci.bin.gz`):
 /// 12-byte ASCII magic followed by `[u32 little-endian payload_len][postcard payload]` records.
 pub const LOCI_BIN_MAGIC: &[u8; 12] = b"ISOBATH_BIN1";
 
-/// Returns `true` when `path` selects the compact binary locus format (`.bin` or `.bin.gz`).
+/// Returns `true` when `path` selects the compact binary locus format (`.bin`, `.bin.zst`, or `.bin.gz`).
 pub fn is_binary_loci_path(path: &std::path::Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.ends_with(".bin") || lower.ends_with(".bin.gz")
+    lower.ends_with(".bin") || lower.ends_with(".bin.zst") || lower.ends_with(".bin.gz")
 }
 
 /// Binary wire DTO for `ReadClass` (explicit field order with zero `skip_serializing_if` so
@@ -316,8 +316,8 @@ fn decode_locus_bin(bytes: &[u8]) -> Result<BuiltLocus> {
     })
 }
 
-/// One undecoded raw locus record read from either JSONL (`.loci.jsonl[.gz]`) or binary
-/// (`ISOBATH_BIN1`, `.loci.bin[.gz]`), suitable for parallel decoding across Rayon workers.
+/// One undecoded raw locus record read from either JSONL (`.loci.jsonl[.zst|.gz]`) or binary
+/// (`ISOBATH_BIN1`, `.loci.bin[.zst|.gz]`), suitable for parallel decoding across Rayon workers.
 pub enum RawLociRecord {
     Json(String),
     Bin(Vec<u8>),
@@ -332,8 +332,8 @@ impl RawLociRecord {
     }
 }
 
-/// Streaming record reader transparently auto-detecting plain JSONL, gzipped JSONL,
-/// uncompressed `ISOBATH_BIN1` binary (`.loci.bin`), and gzipped `ISOBATH_BIN1` (`.loci.bin.gz`).
+/// Streaming record reader transparently auto-detecting plain/zstd/gzip JSONL and
+/// plain/zstd/gzip `ISOBATH_BIN1` binary (`.loci.bin[.zst|.gz]`) via stream magic bytes.
 pub struct LociRecordReader {
     inner: Box<dyn std::io::BufRead>,
     is_binary: bool,
@@ -394,33 +394,92 @@ impl LociRecordReader {
     }
 }
 
-/// Open a BuiltLocus file transparently supporting plain text or gzip (`.gz` / magic bytes).
+/// Open a BuiltLocus file transparently supporting plain, gzip (`.gz`), and zstd (`.zst`)
+/// via stream magic bytes (`1f 8b` for gzip, `28 b5 2f fd` for zstd).
 pub fn open_loci_reader(path: &std::path::Path) -> Result<Box<dyn std::io::BufRead>> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).with_context(|| format!("open loci {}", path.display()))?;
     let mut br = BufReader::with_capacity(256 * 1024, file);
-    let is_gz = {
+    let (is_gz, is_zst) = {
         let buf = br.fill_buf().with_context(|| format!("peek loci {}", path.display()))?;
-        buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
+        let gz = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+        let zst = buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd;
+        (gz, zst)
     };
-    if is_gz {
+    if is_zst {
+        let dec = zstd::stream::read::Decoder::new(br)
+            .with_context(|| format!("open zstd loci {}", path.display()))?;
+        Ok(Box::new(BufReader::with_capacity(256 * 1024, dec)))
+    } else if is_gz {
         Ok(Box::new(BufReader::with_capacity(256 * 1024, flate2::read::MultiGzDecoder::new(br))))
     } else {
         Ok(Box::new(br))
     }
 }
 
+/// Checked streaming writer for locus files supporting plain, fast gzip (`.gz`), and zstd level-1 (`.zst`).
+pub enum LociWriter {
+    Plain(std::io::BufWriter<std::fs::File>),
+    Gzip(flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>),
+    Zstd(zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>),
+}
+
+impl std::io::Write for LociWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            LociWriter::Plain(w) => w.write(buf),
+            LociWriter::Gzip(w) => w.write(buf),
+            LociWriter::Zstd(w) => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            LociWriter::Plain(w) => w.flush(),
+            LociWriter::Gzip(w) => w.flush(),
+            LociWriter::Zstd(w) => w.flush(),
+        }
+    }
+}
+
+impl LociWriter {
+    /// Flush and finalize any compression frame, propagating I/O errors explicitly.
+    pub fn finish(self) -> Result<()> {
+        use std::io::Write;
+        match self {
+            LociWriter::Plain(mut w) => {
+                w.flush()?;
+                Ok(())
+            }
+            LociWriter::Gzip(w) => {
+                let mut inner = w.finish()?;
+                inner.flush()?;
+                Ok(())
+            }
+            LociWriter::Zstd(w) => {
+                let mut inner = w.finish()?;
+                inner.flush()?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Create a BuiltLocus writer: writes `ISOBATH_BIN1` binary framing when `path` ends with
-/// `.bin` or `.bin.gz`, fast gzip when `path` ends with `.gz`, and plain JSONL otherwise.
-pub fn create_loci_writer(path: &std::path::Path) -> Result<Box<dyn std::io::Write>> {
+/// `.bin`, `.bin.zst`, or `.bin.gz`; compresses with zstd level 1 on `.zst`, fast gzip on `.gz`,
+/// and writes uncompressed otherwise.
+pub fn create_loci_writer(path: &std::path::Path) -> Result<LociWriter> {
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("create loci {}", path.display()))?;
-    let is_gz = path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gz")).unwrap_or(false);
-    let mut writer: Box<dyn Write> = if is_gz {
-        let enc = flate2::write::GzEncoder::new(std::io::BufWriter::with_capacity(256 * 1024, file), flate2::Compression::fast());
-        Box::new(enc)
+    let bw = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut writer = if ext.eq_ignore_ascii_case("zst") {
+        let enc = zstd::stream::write::Encoder::new(bw, 1)
+            .with_context(|| format!("init zstd encoder {}", path.display()))?;
+        LociWriter::Zstd(enc)
+    } else if ext.eq_ignore_ascii_case("gz") {
+        LociWriter::Gzip(flate2::write::GzEncoder::new(bw, flate2::Compression::fast()))
     } else {
-        Box::new(std::io::BufWriter::with_capacity(256 * 1024, file))
+        LociWriter::Plain(bw)
     };
     if is_binary_loci_path(path) {
         writer.write_all(LOCI_BIN_MAGIC).with_context(|| format!("write binary loci header {}", path.display()))?;
@@ -428,7 +487,7 @@ pub fn create_loci_writer(path: &std::path::Path) -> Result<Box<dyn std::io::Wri
     Ok(writer)
 }
 
-/// Stream a `.loci.jsonl[.gz]` or `.loci.bin[.gz]` file in parallel-decoded chunks of up to
+/// Stream a `.loci.jsonl[.zst|.gz]` or `.loci.bin[.zst|.gz]` file in parallel-decoded chunks of up to
 /// `chunk_size` loci without materializing the entire file in memory.
 pub fn for_each_loci_chunk<F>(
     path: &std::path::Path,
@@ -509,16 +568,20 @@ mod loci_io_tests {
     use super::*;
     use std::io::Write;
     #[test]
-    fn loci_reader_writer_roundtrip_plain_and_gzip() {
+    fn loci_reader_writer_roundtrip_plain_gzip_and_zstd() {
         let dir = std::env::temp_dir().join(format!("isobath_loci_io_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let payload = "{\"test\":1}\n{\"test\":2}\n";
-        for name in ["test.loci.jsonl", "test.loci.jsonl.gz"] {
+        for name in ["test.loci.jsonl", "test.loci.jsonl.gz", "test.loci.jsonl.zst"] {
             let p = dir.join(name);
             {
                 let mut w = create_loci_writer(&p).unwrap();
                 w.write_all(payload.as_bytes()).unwrap();
-                w.flush().unwrap();
+                w.finish().unwrap();
+            }
+            if name.ends_with(".zst") {
+                let raw = std::fs::read(&p).unwrap();
+                assert!(raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), "missing zstd magic for {name}");
             }
             let mut s = String::new();
             let mut r = open_loci_reader(&p).unwrap();

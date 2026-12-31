@@ -34,7 +34,7 @@ use crate::solve_loci::{
 
 #[derive(ClapArgs, Debug, Clone, serde::Serialize)]
 pub struct Args {
-    /// Per-sample built loci files (`.loci.bin[.gz]` or `.loci.jsonl[.gz]`, comma-separated or repeated `-l`).
+    /// Per-sample built loci files (`.loci.bin[.zst|.gz]` or `.loci.jsonl[.zst|.gz]`, comma-separated or repeated `-l`).
     #[arg(short = 'l', long, value_delimiter = ',', help_heading = "Inputs")]
     pub loci: Vec<PathBuf>,
     /// Optional 2-column TSV sample sheet (`name<TAB>loci_path`, alternative to `--loci`/`--names`).
@@ -216,6 +216,7 @@ impl Args {
                         s.trim_end_matches(".loci.jsonl")
                             .trim_end_matches(".loci.bin")
                             .trim_end_matches(".loci")
+                            .trim_end_matches(".bin")
                             .to_string()
                     })
                     .filter(|s| !s.is_empty())

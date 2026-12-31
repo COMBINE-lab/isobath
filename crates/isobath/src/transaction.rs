@@ -151,11 +151,35 @@ impl Transaction {
         ensure!(!target.is_dir(),"file output is an existing directory: {}",target.display());
         ensure!(self.mappings.iter().all(|(_,p)|p!=&target),"output paths must be distinct: {}",target.display());
         ensure!(self.force || !target.exists(),"output already exists: {}; use --force to replace it",target.display());
-        let staged = match target.extension().and_then(|e| e.to_str()) {
-            Some(ext) if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) => {
-                self.stage.join(format!("file{}.{ext}", self.mappings.len()))
-            }
-            _ => self.stage.join(format!("file{}", self.mappings.len())),
+        let staged_suffix = {
+            let lower = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            [
+                ".loci.bin.zst",
+                ".loci.bin.gz",
+                ".loci.bin",
+                ".bin.zst",
+                ".bin.gz",
+                ".jsonl.zst",
+                ".jsonl.gz",
+            ]
+            .iter()
+            .find(|&&sfx| lower.ends_with(sfx))
+            .map(|sfx| sfx.trim_start_matches('.').to_string())
+            .or_else(|| {
+                target
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .map(str::to_string)
+            })
+        };
+        let staged = match staged_suffix {
+            Some(ext) => self.stage.join(format!("file{}.{ext}", self.mappings.len())),
+            None => self.stage.join(format!("file{}", self.mappings.len())),
         };
         self.mappings.push((staged.clone(),target.clone()));
         self.journal.lock.outputs.push((staged.clone(),target));
@@ -449,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_file_preserves_gzip_extension() {
+    fn stage_file_preserves_gzip_and_binary_zstd_extensions() {
         let f=Fixture::new();
         let output=f.0.join("sample.loci.jsonl.gz");
         let mut tx=Transaction::new(&output,false,false,json!({})).unwrap();
@@ -458,11 +482,25 @@ mod tests {
         tx.execute(|| {
             let mut w = crate::validation::create_loci_writer(&stage)?;
             w.write_all(b"{\"ok\":true}\n")?;
-            w.flush()?;
+            w.finish()?;
             Ok(json!({}))
         }).unwrap();
         let bytes = fs::read(&output).unwrap();
         assert!(bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b, "published .gz must carry gzip magic bytes");
+
+        let zst_out = f.0.join("sample.loci.bin.zst");
+        let mut tx2 = Transaction::new(&zst_out, false, false, json!({})).unwrap();
+        let zst_stage = tx2.stage_file(&zst_out).unwrap();
+        assert!(crate::validation::is_binary_loci_path(&zst_stage), "staged path must preserve .loci.bin.zst: {}", zst_stage.display());
+        tx2.execute(|| {
+            let w = crate::validation::create_loci_writer(&zst_stage)?;
+            w.finish()?;
+            Ok(json!({}))
+        }).unwrap();
+        let zbytes = fs::read(&zst_out).unwrap();
+        assert!(zbytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), "published .zst must carry zstd magic bytes");
+        let reader = crate::validation::LociRecordReader::open(&zst_out).unwrap();
+        assert!(reader.is_binary(), "published .loci.bin.zst must decode as ISOBATH_BIN1");
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub struct Args {
     /// Fixed graph-walk background weight used in calibration and all downstream fits.
     #[arg(long, default_value_t = 0.02)]
     pub channel_calibration_noise_eps: f64,
-    /// Input `.loci.bin[.gz]` or `.loci.jsonl[.gz]` from `build-loci`.
+    /// Input `.loci.bin[.zst|.gz]` or `.loci.jsonl[.zst|.gz]` from `build-loci`.
     #[arg(short = 'l', long, help_heading = "Inputs")]
     pub loci: PathBuf,
     /// Output file prefix.
