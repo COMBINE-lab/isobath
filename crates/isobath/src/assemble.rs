@@ -210,6 +210,7 @@ impl Args {
             build.extend([
                 "--discover-novel-loci".into(), "true".into(),
                 "--min-novel-locus-reads".into(), "2".into(),
+                "--min-novel-locus-spliced".into(), "0".into(),
             ]);
         }
         let ori = self.resolved_orientation();

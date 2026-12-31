@@ -416,14 +416,8 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
         let polya_right_win = &clip_right_seq[..clip_right_seq.len().min(KEEP_POLYA)];
         let polya_left = polya_evidence(polya_left_win, b'T', &polya);
         let polya_right = polya_evidence(polya_right_win, b'A', &polya);
-        let ts = match rec.data().get(&ts_tag) {
-            Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
-            _ => None,
-        };
-        let xs = match rec.data().get(&xs_tag) {
-            Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
-            _ => None,
-        };
+        let ts = parse_strand_tag(rec.data().get(&ts_tag));
+        let xs = parse_strand_tag(rec.data().get(&xs_tag));
         f(AlignedRead {
             chrom_id,
             is_reverse: flags.is_reverse_complemented(),
@@ -444,6 +438,88 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
     }
     if n_zero_reference > 0 { tracing::warn!(skipped_zero_reference_blocks=n_zero_reference,"unsupported alignment summary"); }
     Ok((chroms, BamReadStats { skipped_total:n_skipped,skipped_zero_reference_blocks:n_zero_reference, block_level_alignment: block_level }))
+}
+
+/// Parse a SAM `ts` or `XS` strand tag, accepting both standard `A` (char, e.g. `ts:A:+`) and
+/// `Z` (1-byte string, e.g. `ts:Z:+` as emitted in several ENCODE long-read BAMs).
+fn parse_strand_tag(val: Option<std::io::Result<Value<'_>>>) -> Option<char> {
+    match val {
+        Some(Ok(Value::Character(c))) if matches!(c as char, '+' | '-') => Some(c as char),
+        Some(Ok(Value::String(s))) if s.len() == 1 && matches!(s[0] as char, '+' | '-') => {
+            Some(s[0] as char)
+        }
+        _ => None,
+    }
+}
+
+/// Lightweight Pass-1 probe of the first `max_spliced` primary spliced reads in a BAM for
+/// library-level splice-strand contamination detection (e.g. unoriented cDNA aligned with
+/// `minimap2 -u f`, adapted from Confluence v2.1 `src/sketch/long_read.rs`, MIT License).
+pub struct SplicedProbeRead {
+    pub chrom_id: usize,
+    pub is_reverse: bool,
+    pub ts: Option<char>,
+    pub xs: Option<char>,
+    pub blocks: Vec<(i64, i64)>,
+}
+
+pub fn sample_spliced_reads_for_strand_probe(
+    path: &FsPath,
+    min_mapq: u8,
+    max_spliced: usize,
+) -> Result<Vec<SplicedProbeRead>> {
+    if max_spliced == 0 {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = bam::io::Reader::new(BufReader::new(file));
+    let header = reader.read_header()?;
+    // If the reference has primary chromosomes (>= 1 Mb), skip small spike-in contigs (< 500 kb)
+    // during the Pass-1 probe so SIRV/ERCC contigs placed first in the header never skew it.
+    let ref_lens: Vec<usize> = header
+        .reference_sequences()
+        .values()
+        .map(|rs| usize::from(rs.length()))
+        .collect();
+    let skip_small = ref_lens.iter().any(|&l| l >= 1_000_000);
+    let ts_tag = Tag::from(*b"ts");
+    let xs_tag = Tag::from(*b"XS");
+    let mut out = Vec::with_capacity(max_spliced.min(4096));
+    for rec in reader.records() {
+        let rec = rec?;
+        let flags = rec.flags();
+        if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
+            continue;
+        }
+        let mapq = rec.mapping_quality().map(u8::from).unwrap_or(255);
+        if mapq < min_mapq {
+            continue;
+        }
+        let Some(Ok(chrom_id)) = rec.reference_sequence_id() else { continue };
+        if skip_small && ref_lens.get(chrom_id).copied().unwrap_or(0) < 500_000 {
+            continue;
+        }
+        let Some(Ok(start_pos)) = rec.alignment_start() else { continue };
+        let start = usize::from(start_pos) as i64 - 1;
+        let ops: Vec<_> = rec.cigar().iter().collect::<std::io::Result<Vec<_>>>()?;
+        let Ok((blocks, _, _)) = alignment_geometry(&ops, start) else { continue };
+        if blocks.len() < 2 {
+            continue;
+        }
+        let ts = parse_strand_tag(rec.data().get(&ts_tag));
+        let xs = parse_strand_tag(rec.data().get(&xs_tag));
+        out.push(SplicedProbeRead {
+            chrom_id,
+            is_reverse: flags.is_reverse_complemented(),
+            ts,
+            xs,
+            blocks,
+        });
+        if out.len() >= max_spliced {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Detect whether the BAM carries block-level exon CIGARs (e.g. `spearfish map-spliced --base-level blocks`),
@@ -932,6 +1008,25 @@ mod ingestion_tests {
         assert_eq!(reads[1].ts, None);
         assert_eq!(reads[1].xs, Some('+'));
         assert_eq!(reads[1].strand(true), Some('+'));
+    }
+
+    #[test]
+    fn ts_z_and_xs_z_string_strand_tags_are_parsed() {
+        use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
+        let ops = [Op::new(Kind::Match, 50), Op::new(Kind::Skip, 200), Op::new(Kind::Match, 50)];
+        let mut r1 = record(0, 101, 60, Flags::empty(), &ops, &[b'A'; 100]);
+        r1.data_mut().insert(Tag::from(*b"ts"), BufValue::from("+"));
+        let mut r2 = record(0, 201, 60, Flags::REVERSE_COMPLEMENTED, &ops, &[b'A'; 100]);
+        r2.data_mut().insert(Tag::from(*b"ts"), BufValue::from("+"));
+        let mut r3 = record(0, 301, 60, Flags::empty(), &ops, &[b'A'; 100]);
+        r3.data_mut().insert(Tag::from(*b"XS"), BufValue::from("-"));
+        let reads = ingest(&[r1, r2, r3]).unwrap();
+        assert_eq!(reads[0].ts, Some('+'));
+        assert_eq!(reads[0].strand(true), Some('+'));
+        assert_eq!(reads[1].ts, Some('+'));
+        assert_eq!(reads[1].strand(true), Some('-'));
+        assert_eq!(reads[2].xs, Some('-'));
+        assert_eq!(reads[2].strand(true), Some('-'));
     }
 
     #[test]

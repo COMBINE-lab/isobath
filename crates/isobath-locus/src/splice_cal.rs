@@ -195,6 +195,11 @@ pub struct CalParams {
     /// v0.4: require spliced overhangs to beat unspliced straight-on continuation into the
     /// intron on both sides (`flank_beats_unspliced`, adapted from WEFT v0.16.0 `reads.hpp::beyond`).
     pub check_unspliced_beyond: bool,
+    /// v0.5: set when Pass-1 library splice-strand probing detects high non-canonical (`>= 8%`)
+    /// or antisense-flipped (`>= 5%`) splice-junction contamination (e.g. unoriented cDNA aligned
+    /// with wrong strand flags). Tightens unannotated non-canonical junction pruning and disables
+    /// unannotated `foreign` locus relaxation (adapted from Confluence v2.1, MIT License).
+    pub library_noncanon_noise: bool,
 }
 
 impl Default for CalParams {
@@ -211,6 +216,7 @@ impl Default for CalParams {
             noncanon_min_local_depth_frac: 0.015,
             noncanon_max_alike: 5,
             check_unspliced_beyond: false,
+            library_noncanon_noise: false,
         }
     }
 }
@@ -369,7 +375,7 @@ pub fn calibrate_locus_junctions(
     // rejection gate while keeping repeat-deletion and damaged-flank slip suppression active.
     let (mut n_ann_known, mut n_ann_noncanon) = (0usize, 0usize);
     let (mut n_main_known, mut n_main_noncanon) = (0usize, 0usize);
-    for &(_j, ref ev) in &ordered {
+    for &(j, ref ev) in &ordered {
         if ev.motif == 4 {
             continue;
         }
@@ -379,14 +385,23 @@ pub fn calibrate_locus_junctions(
                 n_ann_noncanon += 1;
             }
         } else if ev.count >= 5 && ev.mean_right() >= 6.0 && ev.alike <= 3 {
-            n_main_known += 1;
-            if ev.is_noncanonical() {
-                n_main_noncanon += 1;
+            // Do not let reverse-complement canonical (CT-AC/CT-GC/GT-AT) antisense-flipped
+            // junctions masquerade as a foreign/viral/SIRV non-canonical locus.
+            let is_rev_canon = ev.is_noncanonical() && classify_splice_motif(genome, j.0, j.1, !forward) <= 2;
+            if !is_rev_canon {
+                n_main_known += 1;
+                if ev.is_noncanonical() {
+                    n_main_noncanon += 1;
+                }
             }
         }
     }
     let is_foreign_locus = (n_ann_known >= 2 && 4 * n_ann_noncanon >= n_ann_known)
-        || (n_ann_known == 0 && n_main_known >= 2 && 4 * n_main_noncanon >= n_main_known);
+        || (!cal.library_noncanon_noise
+            && n_ann_known == 0
+            && n_main_known >= 2
+            && 4 * n_main_noncanon >= n_main_known);
+    let has_canon_or_ann = ordered.iter().any(|(_, ev)| ev.annotated || ev.is_canonical());
 
     let mut reassign: FxHashMap<(i64, i64), (i64, i64)> = FxHashMap::default();
     let mut rejected: FxHashSet<(i64, i64)> = FxHashSet::default();
@@ -472,27 +487,49 @@ pub fn calibrate_locus_junctions(
             let dominated_128 = best_parent_128.is_some_and(|(_, _, tcnt, _, _)| {
                 (tcnt as f64) >= 5.0 * (ev.count as f64)
             });
-            let mut keep_noncanon = ev.count >= cal.noncanon_min_reads
-                && frac >= cal.noncanon_min_frac
-                && ev.alike <= cal.noncanon_max_alike
-                && (ev.n_right_told == 0 || mean_r >= 5.0)
-                && !dominated_128;
+            let mut keep_noncanon = if cal.library_noncanon_noise {
+                // Corrupted non-canonical library (adapted from Confluence v2.1 `hybrid.rs`):
+                // reject ALL unannotated non-canonical junctions inside loci that already contain
+                // canonical/annotated junctions (`max_nc_in_canon_locus = 0`), and enforce strict
+                // support + flank + local-depth thresholds on purely non-canonical loci.
+                !has_canon_or_ann
+                    && ev.count >= 30
+                    && frac >= 0.25
+                    && ev.alike <= 2
+                    && (ev.n_right_told == 0 || mean_r >= 8.0)
+                    && !dominated_128
+            } else {
+                ev.count >= cal.noncanon_min_reads
+                    && frac >= cal.noncanon_min_frac
+                    && ev.alike <= cal.noncanon_max_alike
+                    && (ev.n_right_told == 0 || mean_r >= 5.0)
+                    && !dominated_128
+            };
             if keep_noncanon {
                 let local_depth = local_flanking_depth(reads, src.0, src.1);
+                let min_local_frac = if cal.library_noncanon_noise {
+                    0.25
+                } else {
+                    cal.noncanon_min_local_depth_frac
+                };
                 if local_depth > 0.0
-                    && (ev.count as f64) < cal.noncanon_min_local_depth_frac * local_depth
+                    && (ev.count as f64) < min_local_frac * local_depth
                 {
                     keep_noncanon = false;
                 }
-                // Antisense GT-AG (CT-AC on sense) strand-flip guard: reject reverse-complement
-                // splice artifacts in unstranded cDNA unless strongly corroborated on the sense strand.
-                let opp_gt_ag = classify_splice_motif(genome, src.0, src.1, !forward) == 0;
-                if keep_noncanon && opp_gt_ag {
-                    let strong_sense = ev.count >= 10
-                        && ev.alike <= 2
-                        && (local_depth <= 0.0 || (ev.count as f64) >= 0.10 * local_depth);
-                    if !strong_sense {
+                // Antisense canonical (CT-AC/CT-GC/GT-AT on sense) strand-flip guard: reject
+                // reverse-complement splice artifacts unless strongly corroborated on sense.
+                let opp_canon = classify_splice_motif(genome, src.0, src.1, !forward) <= 2;
+                if keep_noncanon && opp_canon {
+                    if cal.library_noncanon_noise {
                         keep_noncanon = false;
+                    } else {
+                        let strong_sense = ev.count >= 10
+                            && ev.alike <= 2
+                            && (local_depth <= 0.0 || (ev.count as f64) >= 0.10 * local_depth);
+                        if !strong_sense {
+                            keep_noncanon = false;
+                        }
                     }
                 }
             }
@@ -783,5 +820,31 @@ mod tests {
         let cal = CalParams { check_unspliced_beyond: true, ..CalParams::default() };
         let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &cal);
         assert!(out.rejected.contains(&(100, 300)), "100% MUTE unannotated junction must be rejected");
+    }
+
+    #[test]
+    fn library_noncanon_noise_blocks_unannotated_foreign_relaxation_and_mixed_nc() {
+        // Locus with one canonical GT-AG intron and two high-count non-canonical introns.
+        // Under normal libraries unannotated foreign relaxation could trigger, whereas under
+        // `library_noncanon_noise = true` all unannotated non-canonical junctions in canonical
+        // loci must be rejected.
+        let mut g = mk_genome_with_intron(100, 200, b"GT", b"AG", 0);
+        g.seq.resize(800, b'G');
+        g.seq[260..262].copy_from_slice(b"CA"); g.seq[358..360].copy_from_slice(b"TT");
+        g.seq[420..422].copy_from_slice(b"GG"); g.seq[518..520].copy_from_slice(b"CA");
+        let r = AlignedRead {
+            chrom_id: 0, is_reverse: false, ts: Some('+'), xs: None,
+            blocks: vec![(50, 100), (200, 260), (360, 420), (520, 600)], mapq: 60,
+            clip_left: 0, clip_right: 0, polya_left: false, polya_right: false,
+            clip_left_seq: vec![], clip_right_seq: vec![], end_left_seq: vec![], end_right_seq: vec![],
+            intron_flanks: vec![],
+        };
+        let reads = vec![&r; 12];
+        let ann = FxHashSet::default();
+        let cal = CalParams { library_noncanon_noise: true, ..CalParams::default() };
+        let out = calibrate_locus_junctions(&reads, None, &ann, &g, true, &cal);
+        assert!(!out.rejected.contains(&(100, 200)), "canonical GT-AG must be kept");
+        assert!(out.rejected.contains(&(260, 360)), "non-canonical CA-TT must be rejected under library_noncanon_noise");
+        assert!(out.rejected.contains(&(420, 520)), "non-canonical GG-CA must be rejected under library_noncanon_noise");
     }
 }
