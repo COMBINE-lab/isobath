@@ -456,7 +456,13 @@ pub fn run(
     transaction.record_inputs_with_checksum(&inputs, checksum_inputs)?;
 
     solve.out = transaction.stage_prefix();
-    let loci_ext = if args.preset.is_modern() { ".loci.jsonl.gz" } else { ".loci.jsonl" };
+    let loci_ext = if !args.write_loci {
+        ".loci.bin.zst"
+    } else if args.preset.is_modern() {
+        ".loci.jsonl.gz"
+    } else {
+        ".loci.jsonl"
+    };
     build.out = append(&solve.out, loci_ext);
     build.stats = Some(append(&solve.out, ".loci.stats.tsv"));
     solve.loci = build.out.clone();
@@ -513,8 +519,12 @@ pub fn run(
         let build_seconds = started.elapsed().as_secs_f64();
 
         let started = Instant::now();
+        let solve_loci_path = solve.loci.clone();
         let solve_summary = crate::solve_loci::run_with_loci(solve, in_mem_loci)?;
         let solve_seconds = started.elapsed().as_secs_f64();
+        if !args.write_loci {
+            let _ = std::fs::remove_file(&solve_loci_path);
+        }
 
         summary_stats = (
             train_seconds,

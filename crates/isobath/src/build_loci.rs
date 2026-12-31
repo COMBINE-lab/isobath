@@ -485,7 +485,7 @@ fn run_inner(
     }
     let locus_exons = build_locus_exons(&loci, &transcripts);
 
-    const MAX_INMEM_TERMINI: usize = 25_000_000;
+    const MAX_INMEM_TERMINI: usize = 2_000_000;
     let out_binary = crate::validation::is_binary_loci_path(&a.out);
     let mut out: Option<crate::validation::LociWriter> = if write_loci {
         Some(crate::validation::create_loci_writer(&a.out)?)
