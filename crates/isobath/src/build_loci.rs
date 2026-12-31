@@ -350,6 +350,29 @@ impl Args {
 }
 
 pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
+    let (summary, _) = run_inner(a, bgzf_threads, true, false)?;
+    Ok(summary)
+}
+
+/// Build loci and retain them in memory (up to a 25M-read termini budget) for zero-copy handoff
+/// inside `isobath assemble`. When `write_loci` is false and the library fits inside the budget,
+/// skips `.loci.jsonl.gz` JSON serialization and gzip compression completely; if the budget is
+/// exceeded, transparently spills accumulated loci to `a.out` and returns `None` so `solve-loci`
+/// streams from disk with bounded RSS.
+pub(crate) fn run_in_memory(
+    a: Args,
+    bgzf_threads: usize,
+    write_loci: bool,
+) -> anyhow::Result<(serde_json::Value, Option<Vec<BuiltLocus>>)> {
+    run_inner(a, bgzf_threads, write_loci, true)
+}
+
+fn run_inner(
+    a: Args,
+    bgzf_threads: usize,
+    write_loci: bool,
+    collect_in_memory: bool,
+) -> anyhow::Result<(serde_json::Value, Option<Vec<BuiltLocus>>)> {
     a.validate()?;
     if a.slide_equivalent && a.genome.is_none() {
         tracing::warn!("--slide-equivalent has no effect without --genome; slide-equivalent normalization skipped");
@@ -453,7 +476,18 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     }
     let locus_exons = build_locus_exons(&loci, &transcripts);
 
-    let mut out = crate::validation::create_loci_writer(&a.out)?;
+    const MAX_INMEM_TERMINI: usize = 25_000_000;
+    let mut out: Option<Box<dyn Write>> = if write_loci {
+        Some(crate::validation::create_loci_writer(&a.out)?)
+    } else {
+        None
+    };
+    let mut inmem_loci: Option<Vec<BuiltLocus>> = if collect_in_memory {
+        Some(Vec::new())
+    } else {
+        None
+    };
+    let mut inmem_termini: usize = 0;
     let stats_path = a.resolved_stats_path();
     let mut st = BufWriter::new(File::create(&stats_path)?);
     let sp = crate::ui::spinner("Building locus graphs");
@@ -489,6 +523,11 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     let mut n_fasta_strand_inferred = 0usize;
     let mut n_antisense_reoriented = 0usize;
 
+    // Per-chromosome uppercase sequence cache: shared across the Pass-1 strand probe and the main
+    // coordinate-sorted BAM sweep so `chr1` is loaded once and old chromosomes are released before
+    // allocating the next chromosome.
+    let mut cur_chrom_seq: Option<(usize, Vec<u8>)> = None;
+
     // Pass-1 library splice-strand contamination probe (adapted from Confluence v2.1
     // `src/sketch/long_read.rs`, MIT License): samples up to 4,000 primary spliced reads to
     // detect unoriented cDNA aligned with wrong strand flags (e.g. `minimap2 -u f`), where
@@ -501,6 +540,7 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                 &chroms,
                 &contig_lens,
                 reader,
+                &mut cur_chrom_seq,
                 params.ts_relative_to_read,
                 params.library_forward,
             )?
@@ -517,10 +557,6 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             "detected elevated non-canonical or antisense-flipped splice junctions in BAM; enabling pre-locus strand reorientation and strict non-canonical junction pruning"
         );
     }
-
-    // Per-chromosome uppercase sequence cache: eliminates per-locus FASTA seeks and provides O(1)
-    // splice-dinucleotide, PAS, and A-tract lookups during the coordinate-sorted BAM sweep.
-    let mut cur_chrom_seq: Option<(usize, Vec<u8>)> = None;
 
     // Per-chromosome buffers for confident unannotated Single-Exon (SE) locus calling
     // (active when `discover_novel_loci && a.min_novel_locus_spliced == 0`, adapted from
@@ -585,23 +621,29 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
     macro_rules! flush_batch {
         () => {{
             if !batch.is_empty() {
-                let built: Vec<(BuiltLocus, Option<Vec<u8>>)> = batch
+                let need_json_now = out.is_some();
+                let built: Vec<(BuiltLocus, Option<Vec<u8>>, bool)> = batch
                     .par_iter()
                     .map(|(spec, reads, sq)| {
                         let refs: Vec<&AlignedRead> = reads.iter().collect();
                         let b = build_locus(spec, &transcripts, &refs, &params, sq.as_ref());
-                        let json = if b.spec.transcripts.is_empty() && (b.graph.segments.is_empty() || b.classes.is_empty()) {
-                            None
-                        } else {
+                        let keep = !(b.spec.transcripts.is_empty()
+                            && (b.graph.segments.is_empty() || b.classes.is_empty()));
+                        let json = if keep && need_json_now {
                             let mut buf = serde_json::to_vec(&b).expect("serialize BuiltLocus");
                             buf.push(b'\n');
                             Some(buf)
+                        } else {
+                            None
                         };
-                        (b, json)
+                        (b, json, keep)
                     })
                     .collect();
-                for ((b, json), (_spec, reads, _sq)) in built.iter().zip(batch.iter()) {
-                    let Some(buf) = json.as_ref() else { continue };
+                let n_batch = built.len();
+                for ((b, json, keep), (_spec, reads, _sq)) in built.into_iter().zip(batch.iter()) {
+                    if !keep {
+                        continue;
+                    }
                     // MAPQ-0 primaries assigned to this locus. Secondary/supplementary alignments are
                     // already excluded during ingestion, so every read here is a retained primary.
                     let n_mapq0 = reads.iter().filter(|r| r.mapq == 0).count();
@@ -609,7 +651,15 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     // W4(a): poly(A) (right clip) / poly(T) (left clip) evidence among this locus's reads.
                     let n_polya_right_locus = reads.iter().filter(|r| r.polya_right).count();
                     let n_polyt_left_locus = reads.iter().filter(|r| r.polya_left).count();
-                    out.write_all(buf)?;
+                    if let Some(ref mut w) = out {
+                        if let Some(ref buf) = json {
+                            w.write_all(buf)?;
+                        } else {
+                            let mut buf = serde_json::to_vec(&b).expect("serialize BuiltLocus");
+                            buf.push(b'\n');
+                            w.write_all(&buf)?;
+                        }
+                    }
                     write!(
                         st,
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -624,8 +674,38 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
                     for (total,value) in correction_totals.iter_mut().zip(values) {*total+=value;}
                     writeln!(st,"\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",a.junction_correction_tol,a.junction_correction_ratio,
                         values[0],values[1],values[2],values[3],values[4],values[5],values[6],n_mapq0,n_polya_right_locus,n_polyt_left_locus)?;
+                    if let Some(ref mut vec) = inmem_loci {
+                        let t_cnt: usize = b.classes.iter().map(|c| c.termini.len()).sum();
+                        inmem_termini += t_cnt;
+                        vec.push(b);
+                        if inmem_termini > MAX_INMEM_TERMINI {
+                            // Spill accumulated in-memory loci to disk so peak RSS stays bounded.
+                            let spilled = inmem_loci.take().unwrap();
+                            if out.is_none() {
+                                let mut w = crate::validation::create_loci_writer(&a.out)?;
+                                for chunk in spilled.chunks(256) {
+                                    let bufs: Vec<Vec<u8>> = chunk
+                                        .par_iter()
+                                        .map(|loc| {
+                                            let mut buf = serde_json::to_vec(loc).expect("serialize BuiltLocus");
+                                            buf.push(b'\n');
+                                            buf
+                                        })
+                                        .collect();
+                                    for buf in bufs {
+                                        w.write_all(&buf)?;
+                                    }
+                                }
+                                out = Some(w);
+                            }
+                            tracing::info!(
+                                termini = inmem_termini,
+                                "in-memory locus budget exceeded; spilled loci to disk for streaming solve"
+                            );
+                        }
+                    }
                 }
-                n_built += built.len();
+                n_built += n_batch;
                 batch.clear();
             }
         }};
@@ -982,9 +1062,11 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
         elapsed,
         peak_open
     );
-    out.flush().context("flush locus JSONL")?;
+    if let Some(ref mut w) = out {
+        w.flush().context("flush locus JSONL")?;
+    }
     st.flush().context("flush locus statistics")?;
-    Ok(serde_json::json!({"junction_correction":{"enabled":a.junction_correction_tol>0,"tolerance":a.junction_correction_tol,"support_ratio":a.junction_correction_ratio,
+    let summary = serde_json::json!({"junction_correction":{"enabled":a.junction_correction_tol>0,"tolerance":a.junction_correction_tol,"support_ratio":a.junction_correction_ratio,
         "minimum_source_reads":2,"support_scope":"original_locus_assigned_primary_mapped_reads_before_any_site_snapping",
         "application":"one_original_whole_intron_mapping_per_occurrence; whole_read_revert_on_invalid_geometry; external_ends_unchanged",
         "conditioning":"graph_likelihood_and_calibration_use_corrected_classes; raw_BAM_and_locus_assignment_unchanged",
@@ -1004,7 +1086,9 @@ pub fn run(a: Args, bgzf_threads: usize) -> anyhow::Result<serde_json::Value> {
             "probe_noncanon_junc_frac":noncanon_junc_frac,
             "library_antisense_contaminated":antisense_contaminated,
             "library_noncanon_noise":library_noncanon_noise},
-        "junction_reconciliation":{"slide_equivalent":a.slide_equivalent && a.genome.is_some(),"annot_snap_tol":a.annot_snap_tol,"min_intron":a.min_intron},"bam_filtering":bam_stats}))
+        "in_memory_handoff":inmem_loci.is_some(),
+        "junction_reconciliation":{"slide_equivalent":a.slide_equivalent && a.genome.is_some(),"annot_snap_tol":a.annot_snap_tol,"min_intron":a.min_intron},"bam_filtering":bam_stats});
+    Ok((summary, inmem_loci))
 }
 
 #[cfg(test)]
@@ -1293,12 +1377,12 @@ fn load_chrom_seq_into_cache(
     if cache.as_ref().is_some_and(|(c, _)| *c == ci) {
         return Ok(());
     }
+    // Release the previous chromosome's buffer before loading the next chromosome.
+    *cache = None;
     let Some(&clen) = contig_lens.get(chrom) else {
-        *cache = None;
         return Ok(());
     };
     if clen <= 0 {
-        *cache = None;
         return Ok(());
     }
     let s = noodles::core::Position::try_from(1usize).unwrap();
@@ -1306,7 +1390,9 @@ fn load_chrom_seq_into_cache(
     let rec = reader
         .query(&noodles::core::Region::new(chrom, s..=e))
         .with_context(|| format!("load chromosome {chrom} ({clen} bp) from supplied genome FASTA"))?;
-    let seq: Vec<u8> = rec.sequence().as_ref().iter().map(|b| b.to_ascii_uppercase()).collect();
+    let mut seq: Vec<u8> = rec.sequence().as_ref().to_vec();
+    drop(rec);
+    seq.make_ascii_uppercase();
     *cache = Some((ci, seq));
     Ok(())
 }
@@ -1359,12 +1445,14 @@ fn score_read_introns(cseq: &[u8], blocks: &[(i64, i64)]) -> (usize, f64, usize,
 /// Pass-1 library splice-strand contamination probe (adapted from Confluence v2.1
 /// `src/sketch/long_read.rs`, MIT License). Samples up to 4,000 primary spliced reads and returns
 /// `(antisense_flip_junc_frac, noncanon_junc_frac, antisense_contaminated, library_noncanon_noise)`.
+#[allow(clippy::too_many_arguments)]
 fn probe_library_splice_strand(
     bam: &std::path::Path,
     min_mapq: u8,
     chroms: &[String],
     contig_lens: &FxHashMap<String, i64>,
     reader: &mut noodles::fasta::io::IndexedReader<noodles::fasta::io::BufReader<File>>,
+    cache: &mut Option<(usize, Vec<u8>)>,
     ts_relative: bool,
     library_forward: bool,
 ) -> anyhow::Result<(f64, f64, bool, bool)> {
@@ -1373,7 +1461,6 @@ fn probe_library_splice_strand(
     if sampled.is_empty() {
         return Ok((0.0, 0.0, false, false));
     }
-    let mut cache: Option<(usize, Vec<u8>)> = None;
     let (mut n_juncs, mut n_noncanon, mut n_rev_flip) = (0usize, 0usize, 0usize);
     for sr in &sampled {
         let strand = if let Some(ts) = sr.ts {
@@ -1390,7 +1477,7 @@ fn probe_library_splice_strand(
         };
         let Some(st) = strand else { continue };
         let Some(cname) = chroms.get(sr.chrom_id) else { continue };
-        load_chrom_seq_into_cache(reader, contig_lens, cname, sr.chrom_id, &mut cache)?;
+        load_chrom_seq_into_cache(reader, contig_lens, cname, sr.chrom_id, cache)?;
         let Some((_, cseq)) = cache.as_ref().filter(|(c, _)| *c == sr.chrom_id) else { continue };
         let opp = if st == '+' { '-' } else { '+' };
         for w in sr.blocks.windows(2) {

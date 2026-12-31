@@ -469,6 +469,7 @@ pub fn run(
             library_orientation: None,
             novel_prior: None,
             intervals: Some(intervals),
+            write_loci: false,
             lambda: None,
             locus_jobs: None,
             cell_jitter_alpha: None,

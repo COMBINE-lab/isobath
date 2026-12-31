@@ -3411,6 +3411,15 @@ pub(crate) fn seed_observed_chains(
 }
 
 pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
+    run_with_loci(a, None)
+}
+
+/// Solve loci either from disk (`in_memory == None`) or directly from an in-memory `Vec<BuiltLocus>`
+/// handed off by `isobath assemble` (skipping gzip decompression and JSON parsing on both passes).
+pub(crate) fn run_with_loci(
+    a: Args,
+    in_memory: Option<Vec<BuiltLocus>>,
+) -> anyhow::Result<serde_json::Value> {
     a.validate()?;
     anyhow::ensure!(std::env::var_os("ISOBATH_NO_READ_ENDS").is_none(), "ISOBATH_NO_READ_ENDS is no longer supported; use explicit --refine-ends false");
     anyhow::ensure!(a.trunc_kernel == "exp", "joint likelihood supports --trunc-kernel exp; histogram scores require an explicit legacy ablation");
@@ -3443,97 +3452,181 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     let mut annot_calib_loci: Vec<BuiltLocus> = Vec::new();
     let mut denovo_calib_loci: Vec<BuiltLocus> = Vec::new();
     let mut heavy_loci: Vec<(f64, usize, BuiltLocus)> = Vec::with_capacity(locus_jobs_capacity);
+    let mut heavy_mem_idx: Vec<(f64, usize)> = Vec::with_capacity(locus_jobs_capacity);
 
-    crate::validation::for_each_loci_chunk(&a.loci, true, true, STREAM_CHUNK_SIZE, |start_idx, chunk| {
-        if need_phat {
-            let ba = chunk.par_iter().map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
-            bayes_annot = merge_bayes_counts(bayes_annot, ba);
-            let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
-            if annot_den < 200.0 || a.unannotated_locus_mode != "legacy" {
-                let bd = chunk.par_iter().map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
-                bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
+    if let Some(ref mem_loci) = in_memory {
+        for (chunk_i, chunk) in mem_loci.chunks(STREAM_CHUNK_SIZE).enumerate() {
+            let start_idx = chunk_i * STREAM_CHUNK_SIZE;
+            if need_phat {
+                let ba = chunk.par_iter().map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+                bayes_annot = merge_bayes_counts(bayes_annot, ba);
+                let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
+                if annot_den < 200.0 || a.unannotated_locus_mode != "legacy" {
+                    let bd = chunk.par_iter().map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+                    bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
+                }
             }
-        }
-        for (offset, mut l) in chunk.into_iter().enumerate() {
-            let global_idx = start_idx + offset;
-            anyhow::ensure!(
-                seen_ids.insert(l.spec.id.clone()),
-                "{}:{}: duplicate locus id {}",
-                a.loci.display(),
-                global_idx + 1,
-                l.spec.id
-            );
-            anyhow::ensure!(l.observation_version == 2,
-                "solve-loci requires observation_version=2; rebuild loci from BAM with this executable. Use the archived executable for legacy ablations.");
-            anyhow::ensure!(!a.refine_ends || l.end_refinements.is_some(), "--refine-ends true requires exact snapped-target end_refinements metadata; rebuild loci or use --refine-ends false for graph endpoints");
-            anyhow::ensure!(l.end_support.is_some(), "loci lack independent snapped-target end support; rebuild with the current builder");
-            anyhow::ensure!(l.classes.iter().all(|c| c.alts.is_empty() && c.err_alts.is_empty()),
-                "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
+            for (offset, l) in chunk.iter().enumerate() {
+                let global_idx = start_idx + offset;
+                anyhow::ensure!(
+                    seen_ids.insert(l.spec.id.clone()),
+                    "in-memory locus {}: duplicate locus id {}",
+                    global_idx + 1,
+                    l.spec.id
+                );
+                anyhow::ensure!(l.observation_version == 2,
+                    "solve-loci requires observation_version=2; rebuild loci from BAM with this executable.");
+                anyhow::ensure!(!a.refine_ends || l.end_refinements.is_some(), "--refine-ends true requires exact snapped-target end_refinements metadata");
+                anyhow::ensure!(l.end_support.is_some(), "loci lack independent snapped-target end support");
+                anyhow::ensure!(l.classes.iter().all(|c| c.alts.is_empty() && c.err_alts.is_empty()),
+                    "joint likelihood requires primary physical chains");
 
-            n_total_loci += 1;
-            let has_junction = l.graph.edges.iter().any(|&(_, _, k)| {
-                matches!(k, isobath_graph::EdgeKind::Junction { .. })
-            });
-            if l.annotated_paths.is_empty() {
-                if has_junction {
-                    n_unannot_spliced += 1;
+                n_total_loci += 1;
+                let has_junction = l.graph.edges.iter().any(|&(_, _, k)| {
+                    matches!(k, isobath_graph::EdgeKind::Junction { .. })
+                });
+                if l.annotated_paths.is_empty() {
+                    if has_junction { n_unannot_spliced += 1; }
+                } else {
+                    if has_junction { n_annot_spliced += 1; }
+                    denovo_run = false;
                 }
-            } else {
-                if has_junction {
-                    n_annot_spliced += 1;
+                if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
+                    export_cands.push((l.n_paths, l.spec.id.clone()));
                 }
-                denovo_run = false;
-            }
-            if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
-                export_cands.push((l.n_paths, l.spec.id.clone()));
-            }
-            // Keep the top `locus_jobs_capacity` loci by descending `n_paths` so Pass 2 launches
-            // the heaviest loci at t = 0 with zero chunk barriers.
-            if locus_jobs_capacity > 0 && l.n_paths > 1.0 {
-                if heavy_loci.len() < locus_jobs_capacity {
-                    heavy_loci.push((l.n_paths, global_idx, l.clone()));
-                } else if let Some((min_pos, &(min_np, _, _))) = heavy_loci
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.0.partial_cmp(&b.1.0).unwrap_or(std::cmp::Ordering::Equal))
-                {
-                    if l.n_paths > min_np {
-                        heavy_loci[min_pos] = (l.n_paths, global_idx, l.clone());
+                if locus_jobs_capacity > 0 && l.n_paths > 1.0 {
+                    if heavy_mem_idx.len() < locus_jobs_capacity {
+                        heavy_mem_idx.push((l.n_paths, global_idx));
+                    } else if let Some((min_pos, &(min_np, _))) = heavy_mem_idx
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.0.partial_cmp(&b.1.0).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        if l.n_paths > min_np {
+                            heavy_mem_idx[min_pos] = (l.n_paths, global_idx);
+                        }
                     }
                 }
-            }
-            if l.annotated_paths.len() == 1 && l.n_reads >= a.em_min_reads {
-                // Strip read-level/metadata vectors unused by end-model & noise calibration.
-                l.end_refinements = None;
-                l.phased_junction_pairs = None;
-                l.junction_seq_meta = None;
-                l.end_seq_meta = None;
-                for c in &mut l.classes {
-                    c.termini = Vec::new();
-                }
-                annot_calib_loci.push(l);
-                if a.unannotated_locus_mode == "legacy"
-                    && annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
-                    && !denovo_calib_loci.is_empty()
+                if l.annotated_paths.len() == 1 && l.n_reads >= a.em_min_reads {
+                    let mut lc = l.clone();
+                    lc.end_refinements = None;
+                    lc.phased_junction_pairs = None;
+                    lc.junction_seq_meta = None;
+                    lc.end_seq_meta = None;
+                    for c in &mut lc.classes { c.termini = Vec::new(); }
+                    annot_calib_loci.push(lc);
+                    if a.unannotated_locus_mode == "legacy"
+                        && annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
+                        && !denovo_calib_loci.is_empty()
+                    {
+                        denovo_calib_loci.clear();
+                        denovo_calib_loci.shrink_to_fit();
+                    }
+                } else if (annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+                    || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 2048))
+                    && crate::calibration::denovo_calibration_path(l, a.em_min_reads).is_some()
                 {
-                    denovo_calib_loci.clear();
-                    denovo_calib_loci.shrink_to_fit();
+                    let mut lc = l.clone();
+                    lc.end_refinements = None;
+                    lc.phased_junction_pairs = None;
+                    lc.end_seq_meta = None;
+                    for c in &mut lc.classes { c.termini = Vec::new(); }
+                    denovo_calib_loci.push(lc);
                 }
-            } else if (annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
-                || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 2048))
-                && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
-            {
-                l.end_refinements = None;
-                l.phased_junction_pairs = None;
-                l.end_seq_meta = None;
-                for c in &mut l.classes {
-                    c.termini = Vec::new();
-                }
-                denovo_calib_loci.push(l);
             }
         }
-        Ok(())
-    })?;
+    } else {
+        crate::validation::for_each_loci_chunk(&a.loci, true, true, STREAM_CHUNK_SIZE, |start_idx, chunk| {
+            if need_phat {
+                let ba = chunk.par_iter().map(|l| accumulate_bayes_phat_annot(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+                bayes_annot = merge_bayes_counts(bayes_annot, ba);
+                let annot_den: f64 = (0..2).flat_map(|s| (0..5).map(move |b| bayes_annot[s][b].1)).sum();
+                if annot_den < 200.0 || a.unannotated_locus_mode != "legacy" {
+                    let bd = chunk.par_iter().map(|l| accumulate_bayes_phat_denovo(l, a.end_cluster_tol)).reduce(|| zero_bayes, merge_bayes_counts);
+                    bayes_denovo = merge_bayes_counts(bayes_denovo, bd);
+                }
+            }
+            for (offset, mut l) in chunk.into_iter().enumerate() {
+                let global_idx = start_idx + offset;
+                anyhow::ensure!(
+                    seen_ids.insert(l.spec.id.clone()),
+                    "{}:{}: duplicate locus id {}",
+                    a.loci.display(),
+                    global_idx + 1,
+                    l.spec.id
+                );
+                anyhow::ensure!(l.observation_version == 2,
+                    "solve-loci requires observation_version=2; rebuild loci from BAM with this executable. Use the archived executable for legacy ablations.");
+                anyhow::ensure!(!a.refine_ends || l.end_refinements.is_some(), "--refine-ends true requires exact snapped-target end_refinements metadata; rebuild loci or use --refine-ends false for graph endpoints");
+                anyhow::ensure!(l.end_support.is_some(), "loci lack independent snapped-target end support; rebuild with the current builder");
+                anyhow::ensure!(l.classes.iter().all(|c| c.alts.is_empty() && c.err_alts.is_empty()),
+                    "joint likelihood requires primary physical chains; rebuild with --ambig-shift 0 --junction-error 0");
+
+                n_total_loci += 1;
+                let has_junction = l.graph.edges.iter().any(|&(_, _, k)| {
+                    matches!(k, isobath_graph::EdgeKind::Junction { .. })
+                });
+                if l.annotated_paths.is_empty() {
+                    if has_junction {
+                        n_unannot_spliced += 1;
+                    }
+                } else {
+                    if has_junction {
+                        n_annot_spliced += 1;
+                    }
+                    denovo_run = false;
+                }
+                if a.export_problems > 0 && l.n_paths <= a.path_cap as f64 && l.n_paths >= 10.0 && l.n_reads >= 20 {
+                    export_cands.push((l.n_paths, l.spec.id.clone()));
+                }
+                // Keep the top `locus_jobs_capacity` loci by descending `n_paths` so Pass 2 launches
+                // the heaviest loci at t = 0 with zero chunk barriers.
+                if locus_jobs_capacity > 0 && l.n_paths > 1.0 {
+                    if heavy_loci.len() < locus_jobs_capacity {
+                        heavy_loci.push((l.n_paths, global_idx, l.clone()));
+                    } else if let Some((min_pos, &(min_np, _, _))) = heavy_loci
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.0.partial_cmp(&b.1.0).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        if l.n_paths > min_np {
+                            heavy_loci[min_pos] = (l.n_paths, global_idx, l.clone());
+                        }
+                    }
+                }
+                if l.annotated_paths.len() == 1 && l.n_reads >= a.em_min_reads {
+                    // Strip read-level/metadata vectors unused by end-model & noise calibration.
+                    l.end_refinements = None;
+                    l.phased_junction_pairs = None;
+                    l.junction_seq_meta = None;
+                    l.end_seq_meta = None;
+                    for c in &mut l.classes {
+                        c.termini = Vec::new();
+                    }
+                    annot_calib_loci.push(l);
+                    if a.unannotated_locus_mode == "legacy"
+                        && annot_calib_loci.len() >= crate::calibration::MIN_ANNOT_CALIB_LOCI
+                        && !denovo_calib_loci.is_empty()
+                    {
+                        denovo_calib_loci.clear();
+                        denovo_calib_loci.shrink_to_fit();
+                    }
+                } else if (annot_calib_loci.len() < crate::calibration::MIN_ANNOT_CALIB_LOCI
+                    || (a.unannotated_locus_mode != "legacy" && denovo_calib_loci.len() < 2048))
+                    && crate::calibration::denovo_calibration_path(&l, a.em_min_reads).is_some()
+                {
+                    l.end_refinements = None;
+                    l.phased_junction_pairs = None;
+                    l.end_seq_meta = None;
+                    for c in &mut l.classes {
+                        c.termini = Vec::new();
+                    }
+                    denovo_calib_loci.push(l);
+                }
+            }
+            Ok(())
+        })?;
+    }
     drop(seen_ids);
     let pool_calib = a.unannotated_locus_mode != "legacy";
     let calib_loci: Vec<BuiltLocus> = if pool_calib {
@@ -3940,6 +4033,7 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
     // Pass 2 (bounded continuous streaming pipeline with heavy-first pre-seed and zero chunk barriers):
     //   Reader thread -> sync_channel(2 * workers) -> Rayon workers -> done channel -> Writer thread (BTreeMap reorder).
     heavy_loci.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    heavy_mem_idx.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
     let heavy_indices: FxHashSet<usize> = heavy_loci.iter().map(|(_, idx, _)| *idx).collect();
 
     enum WorkItem {
@@ -3975,6 +4069,24 @@ pub fn run(a: Args) -> anyhow::Result<serde_json::Value> {
 
     std::thread::scope(|scope| -> anyhow::Result<()> {
         let reader_handle = scope.spawn(move || -> anyhow::Result<()> {
+            if let Some(mem_loci) = in_memory {
+                let mut slots: Vec<Option<BuiltLocus>> = mem_loci.into_iter().map(Some).collect();
+                for (_, idx) in heavy_mem_idx {
+                    if let Some(locus) = slots[idx].take() {
+                        if tx_work.send(WorkItem::Heavy(idx, Box::new(locus))).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                for (idx, slot) in slots.into_iter().enumerate() {
+                    if let Some(locus) = slot {
+                        if tx_work.send(WorkItem::Heavy(idx, Box::new(locus))).is_err() {
+                            break;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             for (_, idx, locus) in heavy_loci {
                 if tx_work.send(WorkItem::Heavy(idx, Box::new(locus))).is_err() {
                     return Ok(());
