@@ -2,6 +2,28 @@
 
 All notable changes to `isobath` are documented in this file.
 
+## 0.5.0 (2026-12-31)
+
+- **Native block-level spliced BAM support (`spearfish map-spliced` default output):**
+  - Detects `@PG DS:base-level=blocks` in BAM headers and extracts read sequences directly around intron boundaries without base-level mismatch CIGAR operators (`extract_intron_flanks_block_level`), so sequence-aware junction mending, micro-exon rescue, and splice calibration match base-level alignments identically.
+- **Pass-1 library splice-strand probing, FASTA strand fallback, and strict non-canonical noise filtering:**
+  - Samples up to 4,000 primary spliced alignments against the reference genome before locus construction to detect reverse-complement (`CT-AC`) antisense strand contamination (`>= 5%`) or elevated non-canonical splice rates (`>= 8%`), reorienting affected reads before locus clustering and tightening non-canonical junction pruning (adapted from [Confluence](https://github.com/allthingsgenome/confluence) v2.1 `src/sketch/long_read.rs` / `src/graph/hybrid.rs`, MIT License).
+  - Supports both `ts:A` and `ts:Z` tags and falls back to genomic intron dinucleotide scoring when splice-strand tags are absent.
+  - On SG-NEx `HEYA8` PacBio, lifts withheld spike-in discovery F1 by `+11.4 pp` (`0.2777 -> 0.3920`), whole-library complete spike-in F1 by `+8.5 pp` (`0.6076 -> 0.6923`), and de novo canonicality from `0.626 -> 1.000` (`+501` GENCODE hits).
+- **De novo single-exon (SE) island recovery:**
+  - In pure annotation-free mode, absorbs unstranded unspliced reads into overlapping stranded SE islands, filters islands overlapping spliced loci or their 250-bp flanking shadows, and orients remaining high-depth unstranded islands when a canonical upstream PAS hexamer appears exclusively on one strand (adapted from Confluence v2.1 `build_pure_lr_single_exon_loci`, MIT License).
+  - Lifts pure annotation-free human UHRR all-46 TUSCO `nrF1` by `+6.3 to +11.9 pp` across all five libraries (`56.8%` ONT R10 rep1, `52.5%` ONT R10 rep2, `58.8%` ONT RNA004, `41.1%` PB Kinnex rep1, `45.1%` PB Kinnex rep2).
+- **Cohort 1-of-N cell-type-specific preservation, unannotated cohort routing, and guided `Beta(1, 199)` small-panel prior:**
+  - Preserves condition- or cell-type-specific novel isoforms in `solve-cohort` whenever abundance clears `--novel-min-theta` in at least one sample rather than only in the cohort-wide average, and extends Empirical-Bayes unannotated-locus routing (`--unannotated-locus-mode auto`) to unannotated cohort loci (`CNL*`).
+  - Updates `unannotated_locus_lambda` to a conservative guided `Beta(1, 199)` prior with proportional `base_lambda / 4` baseline, preventing small targeted or spike-in panels (such as 7-gene SIRV sets) from prematurely relaxing discovery penalties while converging identically on sparse genomes.
+- **Jitter-resistant Bayesian end shortening and exon-internal cryptic-deletion / opposite-strand RT-shadow guards:**
+  - Adds inward-cliff sharpness verification for Bayesian 5'/3' end shortening and prevents a single stray read from locking onto a displaced anchor when a supported cluster extends strictly outward, plus trace exon-internal cryptic-exitron / microhomology RT-deletion and opposite-strand cDNA RT-shadow suppression (adapted from Confluence v2.1 `hybrid.rs`, `builder.rs`, `scorer.rs`, MIT License).
+  - Lifts UHRR ONT RNA004 guided TUSCO All / ME `nrF1` to `86.6% / 80.8%` (`+2.1 / +3.9 pp`).
+- **Bounded in-memory locus handoff, multi-threaded BGZF, per-chromosome FASTA caching, and `.loci.bin.zst` streaming:**
+  - Adds `postcard` + `zstd` level-1 binary locus streaming (`.loci.bin.zst`, `.loci.bin`, `.loci.jsonl.zst`, auto-detected on read via magic bytes, cutting per-sample cohort disk size ~2× relative to `.loci.jsonl.gz` with 100% byte-identical outputs), preserves compound extensions in `Transaction::stage_file`, and finalizes compressed writers via checked `LociWriter::finish()`.
+  - Routes `assemble` through an in-memory `BuiltLocus` handoff bounded at 2M termini with automatic `.loci.bin.zst` spill and cleanup, multi-threaded BGZF decompression, and per-chromosome FASTA caching.
+  - Cuts total wall time across all six whole-library SG-NEx BAMs by `21.9%` (`1,299 s -> 1,015 s`, within `0.8%` of StringTie 3.0.3's `1,007 s`, at `1.83 GB` max RSS), and cuts UHRR ONT R10 E2E wall time from `40.4 s -> 25.3 s` (`1.8×` faster than StringTie 3.0.3).
+
 ## 0.4.0 (2026-12-29)
 
 - **Spliced-overhang vs. unspliced-continuation check (`--check-unspliced-beyond true`, default on modern presets):**
