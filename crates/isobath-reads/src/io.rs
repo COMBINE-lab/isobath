@@ -212,6 +212,7 @@ pub struct BamReads {
 pub struct BamReadStats {
     pub skipped_total: usize,
     pub skipped_zero_reference_blocks: usize,
+    pub block_level_alignment: bool,
 }
 
 #[derive(Debug)]
@@ -316,6 +317,10 @@ pub fn try_for_each_read_with_stats<F: FnMut(AlignedRead)->Result<()>>(path:&FsP
 /// claim is insufficient: the locus sweep cannot recover reads after retiring a locus.
 fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::io::Reader<R>, min_mapq: u8, polya: PolyAParams, f: &mut F) -> Result<(Vec<String>, BamReadStats)> {
     let header = reader.read_header()?;
+    let block_level = detect_block_level_alignment(&header);
+    if block_level {
+        tracing::info!("detected block-level CIGAR alignment in BAM header; using block-boundary intron flank extraction");
+    }
     let chroms: Vec<String> = header.reference_sequences().keys().map(|k| k.to_str_lossy().into_owned()).collect();
     let ts_tag = Tag::from(*b"ts");
     let xs_tag = Tag::from(*b"XS");
@@ -397,7 +402,11 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
             Vec::new()
         };
         let intron_flanks = if blocks.len() > 1 && !seq_bytes.is_empty() {
-            extract_intron_flanks(&ops, start, &seq_bytes)
+            if block_level {
+                extract_intron_flanks_block_level(&ops, start, &seq_bytes)
+            } else {
+                extract_intron_flanks(&ops, start, &seq_bytes)
+            }
         } else {
             Vec::new()
         };
@@ -434,7 +443,79 @@ fn read_alignments<R: Read, F: FnMut(AlignedRead)->Result<()>>(mut reader: bam::
         }).with_context(||format!("consume BAM record {} ({:?})",record_index+1,rec.name()))?;
     }
     if n_zero_reference > 0 { tracing::warn!(skipped_zero_reference_blocks=n_zero_reference,"unsupported alignment summary"); }
-    Ok((chroms, BamReadStats { skipped_total:n_skipped,skipped_zero_reference_blocks:n_zero_reference }))
+    Ok((chroms, BamReadStats { skipped_total:n_skipped,skipped_zero_reference_blocks:n_zero_reference, block_level_alignment: block_level }))
+}
+
+/// Detect whether the BAM carries block-level exon CIGARs (e.g. `spearfish map-spliced --base-level blocks`),
+/// where each exon block's net length difference is emitted as a single trailing `I`/`D` before `N`.
+///
+/// Primary signal: any `@PG` header record whose `DS` (description) field contains the token
+/// `base-level=blocks` (explicitly returning `false` if `base-level=edits` or `base-level=affine`).
+/// Fallback for legacy `spearfish map-spliced` BAMs written before `DS:base-level=...` existed:
+/// a `spearfish` `@PG` record whose `CL` invokes `map-spliced` without `--base-level edits|affine`.
+pub fn detect_block_level_alignment(header: &noodles::sam::Header) -> bool {
+    use noodles::sam::header::record::value::map::program::tag as pg_tag;
+
+    let mut saw_explicit_base_level = false;
+    let mut legacy_spearfish_blocks = false;
+
+    for (id, pg) in header.programs().as_ref().iter() {
+        let id_str = id.to_str_lossy();
+        let name_str = pg
+            .other_fields()
+            .get(&pg_tag::NAME)
+            .map(|v| v.to_str_lossy())
+            .unwrap_or_default();
+        let desc_str = pg
+            .other_fields()
+            .get(&pg_tag::DESCRIPTION)
+            .map(|v| v.to_str_lossy())
+            .unwrap_or_default();
+        let cl_str = pg
+            .other_fields()
+            .get(&pg_tag::COMMAND_LINE)
+            .map(|v| v.to_str_lossy())
+            .unwrap_or_default();
+
+        // 1. Authoritative `@PG` `DS:` declaration (e.g. `DS:base-level=blocks`).
+        for tok in desc_str.split(|c: char| c.is_whitespace() || c == ';' || c == ',') {
+            let t = tok.trim();
+            if t.eq_ignore_ascii_case("base-level=blocks") {
+                return true;
+            }
+            if t.eq_ignore_ascii_case("base-level=edits")
+                || t.eq_ignore_ascii_case("base-level=affine")
+            {
+                saw_explicit_base_level = true;
+            }
+        }
+
+        // 2. Fallback for pre-DS `spearfish map-spliced` BAM headers.
+        let is_spearfish = id_str.to_ascii_lowercase().starts_with("spearfish")
+            || name_str.to_ascii_lowercase().starts_with("spearfish");
+        if is_spearfish && !cl_str.is_empty() {
+            let tokens: Vec<&str> = cl_str.split_whitespace().collect();
+            if tokens.contains(&"map-spliced") {
+                let mut mode: Option<&str> = None;
+                for i in 0..tokens.len() {
+                    if let Some(val) = tokens[i].strip_prefix("--base-level=") {
+                        mode = Some(val);
+                    } else if tokens[i] == "--base-level" {
+                        if let Some(val) = tokens.get(i + 1) {
+                            mode = Some(val);
+                        }
+                    }
+                }
+                match mode {
+                    None => legacy_spearfish_blocks = true,
+                    Some(m) if m.eq_ignore_ascii_case("blocks") => legacy_spearfish_blocks = true,
+                    Some(_) => saw_explicit_base_level = true,
+                }
+            }
+        }
+    }
+
+    !saw_explicit_base_level && legacy_spearfish_blocks
 }
 
 type AlignmentGeometry = (Vec<(i64, i64)>, usize, usize);
@@ -584,6 +665,108 @@ fn extract_intron_flanks(ops: &[Op], start: i64, seq: &[u8]) -> Vec<IntronFlank>
         out.push(IntronFlank {
             left_ref: lx,
             right_ref: rx_end,
+            piece,
+            split,
+            left_clean: lc,
+            right_clean: rc,
+        });
+    }
+    out
+}
+
+/// Extract per-intron flanking read windows from block-level CIGARs (e.g. `spearfish map-spliced
+/// --base-level blocks`), where each exon block emits one `M` run followed by a single trailing `I`
+/// or `D` for the block's net length difference. Because the cumulative query/reference offsets at
+/// every splice skip (`N`) are exact, we slice up to `WIDE` bases immediately left and right of the
+/// splice junction in both reference and read coordinates without letting the synthetic block-end
+/// `I`/`D` zero out `left_clean` or shift the donor sequence window.
+fn extract_intron_flanks_block_level(ops: &[Op], start: i64, seq: &[u8]) -> Vec<IntronFlank> {
+    const WIDE: usize = 42;
+    const MAX_HALF_READ: usize = 64;
+    const RIGHT_CAP: usize = 10;
+
+    // Partition CIGAR into exon blocks `(ref_start, ref_end, query_start, query_end)`.
+    let mut exon_blocks: Vec<(i64, i64, usize, usize)> = Vec::new();
+    let (mut rx, mut ry) = (start, 0usize);
+    let mut b_rs = start;
+    let mut b_qs: Option<usize> = None;
+    for op in ops {
+        let len = op.len();
+        match op.kind() {
+            Kind::SoftClip => {
+                ry += len;
+            }
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                if b_qs.is_none() {
+                    b_qs = Some(ry);
+                }
+                rx += len as i64;
+                ry += len;
+            }
+            Kind::Deletion => {
+                if b_qs.is_none() {
+                    b_qs = Some(ry);
+                }
+                rx += len as i64;
+            }
+            Kind::Insertion => {
+                if b_qs.is_none() {
+                    b_qs = Some(ry);
+                }
+                ry += len;
+            }
+            Kind::Skip => {
+                let qs = b_qs.unwrap_or(ry);
+                exon_blocks.push((b_rs, rx, qs, ry));
+                rx += len as i64;
+                b_rs = rx;
+                b_qs = Some(ry);
+            }
+            Kind::HardClip | Kind::Pad => {}
+        }
+    }
+    let qs = b_qs.unwrap_or(ry);
+    exon_blocks.push((b_rs, rx, qs, ry));
+
+    if exon_blocks.len() < 2 {
+        return Vec::new();
+    }
+    let nseq = seq.len();
+    let mut out = Vec::with_capacity(exon_blocks.len() - 1);
+    for w in exon_blocks.windows(2) {
+        let (l_rs, donor, l_qs, l_qe) = w[0];
+        let (acceptor, r_re, r_qs, r_qe) = w[1];
+        let junc_y = l_qe;
+        if junc_y != r_qs || junc_y > nseq || donor <= l_rs || r_re <= acceptor {
+            out.push(IntronFlank {
+                left_ref: donor,
+                right_ref: acceptor,
+                piece: Vec::new(),
+                split: 0,
+                left_clean: 0,
+                right_clean: 0,
+            });
+            continue;
+        }
+        let lt_l = (donor - l_rs) as usize;
+        let lq_l = l_qe - l_qs;
+        let lt_r = (r_re - acceptor) as usize;
+        let lq_r = r_qe - r_qs;
+
+        let w_l = WIDE.min(lt_l).min(lq_l).min(MAX_HALF_READ).min(junc_y);
+        let w_r = WIDE.min(lt_r).min(lq_r).min(MAX_HALF_READ).min(nseq - junc_y);
+        let ly = junc_y - w_l;
+        let ry_end = junc_y + w_r;
+        let (piece, split) = if ry_end <= nseq && ry_end - ly <= 128 {
+            (seq[ly..ry_end].to_vec(), w_l as u8)
+        } else {
+            (Vec::new(), 0)
+        };
+        let lc = w_l.min(RIGHT_CAP).min(split as usize) as u8;
+        let rc = w_r.min(RIGHT_CAP).min(piece.len().saturating_sub(split as usize)) as u8;
+        out.push(IntronFlank {
+            left_ref: donor - w_l as i64,
+            right_ref: acceptor + w_r as i64,
             piece,
             split,
             left_clean: lc,
@@ -826,5 +1009,107 @@ mod ingestion_tests {
         assert_eq!(reads.len(),1); assert_eq!(reads[0].blocks,vec![(1000,1100)]);
         assert_eq!(stats.skipped_zero_reference_blocks,1); assert_eq!(stats.skipped_total,1);
         assert!(ingest_counted(&[good,bad]).unwrap_err().to_string().contains("not coordinate sorted"));
+    }
+
+    #[test]
+    fn detect_block_level_alignment_from_pg_ds_and_legacy_cl() {
+        use noodles::sam::header::record::value::map::{Program, program::tag as pg_tag};
+
+        let make_header = |id: &str, pn: &str, cl: Option<&str>, ds: Option<&str>| -> sam::Header {
+            let mut b = Map::<Program>::builder();
+            b = b.insert(pg_tag::NAME, pn);
+            if let Some(c) = cl {
+                b = b.insert(pg_tag::COMMAND_LINE, c);
+            }
+            if let Some(d) = ds {
+                b = b.insert(pg_tag::DESCRIPTION, d);
+            }
+            sam::Header::builder()
+                .add_reference_sequence("chr1", Map::<ReferenceSequence>::new(10000.try_into().unwrap()))
+                .add_program(id, b.build().unwrap())
+                .build()
+        };
+
+        // Authoritative DS:base-level=... declarations
+        assert!(detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced"), Some("base-level=blocks"))));
+        assert!(!detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced"), Some("base-level=edits"))));
+        assert!(!detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced"), Some("base-level=affine"))));
+        // DS works even with empty CL (library API)
+        assert!(detect_block_level_alignment(&make_header("spearfish", "spearfish", None, Some("base-level=blocks"))));
+        // Legacy spearfish map-spliced CL fallback (before DS existed)
+        assert!(detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced --preset hifi idx fq"), None)));
+        assert!(detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced --base-level blocks idx fq"), None)));
+        assert!(!detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced --base-level affine idx fq"), None)));
+        assert!(!detect_block_level_alignment(&make_header("spearfish", "spearfish", Some("spearfish map-spliced --base-level=edits idx fq"), None)));
+        // Non-spearfish aligners default to base-level
+        assert!(!detect_block_level_alignment(&make_header("minimap2", "minimap2", Some("minimap2 -ax splice ref.fa reads.fq"), None)));
+    }
+
+    #[test]
+    fn block_level_intron_flanks_ignore_trailing_block_indels() {
+        use noodles::sam::header::record::value::map::{Program, program::tag as pg_tag};
+
+        // Construct a spliced read with spearfish `--base-level blocks` CIGAR:
+        // 10S 80M 3I 200N 60M 2D 5S (total query len = 10 + 80 + 3 + 60 + 5 = 158; junc_y = 93).
+        // Donor = 100 + 80 = 180; Acceptor = 180 + 200 = 380.
+        let ops = [
+            Op::new(Kind::SoftClip, 10),
+            Op::new(Kind::Match, 80),
+            Op::new(Kind::Insertion, 3),
+            Op::new(Kind::Skip, 200),
+            Op::new(Kind::Match, 60),
+            Op::new(Kind::Deletion, 2),
+            Op::new(Kind::SoftClip, 5),
+        ];
+        // Fill sequence with recognizable bases around junc_y = 93:
+        // [51..93] = 'C' (42 bases left of donor, with last 3 bases = "GGG" to verify no 3 bp shift!)
+        // [93..135] = 'T' (42 bases right of acceptor)
+        let mut seq = vec![b'A'; 158];
+        for b in &mut seq[51..90] { *b = b'C'; }
+        for b in &mut seq[90..93] { *b = b'G'; }
+        for b in &mut seq[93..135] { *b = b'T'; }
+        let rec = record(0, 101, 60, Flags::empty(), &ops, &seq);
+
+        let run_with_ds = |ds: &str| -> (Vec<AlignedRead>, BamReadStats) {
+            let pg = Map::<Program>::builder()
+                .insert(pg_tag::NAME, "spearfish")
+                .insert(pg_tag::DESCRIPTION, ds)
+                .build()
+                .unwrap();
+            let header = sam::Header::builder()
+                .add_reference_sequence("chr1", Map::<ReferenceSequence>::new(10000.try_into().unwrap()))
+                .add_program("spearfish", pg)
+                .build();
+            let mut writer = bam::io::Writer::from(Vec::new());
+            writer.write_header(&header).unwrap();
+            writer.write_alignment_record(&header, &rec).unwrap();
+            let bytes = writer.into_inner();
+            let mut out = Vec::new();
+            let (_, stats) = read_alignments(
+                bam::io::Reader::from(bytes.as_slice()),
+                0,
+                PolyAParams::default(),
+                &mut |r| { out.push(r); Ok(()) },
+            ).unwrap();
+            (out, stats)
+        };
+
+        // Under base-level mode, the 3I immediately before 200N zeroes left_clean and shifts donor flank.
+        let (reads_base, stats_base) = run_with_ds("base-level=affine");
+        assert!(!stats_base.block_level_alignment);
+        assert_eq!(reads_base[0].intron_flanks[0].left_clean, 0);
+
+        // Under block-level mode, isobath detects DS:base-level=blocks and extracts exact unshifted
+        // donor/acceptor flanks directly around junc_y = 93 with full left_clean = right_clean = 10.
+        let (reads_blk, stats_blk) = run_with_ds("base-level=blocks");
+        assert!(stats_blk.block_level_alignment);
+        let f = &reads_blk[0].intron_flanks[0];
+        assert_eq!(f.left_ref, 180 - 42);
+        assert_eq!(f.right_ref, 380 + 42);
+        assert_eq!(f.split, 42);
+        assert_eq!(f.left_clean, 10);
+        assert_eq!(f.right_clean, 10);
+        assert_eq!(&f.piece[39..42], b"GGG", "donor-adjacent bases must not be shifted by trailing 3I");
+        assert_eq!(&f.piece[42..45], b"TTT", "acceptor-adjacent bases must start at junc_y");
     }
 }
